@@ -474,14 +474,19 @@ pub async fn start_teammate_agent(
 
     // Build command arguments for main session mode (not sub-agent)
     // This keeps the process running and maintains conversation context
-    let mut args = vec![
-        // "--print".to_string(),
-        "--session-id".to_string(),
-        session_id.clone(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--verbose".to_string(),
-    ];
+    // If session_id exists (project_agent_id), use --resume to restore the session
+    // If session_id is empty, Claude Code will create a new session and return the session_id
+    let mut args = vec![];
+
+    // Only add --resume if we have an existing session_id
+    if !session_id.is_empty() {
+        args.push("--resume".to_string());
+        args.push(session_id.clone());
+    }
+
+    args.push("--output-format".to_string());
+    args.push("stream-json".to_string());
+    args.push("--verbose".to_string());
 
     // Add system prompt with agent role
     if !agent.system_prompt.is_empty() {

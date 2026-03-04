@@ -1392,6 +1392,65 @@ async fn spawn_claude_process(
     Ok(())
 }
 
+/// Send message to an existing Claude session, or start a new one if not running
+/// This command tries to reuse existing process instead of spawning a new one each time
+#[tauri::command]
+pub async fn send_to_claude_session(
+    app: AppHandle,
+    project_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    model: String,
+) -> Result<(), String> {
+    log::info!(
+        "send_to_claude_session: project={}, session_id={:?}, model={}",
+        project_path,
+        session_id,
+        model
+    );
+
+    // If we have a session_id, try to find existing process first
+    if let Some(sid) = &session_id {
+        let registry = app.state::<crate::process::ProcessRegistryState>();
+        match registry.0.get_claude_session_by_id(sid) {
+            Ok(Some(process_info)) => {
+                log::info!(
+                    "Found existing Claude process for session {}: run_id={}, PID={}",
+                    sid,
+                    process_info.run_id,
+                    process_info.pid
+                );
+
+                // Send message to existing process
+                match registry.0.send_to_process_async(&process_info.run_id, &prompt).await {
+                    Ok(_) => {
+                        log::info!("Message sent to existing Claude process");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to send to existing process (may have crashed): {}, starting new process", e);
+                        // Process may have crashed, continue to spawn new one
+                    }
+                }
+            }
+            Ok(None) => {
+                log::info!("No existing process found for session {}, starting new one", sid);
+            }
+            Err(e) => {
+                log::warn!("Error checking for existing process: {}, starting new one", e);
+            }
+        }
+    }
+
+    // No existing process found (or failed to use it), spawn new one
+    // Determine which command to use based on whether we have a session_id
+    if let Some(sid) = session_id {
+        resume_claude_code(app, project_path, sid, prompt, model).await
+    } else {
+        execute_claude_code(app, project_path, prompt, model).await
+    }
+}
+
 /// Lists files and directories in a given path
 #[tauri::command]
 pub async fn list_directory_contents(directory_path: String) -> Result<Vec<FileEntry>, String> {

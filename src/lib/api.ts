@@ -1198,23 +1198,26 @@ export const api = {
 
   /**
    * Executes a new interactive Claude Code session with streaming output
+   * Tries to reuse existing process first (for the same project), falls back to starting new one
    */
   async executeClaudeCode(projectPath: string, prompt: string, model: string): Promise<void> {
-    return apiCall("execute_claude_code", { projectPath, prompt, model });
+    return apiCall("send_to_claude_session", { projectPath, sessionId: null, prompt, model });
   },
 
   /**
    * Continues an existing Claude Code conversation with streaming output
+   * Tries to reuse existing process first, falls back to starting new one
    */
   async continueClaudeCode(projectPath: string, prompt: string, model: string): Promise<void> {
-    return apiCall("continue_claude_code", { projectPath, prompt, model });
+    return apiCall("send_to_claude_session", { projectPath, sessionId: null, prompt, model });
   },
 
   /**
    * Resumes an existing Claude Code session by ID with streaming output
+   * Tries to reuse existing process first, falls back to starting new one
    */
   async resumeClaudeCode(projectPath: string, sessionId: string, prompt: string, model: string): Promise<void> {
-    return apiCall("resume_claude_code", { projectPath, sessionId, prompt, model });
+    return apiCall("send_to_claude_session", { projectPath, sessionId, prompt, model });
   },
 
   /**
