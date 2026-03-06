@@ -4,15 +4,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   FolderOpen, FileText, Users, BarChart, MessageSquare, Settings,
-  Search, Plus, MoreVertical, UserPlus, Smile, Scissors,
-  Image, FileVideo, ListTodo, FolderPlus, MoreHorizontal,
-  Zap, BookOpen
+  Search, Plus, MoreVertical, UserPlus, ChevronDown,
 } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn, getRoleLabel } from '@/lib/utils';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Input } from '@/components/ui/input';
 import { Loader2, Check } from 'lucide-react';
-import { ICON_MAP } from "./IconPicker";
+import { ICON_MAP } from './IconPicker';
 import {
   Dialog,
   DialogContent,
@@ -24,34 +22,10 @@ import {
 import { Button } from '@/components/ui/button';
 import { CreateProjectDialog } from '@/components/CreateProjectDialog';
 import { Settings as SettingsComponent } from '@/components/Settings';
-import { FloatingPromptInput } from './FloatingPromptInput';
 import { Teammates } from './Teammates';
-import { ThinkingWidget } from './ToolWidgets';
-import { api, type Agent, type Message } from '@/lib/api';
-// 项目进度类型
-interface ProjectProgress {
-  step: string;
-  message: string;
-}
-
-// 项目类型
-interface ProjectInfo {
-  project_id: string;
-  project_name: string;
-  workspace_id: string;
-  workspace_path: string;
-  initializing?: boolean;
-  progress?: ProjectProgress | null;
-}
-
-// 成员类型
-interface Member {
-  id: string;
-  name: string;
-  avatar?: string;
-  role_type?: string;
-  status?: "pending" | "running" | "completed" | "stopped" | "error";
-}
+import { api, type Agent } from '@/lib/api';
+import { ProjectChatView, type Member, type ProjectInfo } from './ProjectChatView';
+import { TaskBoard } from './TaskBoard';
 
 // 左侧导航项
 interface NavItem {
@@ -99,19 +73,15 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
 }) => {
   const [selectedNav, setSelectedNav] = useState<string>('projects');
   const [selectedProject, setSelectedProject] = useState<ProjectInfo | null>(null);
+  const [currentView, setCurrentView] = useState<'chat' | 'board'>('chat');
   const [projectSearchQuery, setProjectSearchQuery] = useState('');
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [projectMembers, setProjectMembers] = useState<Member[]>([]);
-  const [dividerPosition, setDividerPosition] = useState(70); // 默认上部分70%
-  const [isDragging, setIsDragging] = useState(false);
-  const [isSending, setIsSending] = useState(false);
   const [showAddMemberModal, setShowAddMemberModal] = useState(false);
   const [availableMembers, setAvailableMembers] = useState<Agent[]>([]);
   const [loadingAvailableMembers, setLoadingAvailableMembers] = useState(false);
   const [selectedMemberIds, setSelectedMemberIds] = useState<string[]>([]);
   const [isAddingMembers, setIsAddingMembers] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [loadingMessages, setLoadingMessages] = useState(false);
 
   // 加载可选成员（排除 teamlead 角色，排除已添加到当前项目的成员）
   const loadAvailableMembers = async () => {
@@ -182,6 +152,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
         console.log('[AddMember] Refreshed project agents:', agents.map(a => ({ id: a.id, name: a.name, role_type: a.role_type })));
         const members: Member[] = agents.map(agent => ({
           id: String(agent.id) || '',
+          projectAgentId: agent.project_agent_id || undefined,
           name: agent.nickname || agent.name,
           avatar: agent.icon || undefined,
           role_type: agent.role_type,
@@ -198,26 +169,9 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     }
   };
 
-  // 发送消息处理函数
-  const handleSendMessage = async (text: string, _model: "sonnet" | "opus") => {
-    if (!selectedProject || !text.trim()) return;
-
-    setIsSending(true);
-    try {
-      await api.sendMessage(selectedProject.project_id, text.trim());
-      // 发送后立即刷新消息列表
-      const msgs = await api.getMessages(selectedProject.project_id);
-      setMessages(msgs);
-    } catch (error) {
-      console.error('Failed to send message:', error);
-    } finally {
-      setIsSending(false);
-    }
-  };
-
   useEffect(() => {
-    console.log('current selectedNav', selectedNav)
-  }, [selectedNav])
+    console.log('current selectedNav', selectedNav);
+  }, [selectedNav]);
 
   // 当选中项目变化时，获取项目成员
   useEffect(() => {
@@ -231,11 +185,13 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
             color: string | null;
             nickname: string | null;
             role_type?: string;
+            project_agent_id?: string | null;
           }>>('list_project_agents', { projectId: selectedProject.project_id });
 
           // 转换为 Member 格式
           const members: Member[] = agents.map(agent => ({
             id: agent.id || '',
+            projectAgentId: agent.project_agent_id || undefined,
             name: agent.nickname || agent.name,
             avatar: agent.icon || undefined,
             role_type: agent.role_type,
@@ -245,9 +201,9 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
           // 获取成员进程状态
           try {
             const statuses = await api.getProjectMemberStatuses(selectedProject.project_id);
-            // 将状态映射到成员
+            // 将状态映射到成员（以 projectAgentId 作为匹配键）
             setProjectMembers(prev => prev.map(member => {
-              const statusInfo = statuses.find(s => s.agent_id === member.id);
+              const statusInfo = statuses.find(s => s.project_agent_id === member.projectAgentId);
               return {
                 ...member,
                 status: statusInfo?.status as "pending" | "running" | "completed" | "stopped" | "error" | undefined,
@@ -275,8 +231,9 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     const fetchMemberStatuses = async () => {
       try {
         const statuses = await api.getProjectMemberStatuses(selectedProject.project_id);
+        // 以 projectAgentId 作为匹配键，对齐后端 project_agents.id 维度
         setProjectMembers(prev => prev.map(member => {
-          const statusInfo = statuses.find(s => s.agent_id === member.id);
+          const statusInfo = statuses.find(s => s.project_agent_id === member.projectAgentId);
           return {
             ...member,
             status: statusInfo?.status as "pending" | "running" | "completed" | "stopped" | "error" | undefined,
@@ -304,52 +261,6 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     };
   }, [selectedProject]);
 
-  // 当选中项目变化时，获取项目消息
-  useEffect(() => {
-    const fetchMessages = async () => {
-      if (selectedProject) {
-        try {
-          setLoadingMessages(true);
-          const allMsgs = await api.getMessages(selectedProject.project_id);
-          // 只显示 user, thinking, response 类型的消息
-          const msgs = allMsgs.filter(m =>
-            m.message_type === 'user' ||
-            m.message_type === 'thinking' ||
-            m.message_type === 'response'
-          );
-          setMessages(msgs);
-        } catch (error) {
-          console.error('Failed to fetch messages:', error);
-          setMessages([]);
-        } finally {
-          setLoadingMessages(false);
-        }
-      } else {
-        setMessages([]);
-      }
-    };
-
-    fetchMessages();
-
-    // 监听新消息事件，直接添加到消息列表
-    let unlisten: (() => void) | undefined;
-    const setupListener = async () => {
-      unlisten = await listen<Message>('new-message', (event) => {
-        console.log('[ThreeLevelLayout] Received new message:', event.payload);
-        // 只有当前选中的项目匹配时才添加消息
-        if (selectedProject && event.payload.project_id === selectedProject.project_id) {
-          setMessages(prev => [...prev, event.payload]);
-        }
-      });
-    };
-
-    setupListener();
-
-    // 仅使用 Tauri 事件监听，不再使用定时刷新
-    return () => {
-      if (unlisten) unlisten();
-    };
-  }, [selectedProject]);
 
   // 过滤项目
   const filteredProjects = projects.filter(p =>
@@ -362,43 +273,6 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     setShowCreateDialog(false);
   };
 
-  // 拖拽分隔条处理
-  const handleDividerMouseDown = (e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsDragging(true);
-  };
-
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!isDragging) return;
-
-      // 获取主内容区的容器
-      const container = document.getElementById('main-content-container');
-      if (!container) return;
-
-      const rect = container.getBoundingClientRect();
-      const newPosition = ((e.clientY - rect.top) / rect.height) * 100;
-
-      // 限制范围在 20% - 80% 之间
-      if (newPosition >= 20 && newPosition <= 80) {
-        setDividerPosition(newPosition);
-      }
-    };
-
-    const handleMouseUp = () => {
-      setIsDragging(false);
-    };
-
-    if (isDragging) {
-      document.addEventListener('mousemove', handleMouseMove);
-      document.addEventListener('mouseup', handleMouseUp);
-    }
-
-    return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, [isDragging]);
 
   // 渲染第一栏 - 全局导航
   const renderGlobalNav = () => (
@@ -476,6 +350,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                 onClick={() => {
                   if (!project.initializing) {
                     setSelectedProject(project);
+                    setCurrentView('chat'); // reset view on project switch
                   }
                 }}
                 className={cn(
@@ -543,21 +418,32 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     <div className="flex-1 bg-white flex flex-col overflow-hidden">
       {selectedProject ? (
         <>
-          {/* 顶部标题栏 */}
+          {/* 项目聊天窗口顶部标题栏 */}
           <div className="h-14 border-b flex items-center justify-between px-4">
-            <div>
-              <h1 className="text-lg font-semibold">{selectedProject.project_name}</h1>
-              <p className="text-xs text-gray-400">项目描述在这里</p>
+            <div className="flex items-center gap-3">
+              {/* 视图切换下拉 */}
+              <div className="relative">
+                <select
+                  value={currentView}
+                  onChange={(e) => setCurrentView(e.target.value as 'chat' | 'board')}
+                  className="appearance-none bg-gray-100 hover:bg-gray-200 text-sm font-medium text-gray-700 rounded-md px-3 py-1.5 pr-7 cursor-pointer border-0 outline-none focus:ring-2 focus:ring-blue-400 transition-colors"
+                >
+                  <option value="chat">💬 聊天</option>
+                  <option value="board">📋 任务看板</option>
+                </select>
+                <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-500 pointer-events-none" />
+              </div>
+              <div>
+                <h1 className="text-lg font-semibold">{selectedProject.project_name}</h1>
+              </div>
             </div>
             <div className="flex items-center gap-2">
-
               <motion.button
                 whileHover={{ scale: 1.05 }}
                 whileTap={{ scale: 0.95 }}
                 className="w-8 h-8 rounded-md hover:bg-gray-100 flex items-center justify-center gap-1"
               >
                 <UserPlus className="w-4 h-4 text-gray-500" />
-                {/*<span className="text-xs text-gray-500">邀请</span>*/}
               </motion.button>
               <motion.button
                 whileHover={{ scale: 1.05 }}
@@ -568,156 +454,27 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
               </motion.button>
             </div>
           </div>
-          <div className="flex-1 flex flex-col overflow-hidden" name={"项目聊天窗口"} id="main-content-container">
-            {/* 上部分：中央内容区 - 消息列表 */}
-            <div
-              className="overflow-hidden flex flex-col"
-              style={{ height: `${dividerPosition}%` }}
-            >
-              {loadingMessages ? (
-                <div className="flex-1 flex items-center justify-center">
-                  <Loader2 className="w-6 h-6 animate-spin text-blue-500" />
-                </div>
-              ) : messages.length === 0 ? (
-                <div className="flex-1 flex items-center justify-center text-gray-300">
-                  <div className="text-center">
-                    <MessageSquare className="w-16 h-16 mx-auto mb-4 opacity-50" />
-                    <p className="text-lg">暂无消息</p>
-                    <p className="text-sm mt-2">发送消息开始对话</p>
-                  </div>
-                </div>
-              ) : (
-                <ScrollArea className="flex-1 p-4">
-                  <div className="space-y-4">
-                    {messages.map((msg) => (
-                      <div
-                        key={msg.id}
-                        className={cn(
-                          "flex gap-3",
-                          msg.sender_id === 'user' ? "flex-row-reverse" : "flex-row"
-                        )}
-                      >
-                        {/* 头像：显示 icon 图标或名字首字母 */}
-                        <div className="flex-shrink-0">
-                          <div className={cn(
-                            "w-8 h-8 rounded-full flex items-center justify-center text-white",
-                            msg.sender_id === 'user'
-                              ? "bg-blue-500"
-                              : "bg-gradient-to-br from-green-300 to-blue-300"
-                          )}>
-                            {msg.sender_avatar && ICON_MAP[msg.sender_avatar] ? (
-                              React.createElement(ICON_MAP[msg.sender_avatar], { className: "w-5 h-5" })
-                            ) : (
-                              <span className="text-sm">{msg.sender_name?.charAt(0) || '?'}</span>
-                            )}
-                          </div>
-                        </div>
-                        {/* 消息内容 */}
-                        <div className={cn(
-                          "flex flex-col max-w-[70%]",
-                          msg.sender_id === 'user' ? "items-end" : "items-start"
-                        )}>
-                          <div className="flex items-center gap-2 mb-1">
-                            <span className="text-xs font-medium text-gray-600">
-                              {msg.sender_id === 'user'
-                                ? `You -> ${msg.target_name || 'All'}`
-                                : `${msg.sender_name} -> You`}
-                            </span>
-                            <span className="text-xs text-gray-400">
-                              {new Date(msg.created_at).toLocaleTimeString()}
-                            </span>
-                          </div>
-                          <div
-                            className={cn(
-                              "rounded-lg px-4 py-2 w-full",
-                              msg.sender_id === 'user'
-                                ? "bg-blue-500 text-white"
-                                : msg.message_type === 'thinking'
-                                  ? "bg-yellow-100 text-yellow-800"
-                                  : "bg-gray-100 text-gray-800"
-                            )}
-                          >
-                            {msg.message_type === 'thinking' ? (
-                              <ThinkingWidget thinking={msg.content} />
-                            ) : (
-                              <p className="text-sm whitespace-pre-wrap whitespace-normal break-words">{msg.content}</p>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </ScrollArea>
-              )}
-            </div>
 
-            {/* 拖拽分隔条 */}
-            <div
-              className={cn(
-                "h-1 bg-gray-200 cursor-row-resize hover:bg-blue-400 transition-colors flex-shrink-0",
-                isDragging && "bg-blue-500"
-              )}
-              onMouseDown={handleDividerMouseDown}
+          {/* 主内容区：条件渲染聊天或看板 */}
+          {currentView === 'chat' ? (
+            <ProjectChatView
+              projectId={selectedProject.project_id}
+              projectName={selectedProject.project_name}
+              projectMembers={projectMembers}
+              selectedProject={selectedProject}
             />
-
-            {/* 下部分：输入工具栏 */}
-            <div
-              className="flex-shrink-0 overflow-visible flex flex-1 flex-col"
-              style={{ height: `${100 - dividerPosition}%` }}
-            >
-              {/* 底部输入工具栏 */}
-              <div className="h-12 border-t flex items-center px-4 gap-2">
-                <div className="flex items-center gap-1">
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <Smile className="w-4 h-4" />
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <Scissors className="w-4 h-4" />
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <Image className="w-4 h-4" />
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <FileVideo className="w-4 h-4" />
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <ListTodo className="w-4 h-4" />
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <FolderPlus className="w-4 h-4" />
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <MoreHorizontal className="w-4 h-4" />
-                  </motion.button>
-                </div>
-
-                <div className="flex-1" />
-
-                <div className="flex items-center gap-2">
-                  <motion.button
-                    whileHover={{ scale: 1.02 }}
-                    whileTap={{ scale: 0.98 }}
-                    className="h-8 px-3 bg-blue-500 text-white rounded-md flex items-center gap-1.5 text-sm"
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                    快速会议
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.1 }} className="w-8 h-8 rounded flex items-center justify-center text-gray-400 hover:bg-gray-100">
-                    <BookOpen className="w-4 h-4" />
-                  </motion.button>
-                </div>
-              </div>
-              <div className="w-full flex-1 px-0 bg-red">
-                <FloatingPromptInput
-                  onSend={handleSendMessage}
-                  projectId={selectedProject?.project_id}
-                  projectPath={selectedProject?.workspace_path}
-                  isLoading={isSending}
-                  disabled={!selectedProject}
-                />
-              </div>
-            </div>
-          </div>
+          ) : (
+            <TaskBoard
+              projectId={selectedProject.project_id}
+              projectMembers={projectMembers.map(m => ({
+                id: m.id,
+                name: m.name,
+                role_type: m.role_type,
+                avatar: m.avatar,
+              }))}
+              onSwitchToChat={() => setCurrentView('chat')}
+            />
+          )}
         </>
       ) : (
         <div className="flex-1 flex items-center justify-center text-gray-300">
@@ -733,7 +490,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
   // 渲染第四栏 - 成员列表
   const renderMemberList = () => (
     <div className="w-56 bg-green-50/50 flex flex-col border-l">
-      {/* 顶部标题 */}
+      {/* 右侧群成员顶部标题 */}
       <div className="h-14 border-b flex items-center justify-between px-4">
         <span className="text-sm font-medium">群成员 · {projectMembers.length}</span>
         <div className="flex items-center gap-1">
@@ -768,7 +525,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                   )}
                 </div>
                 <span className="text-sm flex-1">{member.name}</span>
-                {/* 状态指示点 */}
+                {/* 进程状态指示点 */}
                 <div
                   className={cn(
                     "w-2 h-2 rounded-full flex-shrink-0",
@@ -855,7 +612,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                     <div className="flex-1 min-w-0">
                       <div className="font-medium text-sm truncate">{agent.name}</div>
                       <div className="text-xs text-muted-foreground">
-                        {agent.role_type || 'general'}
+                        {getRoleLabel(agent.role_type)}
                       </div>
                     </div>
                   </div>
