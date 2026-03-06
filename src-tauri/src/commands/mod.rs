@@ -9,5 +9,6 @@ pub mod slash_commands;
 pub mod storage;
 pub mod task_parser;
 pub mod task_scheduler;
+pub mod tasks;
 pub mod teammate;
 pub mod usage;
