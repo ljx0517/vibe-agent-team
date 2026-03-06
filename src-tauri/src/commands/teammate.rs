@@ -44,7 +44,7 @@ fn update_member_status(
 
 // Global member status storage (lazily initialized)
 lazy_static::lazy_static! {
-    static ref MEMBER_STATUS: Arc<Mutex<HashMap<String, HashMap<String, MemberStatus>>>> =
+    pub(crate) static ref MEMBER_STATUS: Arc<Mutex<HashMap<String, HashMap<String, MemberStatus>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 }
 
@@ -619,17 +619,162 @@ pub fn start_teammate_agent_core(
     let session_id_monitor = session_id.clone();
     let project_id_for_event = project_id.clone();
     let project_agent_id_for_monitor = project_agent_id.clone();
+    let db_monitor = db.clone();
     tokio::spawn(async move {
         let _ = stdout_task.await;
         let _ = stderr_task.await;
-
         info!("Teammate agent {} finished (core)", session_id_monitor);
 
-        let _ = registry_monitor.unregister_process(session_id_monitor.clone());
-        update_member_status(&app_handle_monitor, &project_id_for_event, &project_agent_id_for_monitor, "stopped");
+        // 1. 在 unregister 之前：捕获退出码 + 读取重启元数据
+        let exit_code = registry_monitor.try_get_exit_code(&session_id_monitor);
+        let proc_info = registry_monitor.get_process_info(&session_id_monitor);
 
-        let _ = app_handle_monitor.emit(&format!("teammate-stopped:{}", session_id_monitor), ());
-        let _ = app_handle_monitor.emit("teammate-stopped", &session_id_monitor);
+        // 2. 用 assignee_project_agent_id 定位当前活跃 task
+        //    interrupt_task 已预先将 status 改为 interrupted，所以该查询在主动中断时返回 None
+        let task_opt = {
+            db_monitor.lock().ok().and_then(|c| {
+                c.query_row(
+                    "SELECT id, project_id, crash_count, qa_crash_count, status
+                     FROM tasks
+                     WHERE assignee_project_agent_id = ?1 AND status IN ('in_progress', 'testing')",
+                    rusqlite::params![&project_agent_id_for_monitor],
+                    |row| Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i32>(2)?,
+                        row.get::<_, i32>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                ).ok()
+            })
+        };
+
+        // 提前保存（避免 task_opt move 后无法访问）
+        let task_project_id_for_cleanup = task_opt.as_ref().map(|(_, pid, _, _, _)| pid.clone());
+        let task_status_for_cleanup = task_opt.as_ref().map(|(_, _, _, _, s)| s.clone());
+
+        let mut did_restart = false;
+
+        if let Some((task_id, task_project_id, crash_count, qa_crash_count, task_status)) = task_opt {
+            match exit_code {
+                Some(0) => {
+                    if task_status == "in_progress" {
+                        // 开发正常完成 → testing，清空 assignee
+                        {
+                            let conn = db_monitor.lock().ok();
+                            conn.map(|c| c.execute(
+                                "UPDATE tasks SET status='testing',
+                                 assignee_agent_id=NULL, assignee_project_agent_id=NULL,
+                                 assignee_agent_name=NULL, assignee_agent_icon=NULL
+                                 WHERE id=?1",
+                                rusqlite::params![&task_id],
+                            ).ok());
+                        }
+                        let _ = app_handle_monitor.emit(
+                            &format!("task-changed:{}", task_project_id),
+                            serde_json::json!({"project_id": &task_project_id, "old_status": "in_progress"}),
+                        );
+                    } else {
+                        // QA 正常完成 → 只清空 assignee，保持 testing，等用户点按钮
+                        {
+                            let conn = db_monitor.lock().ok();
+                            conn.map(|c| c.execute(
+                                "UPDATE tasks SET assignee_agent_id=NULL,
+                                 assignee_project_agent_id=NULL,
+                                 assignee_agent_name=NULL, assignee_agent_icon=NULL
+                                 WHERE id=?1",
+                                rusqlite::params![&task_id],
+                            ).ok());
+                        }
+                        let _ = app_handle_monitor.emit(
+                            &format!("task-changed:{}", task_project_id),
+                            serde_json::json!({"project_id": &task_project_id, "old_status": "testing"}),
+                        );
+                    }
+                }
+                _ => {
+                    // 崩溃：按 task_status 选正确计数字段和当前计数值
+                    let (count_field, current_count) = if task_status == "in_progress" {
+                        ("crash_count", crash_count)
+                    } else {
+                        ("qa_crash_count", qa_crash_count)
+                    };
+
+                    if current_count < 3 {
+                        // 先 unregister 旧进程（否则 start_teammate_agent_core 里 exists() 返回 true）
+                        let _ = registry_monitor.unregister_process(session_id_monitor.clone());
+                        update_member_status(&app_handle_monitor, &task_project_id,
+                                             &project_agent_id_for_monitor, "stopped");
+
+                        // 更新崩溃计数（锁在块尾释放）
+                        {
+                            let conn = db_monitor.lock().ok();
+                            conn.map(|c| c.execute(
+                                &format!("UPDATE tasks SET {} = {} + 1 WHERE id=?1", count_field, count_field),
+                                rusqlite::params![&task_id],
+                            ).ok());
+                        }
+
+                        // 自动重启（proc_info 为 None 时跳过，走正常清理）
+                        if let Some(info) = proc_info {
+                            start_teammate_agent_core(
+                                app_handle_monitor.clone(),
+                                project_agent_id_for_monitor.clone(),
+                                info.agent_id,
+                                info.project_path,
+                                task_project_id,
+                                Some(info.model),
+                                db_monitor.clone(),
+                                registry_monitor.clone(),
+                            ).ok();
+                            // send_to_process_async 是 await 点，此时 db 锁已释放
+                            registry_monitor.send_to_process_async(
+                                &project_agent_id_for_monitor,
+                                &crate::process::registry::build_user_message(
+                                    "你的上一次执行被意外中断，请继续完成之前的任务。"
+                                ),
+                            ).await.ok();
+                            did_restart = true;
+                        }
+                    } else {
+                        // 连续崩溃 3 次 → interrupted，人工介入
+                        {
+                            let conn = db_monitor.lock().ok();
+                            conn.map(|c| c.execute(
+                                "UPDATE tasks SET status='interrupted',
+                                 assignee_agent_id=NULL, assignee_project_agent_id=NULL
+                                 WHERE id=?1",
+                                rusqlite::params![&task_id],
+                            ).ok());
+                        }
+                        let _ = app_handle_monitor.emit(
+                            &format!("task-changed:{}", task_project_id),
+                            serde_json::json!({"project_id": &task_project_id, "old_status": &task_status}),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 仅在未自动重启时执行清理（did_restart=true 时进程已重新注册，不能 unregister）
+        if !did_restart {
+            let _ = registry_monitor.unregister_process(session_id_monitor.clone());
+            // ① 先更新 MEMBER_STATUS（agent 标记为空闲）
+            update_member_status(&app_handle_monitor, &project_id_for_event,
+                                 &project_agent_id_for_monitor, "stopped");
+            let _ = app_handle_monitor.emit(&format!("teammate-stopped:{}", session_id_monitor), ());
+            let _ = app_handle_monitor.emit("teammate-stopped", &session_id_monitor);
+
+            // ② 再扫描 open+testing 任务（MEMBER_STATUS 已是 stopped，agent 可被识别为空闲）
+            //    仅开发 agent 正常完成时触发；QA 完成等用户手动判定
+            if exit_code == Some(0) && task_status_for_cleanup.as_deref() == Some("in_progress") {
+                if let Some(pid) = task_project_id_for_cleanup {
+                    crate::commands::task_scheduler::try_auto_assign_tasks(
+                        pid, db_monitor.clone(), registry_monitor.clone(), app_handle_monitor.clone()
+                    ).await;
+                }
+            }
+        }
     });
 
     Ok(session_id)
