@@ -256,50 +256,124 @@ pub async fn send_message(
         .await
 }
 
-/// Get messages for a project
+/// 分页加载消息的返回结构（游标分页，用 oldest_created_at 做下一页游标）
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MessagesPage {
+    pub messages: Vec<Message>,
+    /// 是否还有更早的消息
+    pub has_more: bool,
+    /// 本页中最早消息的 created_at（作为下一页请求的游标）
+    pub oldest_created_at: Option<String>,
+}
+
+/// Get messages for a project, with optional cursor-based pagination.
+///
+/// Parameters:
+/// - `limit`             : max messages to return (default 50)
+/// - `before_created_at` : only return messages older than this timestamp (cursor for next page)
+///
+/// Returns the last N messages in chronological (ASC) order.
+/// Use `oldest_created_at` from the response as `before_created_at` for the next page.
 #[tauri::command]
 pub async fn get_messages(
     project_id: String,
+    limit: Option<u32>,
+    before_created_at: Option<String>,
     db: State<'_, AgentDb>,
-) -> Result<Vec<Message>, String> {
+) -> Result<MessagesPage, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let lim = limit.unwrap_or(50) as usize;
+    // 多取 1 条用于判断 has_more
+    let fetch_limit = (lim + 1) as i64;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.id, m.project_id, m.sender_id, m.sender_name, m.target_id, m.target_name, m.content, m.message_type, m.created_at,
-                    COALESCE(a.icon, NULL) as sender_icon,
-                    COALESCE(a.color, NULL) as sender_color,
-                    m.json_content
-             FROM messages m
-             LEFT JOIN agents a ON m.sender_id = a.id
-             WHERE m.project_id = ?1
-               AND m.message_type NOT IN ('init', 'result')
-             ORDER BY m.created_at ASC",
-        )
-        .map_err(|e| e.to_string())?;
+    let common_cols = "m.id, m.project_id, m.sender_id, m.sender_name, m.target_id, m.target_name,
+                       m.content, m.message_type, m.created_at,
+                       COALESCE(a.icon, NULL) as sender_icon,
+                       COALESCE(a.color, NULL) as sender_color,
+                       m.json_content";
 
-    let messages = stmt
-        .query_map(params![project_id], |row| {
+    // 用 DESC + LIMIT 从末尾取，再在 Rust 端反转为 ASC
+    let rows: Vec<Message> = if let Some(ref cursor) = before_created_at {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {common_cols}
+                 FROM messages m
+                 LEFT JOIN agents a ON m.sender_id = a.id
+                 WHERE m.project_id = ?1
+                   AND m.message_type NOT IN ('init', 'result')
+                   AND m.created_at < ?2
+                 ORDER BY m.created_at DESC
+                 LIMIT ?3"
+            ))
+            .map_err(|e| e.to_string())?;
+
+        stmt.query_map(params![project_id, cursor, fetch_limit], |row| {
             Ok(Message {
                 id: row.get(0)?,
                 project_id: row.get(1)?,
                 sender_id: row.get(2)?,
                 sender_name: row.get(3)?,
-                sender_avatar: row.get(9)?,  // icon
-                sender_color: row.get(10)?,   // color
                 target_id: row.get(4)?,
                 target_name: row.get(5)?,
                 content: row.get(6)?,
-                json_content: row.get(11)?,  // json_content
+                json_content: row.get(11)?,
                 message_type: row.get(7)?,
                 created_at: row.get(8)?,
+                sender_avatar: row.get(9)?,
+                sender_color: row.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    } else {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {common_cols}
+                 FROM messages m
+                 LEFT JOIN agents a ON m.sender_id = a.id
+                 WHERE m.project_id = ?1
+                   AND m.message_type NOT IN ('init', 'result')
+                 ORDER BY m.created_at DESC
+                 LIMIT ?2"
+            ))
+            .map_err(|e| e.to_string())?;
 
-    Ok(messages)
+        stmt.query_map(params![project_id, fetch_limit], |row| {
+            Ok(Message {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                sender_id: row.get(2)?,
+                sender_name: row.get(3)?,
+                target_id: row.get(4)?,
+                target_name: row.get(5)?,
+                content: row.get(6)?,
+                json_content: row.get(11)?,
+                message_type: row.get(7)?,
+                created_at: row.get(8)?,
+                sender_avatar: row.get(9)?,
+                sender_color: row.get(10)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+    };
+
+    // 多取的那 1 条用于判断 has_more，实际只返回 lim 条
+    let has_more = rows.len() > lim;
+    let mut messages: Vec<Message> = rows.into_iter().take(lim).collect();
+
+    // 反转为时间正序（ASC），方便前端直接渲染
+    messages.reverse();
+
+    let oldest_created_at = messages.first().map(|m| m.created_at.clone());
+
+    Ok(MessagesPage {
+        messages,
+        has_more,
+        oldest_created_at,
+    })
 }
 
 /// Save a message response from an agent

@@ -1084,7 +1084,7 @@ pub struct TeamMember {
     pub prompt: Option<String>,
     pub color: Option<String>,
     pub cwd: Option<String>,
-    pub role_type: String, // "teamlead" or "teammate"
+    pub role_type: String, // "teamlead" or "teammate", "mobile" .etc
 }
 
 /// Execute project team skill and parse members from output
@@ -1131,6 +1131,38 @@ pub async fn execute_project_team_skill(
         .map_err(|e| format!("Failed to write SKILL.md: {}", e))?;
 
     log::info!("SKILL.md created at: {:?}", skill_path);
+
+    // 2b. Install agent-team-comms skill into .claude/skills/agent-team-comms/
+    //     使用 .claude/skills/ 作为统一的 skill 安装路径（与后台工具无关）
+    let agent_comms_skill_dir = Path::new(&workspace_path)
+        .join(".claude")
+        .join("skills")
+        .join("agent-team-comms");
+
+    fs::create_dir_all(&agent_comms_skill_dir)
+        .map_err(|e| format!("Failed to create agent-team-comms skill directory: {}", e))?;
+
+    fs::write(
+        agent_comms_skill_dir.join("SKILL.md"),
+        include_str!("templates/agent-team-comms/SKILL.md"),
+    ).map_err(|e| format!("Failed to write agent-team-comms SKILL.md: {}", e))?;
+
+    fs::write(
+        agent_comms_skill_dir.join("examples.md"),
+        include_str!("templates/agent-team-comms/examples.md"),
+    ).map_err(|e| format!("Failed to write agent-team-comms examples.md: {}", e))?;
+
+    fs::write(
+        agent_comms_skill_dir.join("team-roles.md"),
+        include_str!("templates/agent-team-comms/team-roles.md"),
+    ).map_err(|e| format!("Failed to write agent-team-comms team-roles.md: {}", e))?;
+
+    fs::write(
+        agent_comms_skill_dir.join("git-workflow.md"),
+        include_str!("templates/agent-team-comms/git-workflow.md"),
+    ).map_err(|e| format!("Failed to write agent-team-comms git-workflow.md: {}", e))?;
+
+    log::info!("agent-team-comms skill installed at: {:?}", agent_comms_skill_dir);
 
     // Emit progress: finding claude
     let _ = app.emit("project-progress", serde_json::json!({

@@ -1,7 +1,7 @@
 use axum::extract::ws::{Message, WebSocket};
 use axum::http::Method;
 use axum::{
-    extract::{Path, State as AxumState, WebSocketUpgrade},
+    extract::{Path, Query, State as AxumState, WebSocketUpgrade},
     response::{Html, Json, Response},
     routing::get,
     Router,
@@ -332,12 +332,27 @@ async fn mcp_list() -> Json<ApiResponse<Vec<serde_json::Value>>> {
     Json(ApiResponse::success(vec![]))
 }
 
-/// Load session history from JSONL file
+/// 分页查询参数
+#[derive(Deserialize)]
+struct HistoryPaginationParams {
+    limit: Option<usize>,
+    offset_from_end: Option<usize>,
+}
+
+/// Load session history from JSONL file (with optional pagination)
 async fn load_session_history(
     Path((session_id, project_id)): Path<(String, String)>,
-) -> Json<ApiResponse<Vec<serde_json::Value>>> {
-    match commands::claude::load_session_history(session_id, project_id).await {
-        Ok(history) => Json(ApiResponse::success(history)),
+    Query(params): Query<HistoryPaginationParams>,
+) -> Json<ApiResponse<commands::claude::SessionHistoryPage>> {
+    match commands::claude::load_session_history(
+        session_id,
+        project_id,
+        params.limit,
+        params.offset_from_end,
+    )
+    .await
+    {
+        Ok(page) => Json(ApiResponse::success(page)),
         Err(e) => Json(ApiResponse::error(e.to_string())),
     }
 }
@@ -476,7 +491,9 @@ async fn claude_websocket_handler(socket: WebSocket, state: AppState) {
                                 tokio::spawn(async move {
                                     // 从 session_id 获取 registry 中的进程
                                     let registry = state_clone.process_registry.clone();
-                                    let result = registry.send_to_process_async(&session_id_clone, &content).await;
+                                    // Build stream-json message from raw text before sending
+                                    let json_content = crate::process::registry::build_user_message(&content);
+                                    let result = registry.send_to_process_async(&session_id_clone, &json_content).await;
 
                                     if let Some(sender) = state_clone.active_sessions.lock().await.get(&session_id_clone) {
                                         match result {
