@@ -8,6 +8,65 @@ use std::path::PathBuf;
 use std::process::Command;
 use tauri::Manager;
 
+// ---------------------------------------------------------------------------
+// Agent Tool 抽象层
+// 后台进程默认使用 claude，未来可扩展支持 cursor、codex 等其他工具
+// ---------------------------------------------------------------------------
+
+/// 默认使用的 Agent 工具（后台进程）
+pub const DEFAULT_AGENT_TOOL: &str = "claude";
+
+/// 支持的 Agent 工具类型
+///
+/// 当前默认值为 `Claude`，后续可通过用户设置切换到其他工具。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentTool {
+    /// Anthropic Claude Code CLI（默认）
+    #[default]
+    Claude,
+    /// Cursor CLI（规划中）
+    Cursor,
+    /// OpenAI Codex CLI（规划中）
+    Codex,
+    /// 用户自定义工具
+    Custom(String),
+}
+
+impl AgentTool {
+    /// 返回该工具对应的可执行文件名称
+    pub fn binary_name(&self) -> &str {
+        match self {
+            AgentTool::Claude => "claude",
+            AgentTool::Cursor => "cursor",
+            AgentTool::Codex => "codex",
+            AgentTool::Custom(name) => name.as_str(),
+        }
+    }
+
+    /// 从字符串解析工具类型（不区分大小写）
+    pub fn from_str(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "claude" => AgentTool::Claude,
+            "cursor" => AgentTool::Cursor,
+            "codex" => AgentTool::Codex,
+            other => AgentTool::Custom(other.to_string()),
+        }
+    }
+
+    /// 返回工具的显示名称
+    pub fn display_name(&self) -> &str {
+        match self {
+            AgentTool::Claude => "Claude Code",
+            AgentTool::Cursor => "Cursor",
+            AgentTool::Codex => "Codex",
+            AgentTool::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
 /// Type of Claude installation
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum InstallationType {

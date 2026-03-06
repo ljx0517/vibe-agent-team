@@ -1,6 +1,7 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 
 // Declare modules
+pub mod agent_backend;
 pub mod approvals;
 pub mod checkpoint;
 pub mod claude_binary;
