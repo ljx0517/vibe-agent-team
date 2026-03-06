@@ -5,12 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::process::Stdio;
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
+use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 
 use crate::claude_binary::find_claude_binary;
-use crate::commands::agents::{get_agent, AgentDb};
-use crate::commands::message::save_message_response_internal;
+use crate::commands::agents::AgentDb;
 use crate::process::ProcessRegistryState;
 
 /// Member status stored in memory
@@ -221,7 +220,7 @@ pub struct TeammateSession {
 }
 
 /// Determine permission mode based on agent configuration
-fn get_permission_mode(
+pub(crate) fn get_permission_mode(
     enable_file_read: bool,
     enable_file_write: bool,
     enable_network: bool,
@@ -239,7 +238,7 @@ fn get_permission_mode(
 }
 
 /// Build disallowed tools list based on permissions
-fn get_disallowed_tools(
+pub(crate) fn get_disallowed_tools(
     enable_file_read: bool,
     enable_file_write: bool,
     enable_network: bool,
@@ -265,7 +264,7 @@ fn get_disallowed_tools(
 }
 
 /// Parse agent settings from JSON string
-fn parse_agent_settings(settings_json: &Option<String>) -> AgentSettings {
+pub(crate) fn parse_agent_settings(settings_json: &Option<String>) -> AgentSettings {
     match settings_json {
         Some(json) => serde_json::from_str(json).unwrap_or_default(),
         None => AgentSettings::default(),
@@ -273,7 +272,7 @@ fn parse_agent_settings(settings_json: &Option<String>) -> AgentSettings {
 }
 
 /// Parse agent hooks from JSON string
-fn parse_agent_hooks(hooks_json: &Option<String>) -> AgentHooks {
+pub(crate) fn parse_agent_hooks(hooks_json: &Option<String>) -> AgentHooks {
     match hooks_json {
         Some(json) => serde_json::from_str(json).unwrap_or_default(),
         None => AgentHooks::default(),
@@ -281,12 +280,12 @@ fn parse_agent_hooks(hooks_json: &Option<String>) -> AgentHooks {
 }
 
 /// Find and return the claude binary path
-fn find_claude_bin(app_handle: &AppHandle) -> Result<String, String> {
+pub(crate) fn find_claude_bin(app_handle: &AppHandle) -> Result<String, String> {
     find_claude_binary(app_handle)
 }
 
 /// Create a command with proper environment variables
-fn create_command_with_env(program: &str) -> Command {
+pub(crate) fn create_command_with_env(program: &str) -> Command {
     let mut cmd = Command::new(program);
 
     // Copy environment variables
@@ -337,25 +336,60 @@ fn create_command_with_env(program: &str) -> Command {
     cmd
 }
 
-/// Start a teammate agent process
-#[tauri::command]
-pub async fn start_teammate_agent(
+/// Inner core of start_teammate_agent — takes raw Arc types so it can be called
+/// from both the Tauri command and from message_middleware's auto-start logic.
+/// This is a regular (non-async) function: all operations are synchronous or fire-and-forget
+/// tokio::spawn calls, so the return value is a plain Result (Send).
+pub fn start_teammate_agent_core(
     app: AppHandle,
     project_agent_id: String,
     agent_id: String,
     project_path: String,
     project_id: String,
     model: Option<String>,
-    db: State<'_, AgentDb>,
-    registry: State<'_, ProcessRegistryState>,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    registry: std::sync::Arc<crate::process::ProcessRegistry>,
 ) -> Result<String, String> {
     info!(
-        "Starting teammate agent: {} (project_agent_id: {}) in project: {}",
+        "Starting teammate agent (core): {} (project_agent_id: {}) in project: {}",
         agent_id, project_agent_id, project_path
     );
 
-    // Get agent from database
-    let agent = get_agent(db.clone(), agent_id.clone()).await?;
+    // Query agent from DB (synchronous — this is a regular fn, no async concerns)
+    let agent = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, name, icon, color, nickname, gender, agent_type, system_prompt, default_task, model, tools, \
+             enable_file_read, enable_file_write, enable_network, hooks, settings, role_type, created_at, updated_at \
+             FROM agents WHERE id = ?1",
+            rusqlite::params![&agent_id],
+            |row| {
+                Ok(crate::commands::agents::Agent {
+                    id: Some(row.get(0)?),
+                    name: row.get(1)?,
+                    icon: row.get(2)?,
+                    color: row.get(3)?,
+                    nickname: row.get(4)?,
+                    gender: row.get(5)?,
+                    agent_type: row.get::<_, String>(6).unwrap_or_else(|_| "general-purpose".to_string()),
+                    system_prompt: row.get(7)?,
+                    default_task: row.get(8)?,
+                    model: row.get::<_, String>(9).unwrap_or_else(|_| "sonnet".to_string()),
+                    tools: row.get(10)?,
+                    enable_file_read: row.get::<_, bool>(11).unwrap_or(true),
+                    enable_file_write: row.get::<_, bool>(12).unwrap_or(true),
+                    enable_network: row.get::<_, bool>(13).unwrap_or(false),
+                    hooks: row.get(14)?,
+                    settings: row.get(15)?,
+                    role_type: row.get(16).ok(),
+                    created_at: row.get(17)?,
+                    updated_at: row.get(18)?,
+                    project_agent_id: None,
+                })
+            },
+        )
+        .map_err(|e| format!("Failed to get agent {}: {}", agent_id, e))?
+    };
 
     // Determine model to use
     let execution_model = model.unwrap_or_else(|| agent.model.clone());
@@ -364,43 +398,36 @@ pub async fn start_teammate_agent(
     let settings = parse_agent_settings(&agent.settings);
     let hooks = parse_agent_hooks(&agent.hooks);
 
-    // Use project_agent_id as session_id (no need for separate run_id)
+    // Use project_agent_id as session_id
     let session_id = project_agent_id.clone();
 
-    // Check if this session is already registered and running
-    if registry.0.exists(&session_id)? {
+    // Check if already running
+    if registry.exists(&session_id)? {
         return Err(format!(
             "Session ID {} is already in use by a running process. Please stop the existing agent first.",
             session_id
         ));
     }
 
-    // Determine if we should skip permissions (for backwards compatibility, default to true)
     let skip_permissions = true;
-
-    // Get permission mode based on agent configuration
     let permission_mode = get_permission_mode(
         agent.enable_file_read,
         agent.enable_file_write,
         agent.enable_network,
         skip_permissions,
     );
-
-    // Get disallowed tools based on permissions
     let disallowed_tools = get_disallowed_tools(
         agent.enable_file_read,
         agent.enable_file_write,
         agent.enable_network,
     );
 
-    // Get tools list from agent config
     let tools: Vec<String> = agent
         .tools
         .as_ref()
         .and_then(|t| serde_json::from_str::<Vec<String>>(t).ok())
         .unwrap_or_default();
 
-    // Build agents JSON config for --agents flag (Claude Code Subagent format)
     let mut agent_config = serde_json::json!({
         "description": agent.default_task.clone().unwrap_or_else(|| format!("Teammate agent: {}", agent.name)),
         "prompt": agent.system_prompt,
@@ -409,37 +436,25 @@ pub async fn start_teammate_agent(
         "permissionMode": permission_mode,
     });
 
-    // Add disallowed tools if any
     if !disallowed_tools.is_empty() {
         agent_config["disallowedTools"] = serde_json::json!(disallowed_tools);
     }
-
-    // Add maxTurns if specified
     if let Some(max_turns) = settings.max_turns {
         agent_config["maxTurns"] = serde_json::json!(max_turns);
     }
-
-    // Add background mode if specified
     if let Some(background) = settings.background {
         agent_config["background"] = serde_json::json!(background);
     }
-
-    // Add memory scope if specified
     if let Some(memory) = settings.memory {
         agent_config["memory"] = serde_json::json!(memory);
     }
-
-    // Add skills if specified
     if let Some(skills) = settings.skills {
         agent_config["skills"] = serde_json::json!(skills);
     }
-
-    // Add MCP servers if specified
     if let Some(mcp_servers) = settings.mcp_servers {
         agent_config["mcpServers"] = mcp_servers;
     }
 
-    // Add hooks if specified
     let has_hooks = hooks.pre_tool_use.as_ref().map_or(false, |v| !v.is_empty())
         || hooks.post_tool_use.as_ref().map_or(false, |v| !v.is_empty())
         || hooks.stop.is_some();
@@ -447,7 +462,6 @@ pub async fn start_teammate_agent(
     if has_hooks {
         let mut hooks_config = serde_json::json!({});
         let mut has_any_hook = false;
-
         if let Some(pre_tool_use) = hooks.pre_tool_use {
             if !pre_tool_use.is_empty() {
                 hooks_config["PreToolUse"] = serde_json::json!(pre_tool_use);
@@ -466,60 +480,42 @@ pub async fn start_teammate_agent(
                 has_any_hook = true;
             }
         }
-
         if has_any_hook {
             agent_config["hooks"] = hooks_config;
         }
     }
 
-    // Build command arguments for main session mode (not sub-agent)
-    // This keeps the process running and maintains conversation context
-    // If session_id exists (project_agent_id), use --resume to restore the session
-    // If session_id is empty, Claude Code will create a new session and return the session_id
     let mut args = vec![];
-
-    // Only add --resume if we have an existing session_id
     if !session_id.is_empty() {
         args.push("--resume".to_string());
         args.push(session_id.clone());
     }
-
     args.push("--output-format".to_string());
+    args.push("stream-json".to_string());
+    args.push("--input-format".to_string());
     args.push("stream-json".to_string());
     args.push("--verbose".to_string());
 
-    // Add system prompt with agent role
     if !agent.system_prompt.is_empty() {
         args.push("--system-prompt".to_string());
         args.push(agent.system_prompt.clone());
     }
-
-    // Add model if specified
     if !execution_model.is_empty() {
         args.push("--model".to_string());
         args.push(execution_model.clone());
     }
-
-    // Add permission mode
     if permission_mode == "bypassPermissions" {
         args.push("--dangerously-skip-permissions".to_string());
     }
 
-    // Find Claude binary
-    let claude_path = match find_claude_bin(&app) {
-        Ok(path) => path,
-        Err(e) => {
-            error!("Failed to find claude binary: {}", e);
-            return Err(e);
-        }
-    };
+    let claude_path = find_claude_bin(&app).map_err(|e| {
+        error!("Failed to find claude binary: {}", e);
+        e
+    })?;
 
-    info!("Claude args: {:?}", args);
+    info!("Claude args (core): {:?}", args);
 
-    // Create and spawn the process
     let mut cmd = create_command_with_env(&claude_path);
-
-    // Add environment variables for Claude Code
     if std::env::var("API_TIMEOUT_MS").is_err() {
         cmd.env("API_TIMEOUT_MS", "600000");
     }
@@ -530,229 +526,144 @@ pub async fn start_teammate_agent(
         cmd.env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
     }
 
-    // Configure process
     cmd.args(&args)
         .current_dir(&project_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Spawn the process
-    info!("Spawning teammate agent process...");
+    info!("Spawning teammate agent process (core)...");
     let mut child = cmd.spawn().map_err(|e| {
         error!("Failed to spawn Claude process: {}", e);
         format!("Failed to spawn Claude: {}", e)
     })?;
 
-    // Get stdout, stderr, stdin
     let stdout = child.stdout.take().ok_or("Failed to get stdout")?;
     let stderr = child.stderr.take().ok_or("Failed to get stderr")?;
     let stdin = child.stdin.take().ok_or("Failed to get stdin")?;
-
-    // Get PID
     let pid = child.id().unwrap_or(0);
-    info!("Teammate agent process spawned with PID: {}", pid);
+    info!("Teammate agent process spawned with PID: {} (core)", pid);
 
-    // Clone variables for async tasks
     let app_handle = app.clone();
-    let registry_clone = registry.0.clone();
+    let registry_clone = registry.clone();
     let session_id_clone = session_id.clone();
-    let project_path_clone = project_path.clone();
-    let agent_id_clone = agent_id.clone();
-    let agent_name_clone = agent.name.clone();
-    let model_clone = execution_model.clone();
-
-    // Clone registry for middleware
-    let registry_arc = registry.0.clone();
     let project_path_for_middleware = project_path.clone();
-    let agent_id_for_middleware = agent_id.clone();
     let project_id_for_middleware = project_id.clone();
+    let db_for_output = db.clone();
 
-    // Clone db for message middleware
-    let db_for_output = db.0.clone();
-
-    // Spawn stdout reader
     let stdout_task = tokio::spawn(async move {
-        let stdout_reader = TokioBufReader::new(stdout);
+        let stdout_reader = tokio::io::BufReader::new(stdout);
         let mut lines = stdout_reader.lines();
 
         while let Ok(Some(line)) = lines.next_line().await {
-            info!("Teammate stdout: {}", line);
+            info!("Teammate stdout (core): {}", line);
 
-            // Store live output
             let _ = registry_clone.append_live_output(session_id_clone.clone(), &line);
+            let _ = app_handle.emit(
+                &format!("teammate-output:{}", session_id_clone),
+                &line,
+            );
 
-            // 只使用消息中间件传递消息，不直接emit， 也不需要过滤消息，是否过滤消息由消息中间件判断
-            // Emit to frontend (skip init messages - they don't need to be displayed but are saved to DB)
-            // let should_emit = if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
-            //     !(msg["type"] == "system" && msg["subtype"] == "init")
-            // } else {
-            //     true
-            // };
-            //
-            // if should_emit {
-            //     let _ = app_handle.emit(&format!("teammate-output:{}", run_id_clone), &line);
-            //     let _ = app_handle.emit("teammate-output", &line);
-            // }
-
-            // Process teammate output through MessageMiddleware
-            // This handles: parsing, saving to DB, @mention forwarding, emitting to frontend
-            let db_for_output_clone = db_for_output.clone();
-            let registry_for_middleware = registry_arc.clone();
-            let project_path_clone = project_path_for_middleware.clone();
-            let session_id_for_middleware = session_id_clone.clone();
-            let project_id_for_mw = project_id_for_middleware.clone();
-            let app_handle_clone = app_handle.clone();
+            let db_clone = db_for_output.clone();
+            let registry_mw = registry_clone.clone();
+            let session_id_mw = session_id_clone.clone();
+            let project_id_mw = project_id_for_middleware.clone();
+            let app_clone = app_handle.clone();
 
             tokio::spawn(async move {
-                // Create middleware
                 let middleware = crate::commands::message_middleware::MessageMiddleware::new(
-                    db_for_output_clone,
-                    registry_for_middleware,
+                    db_clone,
+                    registry_mw,
                 );
-
-                // Handle outgoing message
-                match middleware.handle_outgoing(
-                    app_handle_clone,
-                    session_id_for_middleware.clone(),
-                    project_id_for_mw.clone(),
-                    line,
-                ).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::debug!("Message middleware error (non-fatal): {}", e);
-                    }
+                if let Err(e) = middleware.handle_outgoing(app_clone, session_id_mw, project_id_mw, line).await {
+                    log::debug!("Message middleware error (core, non-fatal): {}", e);
                 }
             });
         }
-
-        info!("Teammate stdout reader finished");
+        info!("Teammate stdout reader finished (core)");
     });
 
-    // Spawn stderr reader
     let app_handle_stderr = app.clone();
     let session_id_stderr = session_id.clone();
     let stderr_task = tokio::spawn(async move {
-        let stderr_reader = TokioBufReader::new(stderr);
+        let stderr_reader = tokio::io::BufReader::new(stderr);
         let mut lines = stderr_reader.lines();
-
         while let Ok(Some(line)) = lines.next_line().await {
-            error!("Teammate stderr: {}", line);
-
-            // Emit error to frontend
+            error!("Teammate stderr (core): {}", line);
             let _ = app_handle_stderr.emit(&format!("teammate-error:{}", session_id_stderr), &line);
             let _ = app_handle_stderr.emit("teammate-error", &line);
         }
-
-        info!("Teammate stderr reader finished");
+        info!("Teammate stderr reader finished (core)");
     });
 
-    // Register in process registry
     registry
-        .0
         .register_teammate_agent(
             session_id.clone(),
-            agent_id_clone.clone(),
-            agent_name_clone,
+            agent_id.clone(),
+            agent.name.clone(),
             pid,
-            project_path_clone,
-            String::new(), // No initial task
-            model_clone,
+            project_path.clone(),
+            String::new(),
+            execution_model.clone(),
             child,
             stdin,
         )
         .map_err(|e| format!("Failed to register teammate agent: {}", e))?;
 
-    info!("Registered teammate agent with session_id: {}", session_id);
+    info!("Registered teammate agent with session_id: {} (core)", session_id);
 
-    // Update member status to running and emit event
     update_member_status(&app, &project_id, &project_agent_id, "running");
 
-    // Clone db for saving messages (Arc<Mutex<Connection>> can be cloned)
-    let db_arc = db.0.clone();
-
-    // Spawn monitoring task
     let app_handle_monitor = app.clone();
-    let registry_monitor = registry.0.clone();
+    let registry_monitor = registry.clone();
     let session_id_monitor = session_id.clone();
     let project_id_for_event = project_id.clone();
+    let project_agent_id_for_monitor = project_agent_id.clone();
     tokio::spawn(async move {
-        // Wait for stdout/stderr tasks to complete
         let _ = stdout_task.await;
         let _ = stderr_task.await;
 
-        info!("Teammate agent {} finished", session_id_monitor);
+        info!("Teammate agent {} finished (core)", session_id_monitor);
 
-        // [已注释] 消息保存已由 MessageMiddleware.handle_outgoing() 实时处理，不再需要批量保存
-        // // Get live output and save all messages (thinking and response) to database
-        // if let Ok(live_output) = registry_monitor.get_live_output(run_id_monitor.clone()) {
-        //     info!("Agent output length: {} chars", live_output.len());
-        //
-        //     // Extract all messages (thinking and response)
-        //     let all_messages = extract_all_messages(&live_output);
-        //     if !all_messages.is_empty() {
-        //         info!("Found {} messages to save", all_messages.len());
-        //
-        //         // Clone values needed for spawn_blocking
-        //         let db_clone = db_arc.clone();
-        //         let project_id_for_db = project_id_for_event.clone();
-        //         let run_id_for_db = run_id_monitor.clone();
-        //         let app_clone = app_handle_monitor.clone();
-        //         let project_id_for_emit = project_id_for_event.clone();
-        //         let json_content = live_output.clone(); // Save raw json output
-        //
-        //         let result: Result<Result<usize, String>, tokio::task::JoinError> = tokio::task::spawn_blocking(move || {
-        //             let mut saved_count = 0;
-        //             for (msg_type, content) in all_messages {
-        //                 match save_message_response_internal(
-        //                     &db_clone,
-        //                     &project_id_for_db,
-        //                     &run_id_for_db,
-        //                     &content,
-        //                     &json_content,
-        //                     &msg_type,
-        //                 ) {
-        //                     Ok(msg) => {
-        //                         info!("Saved {} message: {}", msg_type, msg.id);
-        //                         saved_count += 1;
-        //                     }
-        //                     Err(e) => {
-        //                         error!("Failed to save {} message: {}", msg_type, e);
-        //                     }
-        //                 }
-        //             }
-        //             Ok(saved_count)
-        //         }).await;
-        //
-        //         match result {
-        //             Ok(Ok(count)) => {
-        //                 info!("Saved {} messages to database", count);
-        //                 // Emit message update event
-        //                 let _ = app_clone.emit("project-message-update", &project_id_for_emit);
-        //             }
-        //             Ok(Err(e)) => {
-        //                 error!("Failed to save messages: {}", e);
-        //             }
-        //             Err(e) => {
-        //                 error!("Failed to spawn blocking task: {}", e);
-        //             }
-        //         }
-        //     }
-        // }
+        let _ = registry_monitor.unregister_process(session_id_monitor.clone());
+        update_member_status(&app_handle_monitor, &project_id_for_event, &project_agent_id_for_monitor, "stopped");
 
-        // Emit completion event (新消息已通过 MessageMiddleware 实时 emit，不需要再刷新)
-        let _ = app_handle_monitor.emit(&format!("teammate-complete:{}", session_id_monitor), true);
-        let _ = app_handle_monitor.emit("teammate-complete", true);
-
-        // Update member status to completed and emit event
-        update_member_status(&app_handle_monitor, &project_id_for_event, &session_id_monitor, "completed");
-
-        // Unregister from registry
-        let _ = registry_monitor.unregister_process(session_id_monitor);
+        let _ = app_handle_monitor.emit(&format!("teammate-stopped:{}", session_id_monitor), ());
+        let _ = app_handle_monitor.emit("teammate-stopped", &session_id_monitor);
     });
 
     Ok(session_id)
 }
+
+/// Start a teammate agent process
+#[tauri::command]
+pub async fn start_teammate_agent(
+    app: AppHandle,
+    project_agent_id: String,
+    agent_id: String,
+    project_path: String,
+    project_id: String,
+    model: Option<String>,
+    db: State<'_, AgentDb>,
+    registry: State<'_, ProcessRegistryState>,
+) -> Result<String, String> {
+    info!(
+        "Starting teammate agent: {} (project_agent_id: {}) in project: {}",
+        agent_id, project_agent_id, project_path
+    );
+
+    start_teammate_agent_core(
+        app,
+        project_agent_id,
+        agent_id,
+        project_path,
+        project_id,
+        model,
+        db.0.clone(),
+        registry.0.clone(),
+    )
+}
+
 
 /// Send a message to a running teammate agent
 #[tauri::command]
@@ -763,9 +674,11 @@ pub async fn send_to_teammate(
 ) -> Result<(), String> {
     info!("Sending message to teammate agent: {}", session_id);
 
+    // Build stream-json wrapper around the raw message text before sending.
+    let json_message = crate::process::registry::build_user_message(&message);
     registry
         .0
-        .send_to_process_async(&session_id, &message)
+        .send_to_process_async(&session_id, &json_message)
         .await
 }
 
@@ -774,6 +687,7 @@ pub async fn send_to_teammate(
 pub async fn stop_teammate_agent(
     session_id: String,
     project_id: String,
+    project_agent_id: String,
     app: AppHandle,
     registry: State<'_, ProcessRegistryState>,
 ) -> Result<bool, String> {
@@ -783,8 +697,8 @@ pub async fn stop_teammate_agent(
 
     if result {
         info!("Successfully stopped teammate agent: {}", session_id);
-        // Update member status to stopped and emit event
-        update_member_status(&app, &project_id, &session_id, "stopped");
+        // Update member status to stopped and emit event (keyed by project_agent_id)
+        update_member_status(&app, &project_id, &project_agent_id, "stopped");
     } else {
         warn!("Failed to stop teammate agent: {}", session_id);
     }
