@@ -7,5 +7,6 @@ pub mod name_generator;
 pub mod proxy;
 pub mod slash_commands;
 pub mod storage;
+pub mod task_parser;
 pub mod teammate;
 pub mod usage;
