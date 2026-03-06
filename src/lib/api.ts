@@ -112,6 +112,62 @@ export interface ClaudeInstallation {
 }
 
 // Agent API types
+// ── Task Kanban Board Types ──────────────────────────────────────────────────
+
+export type TaskStatus =
+  | 'draft'
+  | 'open'
+  | 'in_progress'
+  | 'testing'
+  | 'completed'
+  | 'interrupted';
+
+export type TaskType = 'task' | 'bug';
+
+/** A task on the kanban board */
+export interface Task {
+  id: string;
+  project_id: string;
+  title: string;
+  description?: string;
+  status: TaskStatus;
+  task_type: TaskType;
+  role_type?: string;
+  assignee_agent_id?: string;
+  assignee_project_agent_id?: string;
+  assignee_agent_name?: string;
+  assignee_agent_icon?: string;
+  session_id?: string;
+  last_checkpoint_id?: string;
+  parent_task_id?: string;
+  source_message_id?: string;
+  crash_count: number;
+  qa_crash_count: number;
+  qa_fail_count: number;
+  qa_notes?: string;
+  assigned_at?: string;
+  started_execution_at?: string;
+  completed_at?: string;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Payload for task-created event */
+export interface TaskCreatedPayload {
+  project_id: string;
+  task: Task;
+}
+
+/** Payload for task-changed event */
+export interface TaskChangedPayload {
+  project_id: string;
+  task: Task;
+  old_status: string;
+}
+
+// ── End Task Kanban Board Types ──────────────────────────────────────────────
+
 export interface Agent {
   id?: string;
   name: string;
@@ -132,6 +188,8 @@ export interface Agent {
   role_type?: string;
   created_at: string;
   updated_at: string;
+  /** agent 在某个项目中的席位 ID（project_agents.id），仅 listProjectAgents 返回时携带 */
+  project_agent_id?: string;
 }
 
 export interface AgentExport {
@@ -483,10 +541,10 @@ export interface EnglishName {
 
 /**
  * Member process status
+ * project_agent_id: agent 在某个项目中的席位 ID（project_agents.id）
  */
 export interface MemberProcessStatus {
-  agent_id: string;
-  run_id: string | null;
+  project_agent_id: string;
   status: "pending" | "running" | "completed" | "stopped" | "error";
 }
 
@@ -1175,10 +1233,21 @@ export const api = {
   },
 
   /**
-   * Loads the JSONL history for a specific session
+   * Loads the JSONL history for a specific session, with optional pagination.
+   *
+   * @param limit          - max messages to return (default = all)
+   * @param offsetFromEnd  - messages to skip from the END (0 = start from last message)
+   *
+   * Example: limit=20, offsetFromEnd=0  → last 20 messages
+   *          limit=20, offsetFromEnd=20 → the 20 messages before that (older page)
    */
-  async loadSessionHistory(sessionId: string, projectId: string): Promise<any[]> {
-    return apiCall("load_session_history", { sessionId, projectId });
+  async loadSessionHistory(
+    sessionId: string,
+    projectId: string,
+    limit?: number,
+    offsetFromEnd?: number,
+  ): Promise<{ messages: any[]; total_count: number; has_more: boolean }> {
+    return apiCall("load_session_history", { sessionId, projectId, limit, offsetFromEnd });
   },
 
   /**
@@ -1205,11 +1274,11 @@ export const api = {
   },
 
   /**
-   * Continues an existing Claude Code conversation with streaming output
-   * Tries to reuse existing process first, falls back to starting new one
+   * Continues an existing Claude Code conversation with streaming output (-c flag)
+   * Uses the continue_claude_code command which passes -c to the claude binary
    */
   async continueClaudeCode(projectPath: string, prompt: string, model: string): Promise<void> {
-    return apiCall("send_to_claude_session", { projectPath, sessionId: null, prompt, model });
+    return apiCall("continue_claude_code", { projectPath, prompt, model });
   },
 
   /**
@@ -2165,13 +2234,22 @@ export const api = {
   },
 
   /**
-   * Get messages for a project
-   * @param projectId - The project ID
-   * @returns Promise resolving to array of messages
+   * Get messages for a project, with optional cursor-based pagination.
+   *
+   * @param projectId       - The project ID
+   * @param limit           - Max messages to return (default 50)
+   * @param beforeCreatedAt - Only return messages older than this timestamp (cursor for next page)
+   *
+   * Returns the last N messages in chronological order.
+   * Use `oldest_created_at` from the response as `beforeCreatedAt` for the next page.
    */
-  async getMessages(projectId: string): Promise<Message[]> {
+  async getMessages(
+    projectId: string,
+    limit?: number,
+    beforeCreatedAt?: string,
+  ): Promise<{ messages: Message[]; has_more: boolean; oldest_created_at: string | null }> {
     try {
-      return await apiCall<Message[]>("get_messages", { projectId });
+      return await apiCall("get_messages", { projectId, limit, beforeCreatedAt });
     } catch (error) {
       console.error("Failed to get messages:", error);
       throw error;
@@ -2245,6 +2323,93 @@ export const api = {
       console.error("Failed to get project member statuses:", error);
       return [];
     }
+  },
+
+  // ── Task Kanban Board ────────────────────────────────────────────────────
+
+  /** List tasks for a project. Completed tasks limited to 10 unless includeCompletedAll=true. */
+  async listTasks(projectId: string, includeCompletedAll?: boolean): Promise<Task[]> {
+    return apiCall<Task[]>("list_tasks", { projectId, includeCompletedAll });
+  },
+
+  /** Create a new task (default status: draft). */
+  async createTask(params: {
+    projectId: string;
+    title: string;
+    description?: string;
+    roleType?: string;
+    taskType?: string;
+    parentTaskId?: string;
+  }): Promise<Task> {
+    return apiCall<Task>("create_task", {
+      projectId: params.projectId,
+      title: params.title,
+      description: params.description,
+      roleType: params.roleType,
+      taskType: params.taskType,
+      parentTaskId: params.parentTaskId,
+    });
+  },
+
+  /** Update a task's content. Only allowed for draft/open/interrupted status. */
+  async updateTask(params: {
+    taskId: string;
+    title?: string;
+    description?: string;
+    roleType?: string;
+  }): Promise<Task> {
+    return apiCall<Task>("update_task", {
+      taskId: params.taskId,
+      title: params.title,
+      description: params.description,
+      roleType: params.roleType,
+    });
+  },
+
+  /** Delete a task. Only allowed for draft/interrupted status. */
+  async deleteTask(taskId: string): Promise<void> {
+    return apiCall<void>("delete_task", { taskId });
+  },
+
+  /** Confirm a task: draft/interrupted → open. Triggers auto-assignment. */
+  async confirmTask(taskId: string): Promise<Task> {
+    return apiCall<Task>("confirm_task", { taskId });
+  },
+
+  /** Interrupt a running task. Sends SIGINT and optionally rolls back checkpoint. */
+  async interruptTask(taskId: string): Promise<Task> {
+    return apiCall<Task>("interrupt_task", { taskId });
+  },
+
+  /** Manually move a task to a different status. */
+  async moveTask(taskId: string, newStatus: TaskStatus): Promise<Task> {
+    return apiCall<Task>("move_task", { taskId, newStatus });
+  },
+
+  /** Mark QA testing as passed or failed. */
+  async completeTesting(params: {
+    taskId: string;
+    passed: boolean;
+    bugDescription?: string;
+  }): Promise<Task> {
+    return apiCall<Task>("complete_testing", {
+      taskId: params.taskId,
+      passed: params.passed,
+      bugDescription: params.bugDescription,
+    });
+  },
+
+  /** Trigger message parsing for a 【技术拆分】 message. Returns number of tasks created. */
+  async triggerParseTasks(params: {
+    projectId: string;
+    messageId: string;
+    messageContent: string;
+  }): Promise<number> {
+    return apiCall<number>("trigger_parse_tasks", {
+      projectId: params.projectId,
+      messageId: params.messageId,
+      messageContent: params.messageContent,
+    });
   },
 
 };
