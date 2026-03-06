@@ -884,16 +884,38 @@ pub async fn save_claude_md_file(file_path: String, content: String) -> Result<S
     Ok("File saved successfully".to_string())
 }
 
-/// Loads the JSONL history for a specific session
+/// 分页加载会话历史的返回结构
+#[derive(serde::Serialize)]
+pub struct SessionHistoryPage {
+    /// 本次返回的消息列表
+    pub messages: Vec<serde_json::Value>,
+    /// JSONL 文件中有效消息总数
+    pub total_count: usize,
+    /// 是否还有更早的消息未加载
+    pub has_more: bool,
+}
+
+/// Loads the JSONL history for a specific session, with optional pagination.
+///
+/// Parameters:
+/// - `limit`           : max messages to return (default = all)
+/// - `offset_from_end` : how many messages from the END to skip (0 = start from last message)
+///
+/// Example: limit=20, offset_from_end=0  → last 20 messages
+///          limit=20, offset_from_end=20 → messages 21-40 from end (older page)
 #[tauri::command]
 pub async fn load_session_history(
     session_id: String,
     project_id: String,
-) -> Result<Vec<serde_json::Value>, String> {
+    limit: Option<usize>,
+    offset_from_end: Option<usize>,
+) -> Result<SessionHistoryPage, String> {
     log::info!(
-        "Loading session history for session: {} in project: {}",
+        "Loading session history for session: {} in project: {} (limit={:?}, offset_from_end={:?})",
         session_id,
-        project_id
+        project_id,
+        limit,
+        offset_from_end,
     );
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
@@ -910,17 +932,36 @@ pub async fn load_session_history(
         fs::File::open(&session_path).map_err(|e| format!("Failed to open session file: {}", e))?;
 
     let reader = BufReader::new(file);
-    let mut messages = Vec::new();
 
-    for line in reader.lines() {
-        if let Ok(line) = line {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
-                messages.push(json);
-            }
-        }
-    }
+    // 先将所有有效的原始行收集起来（只做字符串读取，尚不解析 JSON）
+    let raw_lines: Vec<String> = reader
+        .lines()
+        .filter_map(|l| l.ok())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
 
-    Ok(messages)
+    let total_count = raw_lines.len();
+    let offset = offset_from_end.unwrap_or(0);
+    let lim = limit.unwrap_or(total_count);
+
+    // 计算切片范围（从末尾方向）
+    // end   = total - offset     (不含)
+    // start = end - lim          (含)
+    let end = total_count.saturating_sub(offset);
+    let start = end.saturating_sub(lim);
+    let has_more = start > 0;
+
+    // 只解析需要的那部分行
+    let messages: Vec<serde_json::Value> = raw_lines[start..end]
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+
+    Ok(SessionHistoryPage {
+        messages,
+        total_count,
+        has_more,
+    })
 }
 
 /// Execute a new interactive Claude Code session with streaming output
@@ -1216,28 +1257,15 @@ async fn spawn_claude_process(
     let session_id_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let run_id_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    // 存储到 ProcessRegistry (新架构) + ClaudeProcessState (旧架构兼容)
+    // 存储到 ProcessRegistry (新架构)
+    // ClaudeProcessState 已废弃，仅在 cancel_claude_execution 中保留向后兼容引用
     #[allow(deprecated)]
-    let claude_state = app.state::<ClaudeProcessState>(); // ⚠️ DEPRECATED
+    let _claude_state = app.state::<ClaudeProcessState>(); // ⚠️ 仅供 cancel 回退路径使用，不在此存储 child
     let registry = app.state::<crate::process::ProcessRegistryState>();
 
-    // 用于存储 child 和 stdin 的引用，供后续使用
+    // 用于存储 child 和 stdin 的引用，供 stdout_task 注册到 ProcessRegistry 使用
     let child_arc = Arc::new(Mutex::new(Some(child)));
     let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
-
-    // ⚠️ DEPRECATED: 保留旧逻辑以向后兼容，新代码应只使用 ProcessRegistry
-    {
-        let mut current_process = claude_state.current_process.lock().await;
-        // If there's already a process running, kill it first
-        if let Some(mut existing_child) = current_process.take() {
-            log::warn!("Killing existing Claude process before starting new one");
-            let _ = existing_child.kill().await;
-        }
-        // 从 Arc 获取 child
-        if let Some(c) = child_arc.lock().unwrap().take() {
-            *current_process = Some(c);
-        }
-    }
 
     // Spawn tasks to read stdout and stderr
     let app_handle = app.clone();
@@ -1343,50 +1371,79 @@ async fn spawn_claude_process(
 
     // Wait for the process to complete
     let app_handle_wait = app.clone();
-    let claude_state_wait = claude_state.current_process.clone();
     let session_id_holder_clone3 = session_id_holder.clone();
     let run_id_holder_clone2 = run_id_holder.clone();
     let registry_clone2 = registry.0.clone();
+    // child_arc_wait 用于在 wait task 中获取退出状态
+    // - 若 stdout_task 中注册失败（child 仍在 child_arc）→ 直接 wait()
+    // - 若注册成功（child 已移入 ProcessRegistry）→ 从 Registry 取出 wait()
+    let child_arc_wait = child_arc.clone();
     tokio::spawn(async move {
         let _ = stdout_task.await;
         let _ = stderr_task.await;
 
-        // Get the child from the state to wait on it
-        let mut current_process = claude_state_wait.lock().await;
-        if let Some(mut child) = current_process.take() {
-            match child.wait().await {
-                Ok(status) => {
-                    log::info!("Claude process exited with status: {}", status);
-                    // Add a small delay to ensure all messages are processed
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    if let Some(ref session_id) = *session_id_holder_clone3.lock().unwrap() {
-                        let _ = app_handle_wait
-                            .emit(&format!("claude-complete:{}", session_id), status.success());
+        // 此时进程已退出（stdout/stderr 关闭）。获取退出状态：
+        let status_success = {
+            let maybe_child = child_arc_wait.lock().unwrap().take();
+            if let Some(mut child) = maybe_child {
+                // 注册失败路径：child 仍留在 child_arc，直接 wait()
+                match child.wait().await {
+                    Ok(status) => {
+                        log::info!("Claude process exited with status: {} (unregistered path)", status);
+                        status.success()
                     }
-                    // Also emit to the generic event for backward compatibility
-                    let _ = app_handle_wait.emit("claude-complete", status.success());
+                    Err(e) => {
+                        log::error!("Failed to wait for Claude process: {}", e);
+                        false
+                    }
                 }
-                Err(e) => {
-                    log::error!("Failed to wait for Claude process: {}", e);
-                    // Add a small delay to ensure all messages are processed
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    if let Some(ref session_id) = *session_id_holder_clone3.lock().unwrap() {
-                        let _ =
-                            app_handle_wait.emit(&format!("claude-complete:{}", session_id), false);
+            } else {
+                // 注册成功路径：child 已移入 ProcessRegistry，从中取出 wait()
+                let run_id_opt = run_id_holder_clone2.lock().unwrap().clone();
+                if let Some(ref run_id) = run_id_opt {
+                    match registry_clone2.take_process_child(run_id) {
+                        Ok(Some(mut child)) => {
+                            match child.wait().await {
+                                Ok(status) => {
+                                    log::info!("Claude process exited with status: {} (registry path)", status);
+                                    status.success()
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to wait for Claude process from registry: {}", e);
+                                    true // stdout 已正常关闭，保守判断为成功
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            log::info!("Child already removed from registry, process exited cleanly");
+                            true
+                        }
+                        Err(e) => {
+                            log::error!("Error taking child from registry: {}", e);
+                            true
+                        }
                     }
-                    // Also emit to the generic event for backward compatibility
-                    let _ = app_handle_wait.emit("claude-complete", false);
+                } else {
+                    log::warn!("No child available and no run_id, defaulting to success");
+                    true
                 }
             }
-        }
+        };
 
-        // Unregister from ProcessRegistry if we have a run_id
+        // 给消息处理留一点缓冲时间
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        if let Some(ref session_id) = *session_id_holder_clone3.lock().unwrap() {
+            let _ = app_handle_wait
+                .emit(&format!("claude-complete:{}", session_id), status_success);
+        }
+        // 同时发出通用事件以保持向后兼容
+        let _ = app_handle_wait.emit("claude-complete", status_success);
+
+        // 从 ProcessRegistry 注销
         if let Some(ref run_id) = *run_id_holder_clone2.lock().unwrap() {
             let _ = registry_clone2.unregister_process(run_id.clone());
         }
-
-        // Clear the process from state
-        *current_process = None;
     });
 
     Ok(())
@@ -1421,8 +1478,9 @@ pub async fn send_to_claude_session(
                     process_info.pid
                 );
 
-                // Send message to existing process
-                match registry.0.send_to_process_async(&process_info.run_id, &prompt).await {
+                // Build stream-json message from the raw prompt text, then send.
+                let json_prompt = crate::process::registry::build_user_message(&prompt);
+                match registry.0.send_to_process_async(&process_info.run_id, &json_prompt).await {
                     Ok(_) => {
                         log::info!("Message sent to existing Claude process");
                         return Ok(());
@@ -1705,10 +1763,9 @@ pub async fn create_checkpoint(
         .map_err(|e| format!("Failed to create checkpoint: {}", e))
 }
 
-/// Restores a session to a specific checkpoint
-#[tauri::command]
-pub async fn restore_checkpoint(
-    app: tauri::State<'_, crate::checkpoint::state::CheckpointState>,
+/// Core logic for restoring a session to a specific checkpoint, callable from within the crate
+pub(crate) async fn restore_checkpoint_internal(
+    app: &crate::checkpoint::state::CheckpointState,
     checkpoint_id: String,
     session_id: String,
     project_id: String,
@@ -1752,6 +1809,18 @@ pub async fn restore_checkpoint(
         .map_err(|e| format!("Failed to update session file: {}", e))?;
 
     Ok(result)
+}
+
+/// Restores a session to a specific checkpoint
+#[tauri::command]
+pub async fn restore_checkpoint(
+    app: tauri::State<'_, crate::checkpoint::state::CheckpointState>,
+    checkpoint_id: String,
+    session_id: String,
+    project_id: String,
+    project_path: String,
+) -> Result<crate::checkpoint::CheckpointResult, String> {
+    restore_checkpoint_internal(&app, checkpoint_id, session_id, project_id, project_path).await
 }
 
 /// Lists all checkpoints for a session
