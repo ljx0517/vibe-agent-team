@@ -5,11 +5,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
-use crate::commands::agents::AgentDb;
 use crate::commands::message::Message;
 use crate::process::ProcessRegistry;
-use crate::process::registry::build_claude_message;
-use crate::process::registry::parse_multimodal_input;
 
 /// Message types
 #[derive(Debug, Clone)]
@@ -189,8 +186,7 @@ impl MessageMiddleware {
     /// 3. Send to target process
     /// 4. Save to database
     ///
-    /// Note: This method assumes the agent is already running.
-    /// If the agent is not running, caller should start it first.
+    /// Note: If the target agent is not running, it will be auto-started before the message is sent.
     pub async fn handle_incoming(
         &self,
         app: AppHandle,
@@ -259,21 +255,61 @@ impl MessageMiddleware {
                 .query_row(params![&project_id], |row| row.get::<_, String>(0))
                 .map_err(|e| format!("Project not found: {}", e))?;
 
-            // Build JSON using build_claude_message (no lock needed)
-            let json_content = parse_multimodal_input(&content);
-            let json_content = build_claude_message(&json_content).to_string();
+            // Build stream-json message for both sending to process and database storage.
+            // build_user_message supports plain text and embedded images (@"..." syntax).
+            // For tool results or complex multi-part content, callers should build the
+            // serde_json content array themselves before calling this method.
+            let json_content = crate::process::registry::build_user_message(&content);
 
             (agent_id, agent_name, project_path, json_content)
         };
         // Lock released here
 
-        // Step 3: Send to target process (requires agent to be running)
-        let run_id = self
-            .registry
-            .find_teammate_run_id(&project_path, &target_agent_id)
-            .ok_or_else(|| "Agent is not running".to_string())?;
+        // Step 3: Find the target process, auto-starting it if needed
+        let run_id = if let Some(id) = self.registry.find_teammate_run_id(&project_path, &target_agent_id) {
+            id
+        } else {
+            info!(
+                "Target agent {} is not running; auto-starting before handle_incoming",
+                target_agent_id
+            );
 
-        // Send the message to process (lock released inside send_to_process_async)
+            // Look up project_agent_id (sync, guard dropped before any await)
+            let project_agent_id = {
+                let conn = self.db.lock().map_err(|e| e.to_string())?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT pa.id FROM project_agents pa \
+                         WHERE pa.project_id = ?1 AND pa.agent_id = ?2 \
+                         LIMIT 1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                stmt.query_row(
+                    rusqlite::params![&project_id, &target_agent_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|e| format!("project_agent_id not found: {}", e))?
+            };
+
+            let session_id = crate::commands::teammate::start_teammate_agent_core(
+                app.clone(),
+                project_agent_id,
+                target_agent_id.clone(),
+                project_path.clone(),
+                project_id.clone(),
+                None,
+                self.db.clone(),
+                self.registry.clone(),
+            )
+            .map_err(|e| format!("Failed to auto-start agent: {}", e))?;
+
+            // Small delay to let Claude initialize its stdin reader
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+
+            session_id
+        };
+
+        // json_content is already a valid stream-json string; send_to_process_async writes it as-is.
         if let Err(e) = self.registry
             .send_to_process_async(&run_id, &json_content)
             .await
@@ -341,7 +377,30 @@ impl MessageMiddleware {
         let (agent_id, agent_name, agent_icon, agent_color) =
             self.get_agent_info_by_run_id(&project_id, &run_id)?;
 
-        // Step 3: Build message
+        // Step 3: Resolve actual target — if the response contains @mention, point to that agent
+        let (target_id, target_name) = if matches!(message_type, MessageType::Response) {
+            match Self::parse_message_target(&content) {
+                Some((MessageTarget::AgentName(mention_name), _)) => {
+                    match self.find_agent_by_name(&project_id, &mention_name) {
+                        Ok(Some((mentioned_agent_id, mentioned_agent_name))) => {
+                            (mentioned_agent_id, Some(mentioned_agent_name))
+                        }
+                        _ => ("user".to_string(), Some("You".to_string())),
+                    }
+                }
+                Some((MessageTarget::RunId(ref rid), _)) => {
+                    match self.get_agent_info_by_run_id(&project_id, rid) {
+                        Ok((_, name, _, _)) => (rid.clone(), Some(name)),
+                        _ => ("user".to_string(), Some("You".to_string())),
+                    }
+                }
+                None => ("user".to_string(), Some("You".to_string())),
+            }
+        } else {
+            ("user".to_string(), Some("You".to_string()))
+        };
+
+        // Step 4: Build message
         let message = Message {
             id: Uuid::new_v4().to_string(),
             project_id: project_id.clone(),
@@ -349,23 +408,42 @@ impl MessageMiddleware {
             sender_name: agent_name,
             sender_avatar: agent_icon,
             sender_color: agent_color,
-            target_id: "user".to_string(),
-            target_name: Some("You".to_string()),
+            target_id,
+            target_name,
             content,
             json_content: Some(output.clone()),
             message_type: message_type.as_str().to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
-        // Step 4: Save to database
+        // Step 5: Save to database
         self.save_message(&message)?;
 
-        // Step 5: Check @mention and forward (if response)
+        // Step 6: Check @mention and forward (if response)
         if matches!(message_type, MessageType::Response) {
-            self.handle_mention_forward(&run_id, &project_id, &message.content).await?;
+            self.handle_mention_forward(app.clone(), &run_id, &project_id, &message.content).await?;
         }
 
-        // Step 6: Emit to frontend (skip system-init and result messages - they are saved but not displayed)
+        // Step 6b: Auto-parse 【技术拆分】 format and create draft task cards
+        if matches!(message_type, MessageType::Response) && message.content.contains("【技术拆分】") {
+            match crate::commands::task_parser::parse_and_create_tasks_internal(
+                &project_id,
+                &message.id,
+                &message.content,
+                &self.db,
+                &app,
+            ) {
+                Ok(count) if count > 0 => {
+                    info!("Auto-parsed {} tasks from 【技术拆分】 message {}", count, message.id);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("Failed to auto-parse tasks from message {}: {}", message.id, e);
+                }
+            }
+        }
+
+        // Step 7: Emit to frontend (skip system-init and result messages - they are saved but not displayed)
         if !should_skip_emit {
             let _ = app.emit("new-message", &message);
         }
@@ -469,23 +547,25 @@ impl MessageMiddleware {
         Ok((MessageType::Response, output.to_string()))
     }
 
-    /// Handle @mention forwarding for agent responses
+    /// Handle @mention forwarding for agent responses.
+    /// If the target agent is not running, it will be auto-started before the message is forwarded.
     async fn handle_mention_forward(
         &self,
+        app: tauri::AppHandle,
         source_run_id: &str,
         project_id: &str,
         content: &str,
     ) -> Result<(), String> {
         if let Some((target, message)) = Self::parse_message_target(content) {
+            let json_message = crate::process::registry::build_user_message(&message);
             match target {
                 MessageTarget::RunId(target_run_id) => {
                     info!(
-                        "Detected @run_id: mention in output from {} to {}",
+                        "Detected @run_id mention in output from {} to {}",
                         source_run_id, target_run_id
                     );
-                    // Forward directly to the target run_id
                     self.registry
-                        .send_to_process_async(&target_run_id, &message)
+                        .send_to_process_async(&target_run_id, &json_message)
                         .await?;
                 }
                 MessageTarget::AgentName(agent_name) => {
@@ -494,25 +574,76 @@ impl MessageMiddleware {
                         source_run_id, agent_name
                     );
 
-                    // Find the agent by name in the project
                     if let Some((target_agent_id, _)) = self.find_agent_by_name(project_id, &agent_name)? {
-                        // Get project path
                         let project_path = self.get_project_path(project_id)?;
 
-                        // Find the run_id for this agent in the project
                         if let Some(target_run_id) = self.registry.find_teammate_run_id(&project_path, &target_agent_id) {
                             info!(
-                                "Forwarding message from {} to agent {} (run_id: {})",
+                                "Forwarding @mention from {} to agent {} (run_id: {})",
                                 source_run_id, agent_name, target_run_id
                             );
                             self.registry
-                                .send_to_process_async(&target_run_id, &message)
+                                .send_to_process_async(&target_run_id, &json_message)
                                 .await?;
                         } else {
+                            // Agent is not running — auto-start it, then forward the message.
                             info!(
-                                "Agent {} is not running, message not forwarded",
+                                "Agent @{} is not running; auto-starting before forwarding message",
                                 agent_name
                             );
+
+                            // Look up project_agent_id (sync, guard dropped before any await)
+                            let project_agent_id = {
+                                let conn = self.db.lock().map_err(|e| e.to_string())?;
+                                let mut stmt = conn
+                                    .prepare(
+                                        "SELECT pa.id FROM project_agents pa \
+                                         WHERE pa.project_id = ?1 AND pa.agent_id = ?2 \
+                                         LIMIT 1",
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                stmt.query_row(
+                                    rusqlite::params![project_id, &target_agent_id],
+                                    |row| row.get::<_, String>(0),
+                                )
+                                .map_err(|e| format!("project_agent_id not found for @{}: {}", agent_name, e))?
+                            };
+
+                            // Start the agent (sync function, no await needed)
+                            match crate::commands::teammate::start_teammate_agent_core(
+                                app.clone(),
+                                project_agent_id,
+                                target_agent_id.clone(),
+                                project_path.clone(),
+                                project_id.to_string(),
+                                None,
+                                self.db.clone(),
+                                self.registry.clone(),
+                            ) {
+                                Ok(session_id) => {
+                                    info!(
+                                        "Auto-started agent @{} (session: {}); forwarding @mention message",
+                                        agent_name, session_id
+                                    );
+                                    // Small delay to let Claude initialize stdin reader
+                                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                                    if let Err(e) = self.registry
+                                        .send_to_process_async(&session_id, &json_message)
+                                        .await
+                                    {
+                                        log::warn!(
+                                            "Auto-started @{} but failed to send message: {}",
+                                            agent_name, e
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Failed to auto-start agent @{}: {}",
+                                        agent_name, e
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -523,16 +654,18 @@ impl MessageMiddleware {
     }
 }
 
-/// Forward message to target by directly getting stdin handle
+/// Forward message to target by directly getting stdin handle.
+/// `content` should be raw text; this function builds the stream-json wrapper.
 pub async fn forward_to_target(
     target: MessageTarget,
     content: &str,
     registry: Arc<ProcessRegistry>,
 ) -> Result<(), String> {
+    let json_message = crate::process::registry::build_user_message(content);
     match target {
         MessageTarget::RunId(run_id) => {
             info!("Forwarding message directly to run_id: {}", run_id);
-            registry.send_to_process_async(&run_id, content).await?;
+            registry.send_to_process_async(&run_id, &json_message).await?;
             Ok(())
         }
         MessageTarget::AgentName(_) => {

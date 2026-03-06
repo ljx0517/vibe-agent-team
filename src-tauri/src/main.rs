@@ -53,6 +53,10 @@ use commands::teammate::{
 use commands::message::{
     get_messages, save_message_response, send_message,
 };
+use commands::tasks::{
+    list_tasks, create_task, update_task, delete_task,
+    confirm_task, interrupt_task, move_task, complete_testing, trigger_parse_tasks,
+};
 use process::ProcessRegistryState;
 use std::sync::Mutex;
 use tauri::{Manager, Listener};
@@ -127,6 +131,24 @@ fn main() {
 
             // Re-open the connection for the app to manage
             let conn = init_database(&app.handle()).expect("Failed to initialize agents database");
+
+            // Startup reconciliation: clear stale task state from previous session
+            // in_progress tasks had running processes that are now gone → mark interrupted
+            conn.execute(
+                "UPDATE tasks SET status='interrupted',
+                 assignee_agent_id=NULL, assignee_project_agent_id=NULL,
+                 assignee_agent_name=NULL, assignee_agent_icon=NULL
+                 WHERE status='in_progress'",
+                [],
+            ).ok();
+            // testing tasks keep their status but lose stale QA assignee → buttons re-enabled
+            conn.execute(
+                "UPDATE tasks SET assignee_agent_id=NULL, assignee_project_agent_id=NULL,
+                 assignee_agent_name=NULL, assignee_agent_icon=NULL
+                 WHERE status='testing' AND assignee_project_agent_id IS NOT NULL",
+                [],
+            ).ok();
+
             app.manage(AgentDb(std::sync::Arc::new(Mutex::new(conn))));
 
             // Initialize checkpoint state
@@ -338,6 +360,16 @@ fn main() {
             send_message,
             get_messages,
             save_message_response,
+            // Task Kanban Board
+            list_tasks,
+            create_task,
+            update_task,
+            delete_task,
+            confirm_task,
+            interrupt_task,
+            move_task,
+            complete_testing,
+            trigger_parse_tasks,
             // Name Generator
             commands::name_generator::cmd_random_english_name,
             commands::name_generator::cmd_get_random_color,
