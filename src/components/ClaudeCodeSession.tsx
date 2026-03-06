@@ -147,6 +147,27 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   const isListeningRef = useRef(false);
   const sessionStartTime = useRef<number>(Date.now());
   const isIMEComposingRef = useRef(false);
+  // 追踪是否应该自动滚动到底部（用户手动上翻时暂停）
+  const shouldAutoScrollRef = useRef(true);
+  // 标记程序性滚动，避免触发 onScroll 误判
+  const isProgrammaticScrollRef = useRef(false);
+
+  // ---- 历史消息后端分页 ----
+  // 每页条数（每次向后端请求的消息数）
+  const PAGE_SIZE = 20;
+  // 从末尾已加载的消息数（用于计算下一页 offsetFromEnd）
+  const loadedFromEndRef = useRef(0);
+  // 后端返回的消息总数（JSONL 中有效行数）
+  const totalHistoryCountRef = useRef(0);
+  // 是否有更早的历史可以加载
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  // 正在加载更早历史的标志（ref 防止 stale closure，state 驱动 UI）
+  const isLoadingOlderRef = useRef(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  // 追加历史后恢复滚动位置所需数据
+  const scrollRestorationRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null);
+  // 标记本次 messages 变化是由"向前追加"引起的
+  const isPrependingRef = useRef(false);
   
   // Session metrics state for enhanced analytics
   const sessionMetrics = useRef({
@@ -309,27 +330,110 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     onStreamingChange?.(isLoading, claudeSessionId);
   }, [isLoading, claudeSessionId, onStreamingChange]);
 
-  // Auto-scroll to bottom when new messages arrive
-  useEffect(() => {
-    if (displayableMessages.length > 0) {
-      // Use a more precise scrolling method to ensure content is fully visible
-      setTimeout(() => {
-        const scrollElement = parentRef.current;
-        if (scrollElement) {
-          // First, scroll using virtualizer to get close to the bottom
-          rowVirtualizer.scrollToIndex(displayableMessages.length - 1, { align: 'end', behavior: 'auto' });
+  // 向前追加历史消息（用户上划到顶部时调用，从后端按需加载）
+  const loadOlderMessages = async () => {
+    if (isLoadingOlderRef.current || !hasMoreHistory || !session) return;
+    const el = parentRef.current;
+    if (!el) return;
 
-          // Then use direct scroll to ensure we reach the absolute bottom
-          requestAnimationFrame(() => {
-            scrollElement.scrollTo({
-              top: scrollElement.scrollHeight,
-              behavior: 'smooth'
-            });
-          });
-        }
-      }, 50);
+    isLoadingOlderRef.current = true;
+    setIsLoadingOlder(true);
+
+    // 保存当前滚动数据，追加后用于恢复位置
+    scrollRestorationRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+    };
+    isPrependingRef.current = true;
+
+    try {
+      // offsetFromEnd = 当前已从末尾加载的条数
+      const result = await api.loadSessionHistory(
+        session.id,
+        session.project_id,
+        PAGE_SIZE,
+        loadedFromEndRef.current,
+      );
+
+      const olderMessages: ClaudeStreamMessage[] = result.messages.map((entry: any) => ({
+        ...entry,
+        type: entry.type || "assistant",
+      }));
+
+      loadedFromEndRef.current += olderMessages.length;
+      setHasMoreHistory(result.has_more);
+      setMessages(prev => [...olderMessages, ...prev]);
+      // 补充 rawJsonlOutput（旧消息放前面）
+      setRawJsonlOutput(prev => [...result.messages.map((h: any) => JSON.stringify(h)), ...prev]);
+    } catch (err) {
+      console.error('[ClaudeCodeSession] Failed to load older messages:', err);
+      // 失败时回滚 prepend 标记，避免滚动位置错乱
+      isPrependingRef.current = false;
+    } finally {
+      setTimeout(() => {
+        isLoadingOlderRef.current = false;
+        setIsLoadingOlder(false);
+      }, 300);
     }
-  }, [displayableMessages.length, rowVirtualizer]);
+  };
+
+  // 用户滚动时：判断底部（决定自动跟随）+ 判断顶部（触发加载历史）
+  const handleMessagesScroll = () => {
+    if (isProgrammaticScrollRef.current) return;
+    const el = parentRef.current;
+    if (!el) return;
+
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    // 距底部 120px 以内视为"在底部"
+    shouldAutoScrollRef.current = distanceFromBottom < 120;
+
+    // 距顶部 150px 以内且有更早的历史 → 触发后端加载（不 await，异步进行）
+    if (el.scrollTop < 150 && hasMoreHistory) {
+      loadOlderMessages();
+    }
+  };
+
+  // 滚动到底部的工具函数
+  const scrollToBottomNow = (behavior: ScrollBehavior = 'auto') => {
+    const el = parentRef.current;
+    if (!el) return;
+    isProgrammaticScrollRef.current = true;
+    rowVirtualizer.scrollToIndex(displayableMessages.length - 1, { align: 'end', behavior: 'auto' });
+    requestAnimationFrame(() => {
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior });
+      }
+      // 短暂延迟后解除程序性滚动标记
+      setTimeout(() => { isProgrammaticScrollRef.current = false; }, 300);
+    });
+  };
+
+  // 有新消息时，若用户在底部则自动跟随
+  useEffect(() => {
+    if (displayableMessages.length === 0) return;
+    if (!shouldAutoScrollRef.current) return;
+    // 流式输出时用 'auto'（瞬间到位），普通新消息用 'smooth'
+    const behavior: ScrollBehavior = isLoading ? 'auto' : 'smooth';
+    setTimeout(() => scrollToBottomNow(behavior), 50);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayableMessages.length]);
+
+  // 向前追加历史消息后，恢复视觉滚动位置（避免内容插入顶部导致位置跳变）
+  useEffect(() => {
+    if (!isPrependingRef.current || !scrollRestorationRef.current) return;
+    isPrependingRef.current = false;
+    const restoration = scrollRestorationRef.current;
+    scrollRestorationRef.current = null;
+
+    requestAnimationFrame(() => {
+      const el = parentRef.current;
+      if (el) {
+        // 新 scrollHeight - 旧 scrollHeight = 新插入内容的高度，补偿到 scrollTop
+        el.scrollTop = restoration.scrollTop + (el.scrollHeight - restoration.scrollHeight);
+      }
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages.length]);
 
   // Calculate total tokens from messages
   useEffect(() => {
@@ -352,44 +456,47 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       setIsLoading(true);
       setError(null);
       
-      const history = await api.loadSessionHistory(session.id, session.project_id);
+      // 初始只请求最新的 PAGE_SIZE 条（offset_from_end=0 = 从末尾开始）
+      const history = await api.loadSessionHistory(session.id, session.project_id, PAGE_SIZE, 0);
       
       // Save session data for restoration
-      if (history && history.length > 0) {
+      if (history && history.total_count > 0) {
         SessionPersistenceService.saveSession(
           session.id,
           session.project_id,
           session.project_path,
-          history.length
+          history.total_count
         );
       }
       
       // Convert history to messages format
-      const loadedMessages: ClaudeStreamMessage[] = history.map(entry => ({
+      const loadedMessages: ClaudeStreamMessage[] = history.messages.map((entry: any) => ({
         ...entry,
         type: entry.type || "assistant"
       }));
-      
+
+      // 记录分页状态
+      totalHistoryCountRef.current = history.total_count;
+      loadedFromEndRef.current = loadedMessages.length;
+      setHasMoreHistory(history.has_more);
       setMessages(loadedMessages);
-      setRawJsonlOutput(history.map(h => JSON.stringify(h)));
+      // rawJsonlOutput 只有当前这页，新页面加载时会补充
+      setRawJsonlOutput(history.messages.map((h: any) => JSON.stringify(h)));
       
       // After loading history, we're continuing a conversation
       setIsFirstPrompt(false);
       
-      // Scroll to bottom after loading history
+      // 历史消息加载完毕后跳到底部
       setTimeout(() => {
-        if (loadedMessages.length > 0) {
-          const scrollElement = parentRef.current;
-          if (scrollElement) {
-            // Use the same improved scrolling method
-            rowVirtualizer.scrollToIndex(loadedMessages.length - 1, { align: 'end', behavior: 'auto' });
-            requestAnimationFrame(() => {
-              scrollElement.scrollTo({
-                top: scrollElement.scrollHeight,
-                behavior: 'auto'
-              });
-            });
-          }
+        const scrollElement = parentRef.current;
+        if (scrollElement && loadedMessages.length > 0) {
+          isProgrammaticScrollRef.current = true;
+          rowVirtualizer.scrollToIndex(loadedMessages.length - 1, { align: 'end', behavior: 'auto' });
+          requestAnimationFrame(() => {
+            scrollElement.scrollTo({ top: scrollElement.scrollHeight, behavior: 'auto' });
+            shouldAutoScrollRef.current = true;
+            setTimeout(() => { isProgrammaticScrollRef.current = false; }, 300);
+          });
         }
       }, 100);
     } catch (err) {
@@ -815,78 +922,79 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
         // Store the generic unlisteners for now; they may be replaced later.
         unlistenRefs.current = [genericOutputUnlisten, genericErrorUnlisten, genericCompleteUnlisten];
+      }
 
-        // --------------------------------------------------------------------
-        // 2️⃣  Auto-checkpoint logic moved after listener setup (unchanged)
-        // --------------------------------------------------------------------
+      // --------------------------------------------------------------------
+      // 以下代码始终执行：无论 listeners 是否已存在，消息添加和 API 调用都必须发生
+      // 这修复了当 isListeningRef=true 时消息和 API 调用被静默丢弃的竞态问题
+      // --------------------------------------------------------------------
 
-        // Add the user message immediately to the UI (after setting up listeners)
-        const userMessage: ClaudeStreamMessage = {
-          type: "user",
-          message: {
-            content: [
-              {
-                type: "text",
-                text: prompt
-              }
-            ]
-          }
-        };
-        setMessages(prev => [...prev, userMessage]);
-        
-        // Update session metrics
-        sessionMetrics.current.promptsSent += 1;
-        sessionMetrics.current.lastActivityTime = Date.now();
-        if (!sessionMetrics.current.firstMessageTime) {
-          sessionMetrics.current.firstMessageTime = Date.now();
+      // 立即将用户消息添加到 UI
+      const userMessage: ClaudeStreamMessage = {
+        type: "user",
+        message: {
+          content: [
+            {
+              type: "text",
+              text: prompt
+            }
+          ]
         }
-        
-        // Track model changes
-        const lastModel = sessionMetrics.current.modelChanges.length > 0 
-          ? sessionMetrics.current.modelChanges[sessionMetrics.current.modelChanges.length - 1].to
-          : (sessionMetrics.current.wasResumed ? 'sonnet' : model); // Default to sonnet if resumed
-        
-        if (lastModel !== model) {
-          sessionMetrics.current.modelChanges.push({
-            from: lastModel,
-            to: model,
-            timestamp: Date.now()
-          });
-        }
-        
-        // Track enhanced prompt submission
-        const codeBlockMatches = prompt.match(/```[\s\S]*?```/g) || [];
-        const hasCode = codeBlockMatches.length > 0;
-        const conversationDepth = messages.filter(m => m.user_message).length;
-        const sessionAge = sessionStartTime.current ? Date.now() - sessionStartTime.current : 0;
-        const wordCount = prompt.split(/\s+/).filter(word => word.length > 0).length;
-        
-        trackEvent.enhancedPromptSubmitted({
-          prompt_length: prompt.length,
-          model: model,
-          has_attachments: false, // TODO: Add attachment support when implemented
-          source: 'keyboard', // TODO: Track actual source (keyboard vs button)
-          word_count: wordCount,
-          conversation_depth: conversationDepth,
-          prompt_complexity: wordCount < 20 ? 'simple' : wordCount < 100 ? 'moderate' : 'complex',
-          contains_code: hasCode,
-          language_detected: hasCode ? codeBlockMatches?.[0]?.match(/```(\w+)/)?.[1] : undefined,
-          session_age_ms: sessionAge
+      };
+      setMessages(prev => [...prev, userMessage]);
+
+      // 更新会话指标
+      sessionMetrics.current.promptsSent += 1;
+      sessionMetrics.current.lastActivityTime = Date.now();
+      if (!sessionMetrics.current.firstMessageTime) {
+        sessionMetrics.current.firstMessageTime = Date.now();
+      }
+
+      // 追踪模型变化
+      const lastModel = sessionMetrics.current.modelChanges.length > 0
+        ? sessionMetrics.current.modelChanges[sessionMetrics.current.modelChanges.length - 1].to
+        : (sessionMetrics.current.wasResumed ? 'sonnet' : model);
+
+      if (lastModel !== model) {
+        sessionMetrics.current.modelChanges.push({
+          from: lastModel,
+          to: model,
+          timestamp: Date.now()
         });
+      }
 
-        // Execute the appropriate command
-        if (effectiveSession && !isFirstPrompt) {
-          console.log('[ClaudeCodeSession] Resuming session:', effectiveSession.id);
-          trackEvent.sessionResumed(effectiveSession.id);
-          trackEvent.modelSelected(model);
-          await api.resumeClaudeCode(projectPath, effectiveSession.id, prompt, model);
-        } else {
-          console.log('[ClaudeCodeSession] Starting new session');
-          setIsFirstPrompt(false);
-          trackEvent.sessionCreated(model, 'prompt_input');
-          trackEvent.modelSelected(model);
-          await api.executeClaudeCode(projectPath, prompt, model);
-        }
+      // 追踪提交埋点
+      const codeBlockMatches = prompt.match(/```[\s\S]*?```/g) || [];
+      const hasCode = codeBlockMatches.length > 0;
+      const conversationDepth = messages.filter(m => m.user_message).length;
+      const sessionAge = sessionStartTime.current ? Date.now() - sessionStartTime.current : 0;
+      const wordCount = prompt.split(/\s+/).filter(word => word.length > 0).length;
+
+      trackEvent.enhancedPromptSubmitted({
+        prompt_length: prompt.length,
+        model: model,
+        has_attachments: false,
+        source: 'keyboard',
+        word_count: wordCount,
+        conversation_depth: conversationDepth,
+        prompt_complexity: wordCount < 20 ? 'simple' : wordCount < 100 ? 'moderate' : 'complex',
+        contains_code: hasCode,
+        language_detected: hasCode ? codeBlockMatches?.[0]?.match(/```(\w+)/)?.[1] : undefined,
+        session_age_ms: sessionAge
+      });
+
+      // 执行 API 调用（始终执行，不受 isListeningRef 影响）
+      if (effectiveSession && !isFirstPrompt) {
+        console.log('[ClaudeCodeSession] Resuming session:', effectiveSession.id);
+        trackEvent.sessionResumed(effectiveSession.id);
+        trackEvent.modelSelected(model);
+        await api.resumeClaudeCode(projectPath, effectiveSession.id, prompt, model);
+      } else {
+        console.log('[ClaudeCodeSession] Starting new session');
+        setIsFirstPrompt(false);
+        trackEvent.sessionCreated(model, 'prompt_input');
+        trackEvent.modelSelected(model);
+        await api.executeClaudeCode(projectPath, prompt, model);
       }
     } catch (err) {
       console.error("Failed to send prompt:", err);
@@ -1251,7 +1359,24 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       style={{
         contain: 'strict',
       }}
+      onScroll={handleMessagesScroll}
     >
+      {/* 顶部：加载更早历史的指示器 */}
+      {hasMoreHistory && (
+        <div className="flex items-center justify-center py-3">
+          {isLoadingOlder ? (
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <div className="rotating-symbol text-primary h-3 w-3" />
+              <span>加载历史消息...</span>
+            </div>
+          ) : (
+            <span className="text-xs text-muted-foreground/60 select-none">
+              ↑ 继续向上滚动加载更早的消息
+            </span>
+          )}
+        </div>
+      )}
+
       <div
         className="relative w-full max-w-6xl mx-auto px-4 pt-8 pb-4"
         style={{
@@ -1515,22 +1640,9 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
                       variant="ghost"
                       size="sm"
                       onClick={() => {
-                        // Use the improved scrolling method for manual scroll to bottom
-                        if (displayableMessages.length > 0) {
-                          const scrollElement = parentRef.current;
-                          if (scrollElement) {
-                            // First, scroll using virtualizer to get close to the bottom
-                            rowVirtualizer.scrollToIndex(displayableMessages.length - 1, { align: 'end', behavior: 'auto' });
-
-                            // Then use direct scroll to ensure we reach the absolute bottom
-                            requestAnimationFrame(() => {
-                              scrollElement.scrollTo({
-                                top: scrollElement.scrollHeight,
-                                behavior: 'smooth'
-                              });
-                            });
-                          }
-                        }
+                        // 手动点击"到底部"时，重新开启自动跟随并立即滚动
+                        shouldAutoScrollRef.current = true;
+                        scrollToBottomNow('smooth');
                       }}
                       className="px-3 py-2 hover:bg-accent rounded-none"
                     >
@@ -1553,9 +1665,8 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
               isLoading={isLoading}
               disabled={!projectPath}
               projectPath={projectPath}
-              projectId={effectiveSession?.project_id || projectPath?.replace(/[^a-zA-Z0-9]/g, '-')}
+              projectId={effectiveSession?.project_id || projectId || projectPath?.replace(/[^a-zA-Z0-9]/g, '-')}
               onSendToAgent={handleSendToAgent}
-              projectId={projectId}
               extraMenuItems={
                 <>
                   {effectiveSession && (

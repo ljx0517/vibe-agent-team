@@ -8,7 +8,7 @@ import { Card } from "@/components/ui/card";
 import { Toast, ToastContainer } from "@/components/ui/toast";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, type Agent, type EnglishName } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { cn, ROLE_TYPE_OPTIONS } from "@/lib/utils";
 import MDEditor from "@uiw/react-md-editor";
 import { type AgentIconName } from "./CCAgents";
 import { IconPicker, ICON_MAP } from "./IconPicker";
@@ -54,7 +54,7 @@ export const CreateAgent: React.FC<CreateAgentProps> = ({
   const [selectedIcon, setSelectedIcon] = useState<AgentIconName>((agent?.icon as AgentIconName) || "bot");
   const [systemPrompt, setSystemPrompt] = useState(agent?.system_prompt || "");
   const [defaultTask, setDefaultTask] = useState(agent?.default_task || "");
-  const [roleType, setRoleType] = useState(agent?.role_type || defaultRoleType || "general");
+  const [roleType, setRoleType] = useState(agent?.role_type || defaultRoleType || "teammate");
   const [gender, setGender] = useState(agent?.gender || "");
   const [nickname, setNickname] = useState(agent?.nickname || "");
   const [color, setColor] = useState(agent?.color || "");
@@ -309,10 +309,11 @@ export const CreateAgent: React.FC<CreateAgentProps> = ({
                       <SelectValue placeholder="Select role type" />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="general">General Purpose</SelectItem>
-                      <SelectItem value="teamlead">Team Lead</SelectItem>
-                      <SelectItem value="developer">Developer</SelectItem>
-                      <SelectItem value="reviewer">Reviewer</SelectItem>
+                      {ROLE_TYPE_OPTIONS.map((role) => (
+                        <SelectItem key={role.value} value={role.value}>
+                          {role.label}（{role.labelZh}）
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                   <p className="text-caption text-muted-foreground">

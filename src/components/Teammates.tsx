@@ -38,7 +38,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { api, type Agent } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { cn, ROLE_TYPE_OPTIONS, getRoleLabel } from "@/lib/utils";
 import { Toast, ToastContainer } from "@/components/ui/toast";
 import { CreateAgent } from "./CreateAgent";
 import { ICON_MAP } from "./IconPicker";
@@ -84,12 +84,10 @@ export const Teammates: React.FC<TeammatesProps> = ({ onBack, className }) => {
   const [sortBy, setSortBy] = useState<"name" | "created_at">("created_at");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
 
-  // Role filter options
+  // Role filter options — derived from canonical ROLE_TYPE_OPTIONS
   const roleOptions = [
     { value: "all", label: "All Roles" },
-    { value: "teamlead", label: "Team Lead" },
-    { value: "teammate", label: "Teammate" },
-    { value: "general", label: "General" },
+    ...ROLE_TYPE_OPTIONS.map((r) => ({ value: r.value, label: r.label })),
   ];
 
   // Sort options
@@ -400,7 +398,7 @@ export const Teammates: React.FC<TeammatesProps> = ({ onBack, className }) => {
                             </h3>
                             <div className="flex items-center gap-2 mb-2">
                               <Badge variant="secondary" className="text-xs">
-                                {teammate.role_type || 'general'}
+                                {getRoleLabel(teammate.role_type)}
                               </Badge>
                             </div>
                             {teammate.nickname && (

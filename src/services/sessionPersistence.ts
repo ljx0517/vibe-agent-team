@@ -150,9 +150,9 @@ export class SessionPersistenceService {
       const sessionData = this.loadSession(sessionId);
       if (!sessionData) return false;
 
-      // Try to verify the session exists on disk by loading its history
-      const history = await api.loadSessionHistory(sessionId, projectId);
-      return history && history.length > 0;
+      // 只请求 1 条消息来确认 session 是否存在（避免加载全部历史）
+      const result = await api.loadSessionHistory(sessionId, projectId, 1, 0);
+      return result.total_count > 0;
     } catch (error) {
       console.error('Failed to check session restorability:', error);
       return false;
