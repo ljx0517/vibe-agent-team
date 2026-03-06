@@ -4,6 +4,104 @@
 
 ### Author: Jaxon
 
+### 🔧 Feat — 左侧一级导航增加 MCP 入口
+
+- **ThreeLevelLayout.tsx**：在左侧一级目录（globalNavItems）中新增「MCP」按钮（Network 图标）
+- 点击后主内容区展示现有 MCP Servers 页面（MCPManager：Manage Model Context Protocol servers）
+- 新增 `renderMCPPage()`，与设置、成员管理同级；返回时回到「项目」导航
+
+### 🐛 Perf — MCP 页面加载体验：去掉整页转圈
+
+- **原因**：进入 MCP 页时先调后端 `mcp_list`（执行 `claude mcp list` 子进程），前端在拿到结果前整页显示 loading，导致「先转圈」。
+- **改动**：**MCPManager.tsx** 改为「框架优先」——标题 + 三个 Tab（Servers / Add Server / Import-Export）立即渲染；仅「Servers」Tab 内的列表区随 `loading` 在卡片内转圈，Add Server 与 Import/Export 不依赖列表，立即可点。
+- 效果：页面骨架秒出，只有服务器列表区域在拉取数据时转圈。
+
+---
+
+### 🔧 Feat — 任务自动调度系统全链路接入
+
+**Phase 1: 后端接入（parse + schedule → 消息流）**
+
+**1.1 message_middleware 接入 task_parser（已有）**：
+- `handle_outgoing` 检测 TeamLead【技术拆分】消息 → `parse_and_create_tasks_internal`
+
+**1.2 tasks.rs 补充命令**：
+- 新增 `batch_confirm_tasks`：批量 draft→open + 触发 `try_auto_assign_tasks`
+- 新增 `assign_task`：手动指派任务给指定 project_agent，更新 assignee 字段
+- 重构：提取 `task_from_row` + `TASK_SELECT_COLS` 消除 6 处重复代码
+- 新增 `touches_files` 字段到所有 SELECT/Task 构建
+- 注册到 `main.rs` invoke_handler
+
+**1.3 调度触发点（已有）**：
+- `confirm_task` / `batch_confirm_tasks` → `try_auto_assign_tasks`
+- `complete_testing(failed)` → `try_auto_assign_tasks`
+- `teammate.rs` 进程退出 → `try_auto_assign_tasks`
+
+**1.4 输出标记检测 → 状态流转**：
+- `message_middleware.rs` 新增 `handle_task_markers` 方法
+- 检测 `【任务完成】` → in_progress→testing，清空 assignee，存储 `files_changed` 到 `touches_files`
+- 检测 `【QA通过】` → testing→completed
+- 检测 `【QA不通过】` → testing→open，qa_fail_count++，存储 qa_notes
+- `extract_marker_json`：支持标记后内嵌 JSON 解析（含 brace-matching fallback）
+- 每次状态变更后 emit `task-changed:{project_id}` + 触发 `try_auto_assign_tasks`
+
+**Phase 2: 前端**
+
+**2.1 api.ts**：
+- 新增 `batchConfirmTasks(projectId)` / `assignTask(taskId, projectAgentId)`
+- Task 接口增加 `touches_files?: string`
+
+**2.2 TaskBoard.tsx 增强（已有完整看板）**：
+- 顶部工具栏：新增"全部确认 (N)"按钮，batch draft→open
+- GenericTaskCard：open 状态新增手动指派按钮（UserPlus 图标），展开成员列表选择
+- 已指派的 open 卡片显示"已指派给 XXX，等待执行…"
+
+**2.3 ThreeLevelLayout 集成（已有）**：chat/board 视图切换
+
+**Phase 3: 增强**
+
+**3.1 混合调度 — task_scheduler.rs 三模式匹配**：
+- Mode 1：`assignee_project_agent_id` 有值 → 直接启动指定 agent
+- Mode 2：`role_type` 有值 → 按角色匹配空闲 agent（原有逻辑）
+- Mode 3：无 role_type → 任何非 teamlead/pm 的空闲 agent 可领取
+
+**3.2 文件冲突检测**：
+- `agents.rs`：tasks 表新增 `touches_files TEXT` 列（含 ALTER TABLE 迁移）
+- `task_scheduler.rs`：新增 `has_file_conflict()` 函数
+  - 解析当前任务和所有 in_progress 任务的 `touches_files`（JSON 数组）
+  - 检测文件路径交集，有交集则跳过分配
+- 在分配前调用 `has_file_conflict`，冲突时 skip 并 log
+
+**DB 迁移**：`ALTER TABLE tasks ADD COLUMN touches_files TEXT`（`agents.rs` init_database 中）
+
+**验证**：`cargo check` 零错误 / `cargo test --lib` 36 pass（1 pre-existing fail in approvals）
+
+---
+
+### 🔧 Feat — 新建 task-execution Skill（团队任务执行协议）
+
+**新建文件**：
+- `src-tauri/src/commands/templates/task-execution/SKILL.md`
+
+**功能**：
+- 定义任务生命周期状态机：draft → open → in_progress → testing → done（QA 不通过回 open）
+- 任务领取规则：指定分配 > role_type 匹配 > 开放领取
+- 【任务完成】混合标记格式：中文标记 + 内嵌 JSON（task, summary, files_changed, test_result, remaining_issues）
+- 【QA通过】/【QA不通过】标记格式：供 message_middleware 自动检测状态流转
+- 文件冲突避免协议：检测到并发修改时 @TeamLead 报告
+- 阻塞升级规则：依赖阻塞→TeamLead，需求不清→PM，技术不确定→TeamLead
+- 各角色特定行为规范（TeamLead/开发/QA/PM）
+
+**同步修改**：
+- `src-tauri/src/commands/storage.rs`：在 `execute_project_team_skill` 中新增 task-execution skill 安装逻辑（`include_str!` + 写入 `.claude/skills/task-execution/SKILL.md`）
+
+**设计决策**（来自与用户讨论）：
+- Skill 受众：写给项目中的 AI Teammate，注入到 system prompt
+- 完成标记格式：混合模式（人类可读中文标记 + 机器可解析 JSON）
+- 存放位置：项目模板目录，通过 `include_str!` 编译进二进制
+
+**验证**：`cargo check` 零错误通过
+
 ### 🚀 Feat — Task Kanban Board 完整实现（25 个 Todo 全部完成）
 
 **后端 Rust（新建/修改 9 个文件）**：

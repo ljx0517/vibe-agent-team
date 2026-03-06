@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   Plus, AlertTriangle, Clock, CheckCircle2, XCircle,
-  ChevronDown, Edit2, Trash2, StopCircle, X, Bug,
+  ChevronDown, Edit2, Trash2, StopCircle, X, Bug, CheckCheck, UserPlus,
 } from 'lucide-react';
 import { cn, getRoleLabel } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -643,7 +643,29 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   // ── 按状态获取任务 ───────────────────────────────────────────────────────────
   const getTasksByStatus = (status: TaskStatus) => tasks.filter(t => t.status === status);
 
+  const handleBatchConfirm = async () => {
+    try {
+      const confirmed = await api.batchConfirmTasks(projectId);
+      setTasks(prev => {
+        const confirmedIds = new Set(confirmed.map(t => t.id));
+        return prev.map(t => confirmedIds.has(t.id) ? confirmed.find(c => c.id === t.id)! : t);
+      });
+    } catch (err) {
+      console.error('[TaskBoard] batchConfirmTasks failed:', err);
+    }
+  };
+
+  const handleAssignTask = async (taskId: string, projectAgentId: string) => {
+    try {
+      const updated = await api.assignTask(taskId, projectAgentId);
+      setTasks(prev => prev.map(t => t.id === updated.id ? updated : t));
+    } catch (err) {
+      console.error('[TaskBoard] assignTask failed:', err);
+    }
+  };
+
   // ── 统计 ─────────────────────────────────────────────────────────────────────
+  const draftCount = tasks.filter(t => t.status === 'draft').length;
   const parsedCount = tasks.filter(t => t.source_message_id).length;
 
   if (loading) {
@@ -669,6 +691,18 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
           <Plus className="w-3.5 h-3.5 mr-1" />
           新建任务
         </Button>
+
+        {draftCount > 0 && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs border-green-300 text-green-600 hover:bg-green-50"
+            onClick={handleBatchConfirm}
+          >
+            <CheckCheck className="w-3.5 h-3.5 mr-1" />
+            全部确认 ({draftCount})
+          </Button>
+        )}
 
         {parsedCount > 0 && (
           <button
@@ -714,12 +748,14 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
                       key={task.id}
                       task={task}
                       hasMatchingAgent={hasMatchingAgent}
+                      projectMembers={projectMembers}
                       onConfirm={handleConfirmTask}
                       onDelete={handleDeleteTask}
                       onInterrupt={handleInterruptTask}
                       onPassTest={handlePassTest}
                       onFailTest={t => setFailingTask(t)}
                       onEdit={t => setEditingTask(t)}
+                      onAssign={handleAssignTask}
                       onOpenDetail={t => setSelectedTask(t)}
                     />
                   ))}
@@ -790,24 +826,28 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
 interface TaskCardWrapperProps {
   task: Task;
   hasMatchingAgent: (roleType?: string) => boolean;
+  projectMembers: TaskBoardProps['projectMembers'];
   onConfirm: (id: string) => void;
   onDelete: (id: string) => void;
   onInterrupt: (id: string) => void;
   onPassTest: (id: string) => void;
   onFailTest: (task: Task) => void;
   onEdit: (task: Task) => void;
+  onAssign: (taskId: string, projectAgentId: string) => void;
   onOpenDetail: (task: Task) => void;
 }
 
 const TaskCardWrapper: React.FC<TaskCardWrapperProps> = ({
   task,
   hasMatchingAgent,
+  projectMembers,
   onConfirm,
   onDelete,
   onInterrupt,
   onPassTest,
   onFailTest,
   onEdit,
+  onAssign,
   onOpenDetail,
 }) => {
   switch (task.status) {
@@ -833,9 +873,11 @@ const TaskCardWrapper: React.FC<TaskCardWrapperProps> = ({
         <GenericTaskCard
           task={task}
           hasMatchingAgent={hasMatchingAgent}
+          projectMembers={projectMembers}
           onConfirm={onConfirm}
           onDelete={onDelete}
           onEdit={onEdit}
+          onAssign={onAssign}
           onOpenDetail={onOpenDetail}
         />
       );
@@ -847,20 +889,25 @@ const TaskCardWrapper: React.FC<TaskCardWrapperProps> = ({
 interface GenericTaskCardProps {
   task: Task;
   hasMatchingAgent: (roleType?: string) => boolean;
+  projectMembers: TaskBoardProps['projectMembers'];
   onConfirm: (id: string) => void;
   onDelete: (id: string) => void;
   onEdit: (task: Task) => void;
+  onAssign: (taskId: string, projectAgentId: string) => void;
   onOpenDetail: (task: Task) => void;
 }
 
 const GenericTaskCard: React.FC<GenericTaskCardProps> = ({
   task,
   hasMatchingAgent,
+  projectMembers,
   onConfirm,
   onDelete,
   onEdit,
+  onAssign,
   onOpenDetail,
 }) => {
+  const [showAssign, setShowAssign] = useState(false);
   const matchingAgent = hasMatchingAgent(task.role_type);
 
   return (
@@ -899,10 +946,14 @@ const GenericTaskCard: React.FC<GenericTaskCardProps> = ({
         <p className="text-xs text-gray-400 line-clamp-2 mb-2">{task.description}</p>
       )}
 
-      {/* open 状态：等待认领提示 */}
+      {/* open 状态：等待认领提示 + 手动指派 */}
       {task.status === 'open' && (
         <div className="mb-2">
-          {!matchingAgent ? (
+          {task.assignee_agent_name ? (
+            <p className="text-xs text-blue-500">
+              已指派给 {task.assignee_agent_name}，等待执行…
+            </p>
+          ) : !matchingAgent ? (
             <div className="flex items-center gap-1 text-xs text-orange-600 bg-orange-50 rounded px-2 py-1">
               <AlertTriangle className="w-3 h-3" />
               项目中无此类型 Agent
@@ -916,6 +967,22 @@ const GenericTaskCard: React.FC<GenericTaskCardProps> = ({
             <span className="text-xs bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded mt-1 inline-block">
               QA 失败 {task.qa_fail_count} 次
             </span>
+          )}
+          {showAssign && (
+            <div className="mt-1 bg-gray-50 border rounded p-2 space-y-1">
+              <p className="text-xs text-gray-500 font-medium">指派给：</p>
+              {projectMembers
+                .filter(m => m.role_type !== 'teamlead' && m.role_type !== 'pm')
+                .map(m => (
+                  <button
+                    key={m.id}
+                    className="w-full text-left text-xs px-2 py-1 rounded hover:bg-blue-50 hover:text-blue-600 truncate"
+                    onClick={() => { onAssign(task.id, m.id); setShowAssign(false); }}
+                  >
+                    {m.name} ({getRoleLabel(m.role_type, 'zh')})
+                  </button>
+                ))}
+            </div>
           )}
         </div>
       )}
@@ -950,6 +1017,16 @@ const GenericTaskCard: React.FC<GenericTaskCardProps> = ({
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
             </>
+          )}
+
+          {task.status === 'open' && !task.assignee_agent_id && (
+            <button
+              onClick={() => setShowAssign(!showAssign)}
+              className="p-1 text-gray-400 hover:text-blue-500 rounded hover:bg-blue-50"
+              title="手动指派"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+            </button>
           )}
 
           {task.status === 'interrupted' && (

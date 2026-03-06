@@ -145,6 +145,7 @@ export interface Task {
   qa_crash_count: number;
   qa_fail_count: number;
   qa_notes?: string;
+  touches_files?: string;
   assigned_at?: string;
   started_execution_at?: string;
   completed_at?: string;
@@ -2397,6 +2398,16 @@ export const api = {
       passed: params.passed,
       bugDescription: params.bugDescription,
     });
+  },
+
+  /** Batch confirm all draft tasks in a project → open. Triggers auto-assignment. */
+  async batchConfirmTasks(projectId: string): Promise<Task[]> {
+    return apiCall<Task[]>("batch_confirm_tasks", { projectId });
+  },
+
+  /** Manually assign a task to a specific project agent. */
+  async assignTask(taskId: string, projectAgentId: string): Promise<Task> {
+    return apiCall<Task>("assign_task", { taskId, projectAgentId });
   },
 
   /** Trigger message parsing for a 【技术拆分】 message. Returns number of tasks created. */

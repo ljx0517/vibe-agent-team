@@ -424,7 +424,12 @@ impl MessageMiddleware {
             self.handle_mention_forward(app.clone(), &run_id, &project_id, &message.content).await?;
         }
 
-        // Step 6b: Auto-parse 【技术拆分】 format and create draft task cards
+        // Step 6b: Detect task completion / QA markers and trigger status transitions
+        if matches!(message_type, MessageType::Response) {
+            self.handle_task_markers(&app, &run_id, &project_id, &message.content).await;
+        }
+
+        // Step 6c: Auto-parse 【技术拆分】 format and create draft task cards
         if matches!(message_type, MessageType::Response) && message.content.contains("【技术拆分】") {
             match crate::commands::task_parser::parse_and_create_tasks_internal(
                 &project_id,
@@ -545,6 +550,185 @@ impl MessageMiddleware {
 
         // Fallback: treat as response
         Ok((MessageType::Response, output.to_string()))
+    }
+
+    /// Detect 【任务完成】/【QA通过】/【QA不通过】 markers in agent output and trigger
+    /// the corresponding task status transitions.
+    async fn handle_task_markers(
+        &self,
+        app: &AppHandle,
+        run_id: &str,
+        project_id: &str,
+        content: &str,
+    ) {
+        if content.contains("【任务完成】") {
+            self.on_task_completed(app, run_id, project_id, content).await;
+        } else if content.contains("【QA通过】") {
+            self.on_qa_passed(app, run_id, project_id, content).await;
+        } else if content.contains("【QA不通过】") {
+            self.on_qa_failed(app, run_id, project_id, content).await;
+        }
+    }
+
+    /// Parse the JSON payload embedded after a marker like 【任务完成】.
+    fn extract_marker_json<'a>(content: &'a str, marker: &str) -> Option<serde_json::Value> {
+        let start = content.find(marker)?;
+        let after = &content[start + marker.len()..];
+        let trimmed = after.trim_start();
+        serde_json::from_str::<serde_json::Value>(trimmed).ok().or_else(|| {
+            // Try extracting JSON between first { and matching }
+            let open = trimmed.find('{')?;
+            let slice = &trimmed[open..];
+            let mut depth = 0i32;
+            for (i, ch) in slice.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return serde_json::from_str(&slice[..=i]).ok();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })
+    }
+
+    /// Find the in_progress task assigned to this agent (by project_agent_id = run_id).
+    fn find_active_task(&self, run_id: &str, expected_status: &str) -> Option<(String, String)> {
+        let conn = self.db.lock().ok()?;
+        conn.query_row(
+            "SELECT id, project_id FROM tasks
+             WHERE assignee_project_agent_id = ?1 AND status = ?2
+             LIMIT 1",
+            params![run_id, expected_status],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .ok()
+    }
+
+    /// Agent output 【任务完成】 → in_progress → testing, clear assignee, store files_changed.
+    async fn on_task_completed(&self, app: &AppHandle, run_id: &str, project_id: &str, content: &str) {
+        let json = Self::extract_marker_json(content, "【任务完成】");
+        let files_changed = json.as_ref()
+            .and_then(|j| j.get("files_changed"))
+            .and_then(|v| serde_json::to_string(v).ok());
+
+        let task_info = self.find_active_task(run_id, "in_progress");
+        let (task_id, task_project_id) = match task_info {
+            Some(t) => t,
+            None => {
+                info!("handle_task_markers: no in_progress task for run_id={}, skipping", run_id);
+                return;
+            }
+        };
+
+        {
+            if let Ok(conn) = self.db.lock() {
+                let _ = conn.execute(
+                    "UPDATE tasks SET status = 'testing',
+                     assignee_agent_id = NULL, assignee_project_agent_id = NULL,
+                     assignee_agent_name = NULL, assignee_agent_icon = NULL,
+                     touches_files = ?1
+                     WHERE id = ?2",
+                    params![&files_changed, &task_id],
+                );
+            }
+        }
+
+        info!("task_marker: task {} → testing (via 【任务完成】)", task_id);
+        let _ = app.emit(
+            &format!("task-changed:{}", task_project_id),
+            serde_json::json!({"project_id": &task_project_id, "task_id": &task_id, "old_status": "in_progress", "new_status": "testing"}),
+        );
+
+        // Trigger QA auto-assignment
+        let db_arc = self.db.clone();
+        let registry_arc = self.registry.clone();
+        let app_clone = app.clone();
+        let pid = task_project_id.clone();
+        tokio::spawn(async move {
+            crate::commands::task_scheduler::try_auto_assign_tasks(pid, db_arc, registry_arc, app_clone).await;
+        });
+    }
+
+    /// QA Agent output 【QA通过】 → testing → completed.
+    async fn on_qa_passed(&self, app: &AppHandle, run_id: &str, _project_id: &str, _content: &str) {
+        let task_info = self.find_active_task(run_id, "testing");
+        let (task_id, task_project_id) = match task_info {
+            Some(t) => t,
+            None => {
+                info!("handle_task_markers: no testing task for run_id={} (QA通过), skipping", run_id);
+                return;
+            }
+        };
+
+        {
+            if let Ok(conn) = self.db.lock() {
+                let _ = conn.execute(
+                    "UPDATE tasks SET status = 'completed', completed_at = CURRENT_TIMESTAMP,
+                     assignee_agent_id = NULL, assignee_project_agent_id = NULL,
+                     assignee_agent_name = NULL, assignee_agent_icon = NULL
+                     WHERE id = ?1",
+                    params![&task_id],
+                );
+            }
+        }
+
+        info!("task_marker: task {} → completed (via 【QA通过】)", task_id);
+        let _ = app.emit(
+            &format!("task-changed:{}", task_project_id),
+            serde_json::json!({"project_id": &task_project_id, "task_id": &task_id, "old_status": "testing", "new_status": "completed"}),
+        );
+    }
+
+    /// QA Agent output 【QA不通过】 → testing → open, qa_fail_count++, store qa_notes.
+    async fn on_qa_failed(&self, app: &AppHandle, run_id: &str, _project_id: &str, content: &str) {
+        let json = Self::extract_marker_json(content, "【QA不通过】");
+        let qa_notes = json.as_ref()
+            .and_then(|j| j.get("notes"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let task_info = self.find_active_task(run_id, "testing");
+        let (task_id, task_project_id) = match task_info {
+            Some(t) => t,
+            None => {
+                info!("handle_task_markers: no testing task for run_id={} (QA不通过), skipping", run_id);
+                return;
+            }
+        };
+
+        {
+            if let Ok(conn) = self.db.lock() {
+                let _ = conn.execute(
+                    "UPDATE tasks SET status = 'open',
+                     qa_fail_count = qa_fail_count + 1,
+                     qa_notes = ?1,
+                     assignee_agent_id = NULL, assignee_project_agent_id = NULL,
+                     assignee_agent_name = NULL, assignee_agent_icon = NULL
+                     WHERE id = ?2",
+                    params![&qa_notes, &task_id],
+                );
+            }
+        }
+
+        info!("task_marker: task {} → open (via 【QA不通过】, qa_notes={:?})", task_id, qa_notes);
+        let _ = app.emit(
+            &format!("task-changed:{}", task_project_id),
+            serde_json::json!({"project_id": &task_project_id, "task_id": &task_id, "old_status": "testing", "new_status": "open"}),
+        );
+
+        // Trigger re-assignment
+        let db_arc = self.db.clone();
+        let registry_arc = self.registry.clone();
+        let app_clone = app.clone();
+        let pid = task_project_id.clone();
+        tokio::spawn(async move {
+            crate::commands::task_scheduler::try_auto_assign_tasks(pid, db_arc, registry_arc, app_clone).await;
+        });
     }
 
     /// Handle @mention forwarding for agent responses.

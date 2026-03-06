@@ -56,6 +56,7 @@ use commands::message::{
 use commands::tasks::{
     list_tasks, create_task, update_task, delete_task,
     confirm_task, interrupt_task, move_task, complete_testing, trigger_parse_tasks,
+    batch_confirm_tasks, assign_task,
 };
 use process::ProcessRegistryState;
 use std::sync::Mutex;
@@ -370,6 +371,8 @@ fn main() {
             move_task,
             complete_testing,
             trigger_parse_tasks,
+            batch_confirm_tasks,
+            assign_task,
             // Name Generator
             commands::name_generator::cmd_random_english_name,
             commands::name_generator::cmd_get_random_color,

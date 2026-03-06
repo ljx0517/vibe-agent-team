@@ -7,6 +7,46 @@ use crate::commands::agents::AgentDb;
 use crate::commands::task_parser::{Task, TaskCreatedPayload};
 use crate::process::ProcessRegistryState;
 
+const TASK_SELECT_COLS: &str =
+    "id, project_id, title, description, status, task_type, role_type,
+     assignee_agent_id, assignee_project_agent_id, assignee_agent_name,
+     assignee_agent_icon, session_id, last_checkpoint_id, parent_task_id,
+     source_message_id, crash_count, qa_crash_count, qa_fail_count, qa_notes,
+     touches_files,
+     assigned_at, started_execution_at, completed_at, sort_order,
+     created_at, updated_at";
+
+fn task_from_row(row: &rusqlite::Row) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        description: row.get(3)?,
+        status: row.get(4)?,
+        task_type: row.get(5)?,
+        role_type: row.get(6)?,
+        assignee_agent_id: row.get(7)?,
+        assignee_project_agent_id: row.get(8)?,
+        assignee_agent_name: row.get(9)?,
+        assignee_agent_icon: row.get(10)?,
+        session_id: row.get(11)?,
+        last_checkpoint_id: row.get(12)?,
+        parent_task_id: row.get(13)?,
+        source_message_id: row.get(14)?,
+        crash_count: row.get(15)?,
+        qa_crash_count: row.get(16)?,
+        qa_fail_count: row.get(17)?,
+        qa_notes: row.get(18)?,
+        touches_files: row.get(19)?,
+        assigned_at: row.get(20)?,
+        started_execution_at: row.get(21)?,
+        completed_at: row.get(22)?,
+        sort_order: row.get(23)?,
+        created_at: row.get(24)?,
+        updated_at: row.get(25)?,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Payload types
 // ---------------------------------------------------------------------------
@@ -24,43 +64,9 @@ pub struct TaskChangedPayload {
 
 fn read_task(conn: &rusqlite::Connection, task_id: &str) -> Result<Task, String> {
     conn.query_row(
-        "SELECT id, project_id, title, description, status, task_type, role_type,
-                assignee_agent_id, assignee_project_agent_id, assignee_agent_name,
-                assignee_agent_icon, session_id, last_checkpoint_id, parent_task_id,
-                source_message_id, crash_count, qa_crash_count, qa_fail_count, qa_notes,
-                assigned_at, started_execution_at, completed_at, sort_order,
-                created_at, updated_at
-         FROM tasks WHERE id = ?1",
+        &format!("SELECT {} FROM tasks WHERE id = ?1", TASK_SELECT_COLS),
         params![task_id],
-        |row| {
-            Ok(Task {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                title: row.get(2)?,
-                description: row.get(3)?,
-                status: row.get(4)?,
-                task_type: row.get(5)?,
-                role_type: row.get(6)?,
-                assignee_agent_id: row.get(7)?,
-                assignee_project_agent_id: row.get(8)?,
-                assignee_agent_name: row.get(9)?,
-                assignee_agent_icon: row.get(10)?,
-                session_id: row.get(11)?,
-                last_checkpoint_id: row.get(12)?,
-                parent_task_id: row.get(13)?,
-                source_message_id: row.get(14)?,
-                crash_count: row.get(15)?,
-                qa_crash_count: row.get(16)?,
-                qa_fail_count: row.get(17)?,
-                qa_notes: row.get(18)?,
-                assigned_at: row.get(19)?,
-                started_execution_at: row.get(20)?,
-                completed_at: row.get(21)?,
-                sort_order: row.get(22)?,
-                created_at: row.get(23)?,
-                updated_at: row.get(24)?,
-            })
-        },
+        task_from_row,
     )
     .map_err(|e| format!("Task not found: {}", e))
 }
@@ -92,49 +98,14 @@ pub async fn list_tasks(
 
     // Query non-completed tasks
     let mut stmt = conn
-        .prepare(
-            "SELECT id, project_id, title, description, status, task_type, role_type,
-                    assignee_agent_id, assignee_project_agent_id, assignee_agent_name,
-                    assignee_agent_icon, session_id, last_checkpoint_id, parent_task_id,
-                    source_message_id, crash_count, qa_crash_count, qa_fail_count, qa_notes,
-                    assigned_at, started_execution_at, completed_at, sort_order,
-                    created_at, updated_at
-             FROM tasks
-             WHERE project_id = ?1 AND status != 'completed'
-             ORDER BY created_at DESC",
-        )
+        .prepare(&format!(
+            "SELECT {} FROM tasks WHERE project_id = ?1 AND status != 'completed' ORDER BY created_at DESC",
+            TASK_SELECT_COLS
+        ))
         .map_err(|e| e.to_string())?;
 
     let non_completed = stmt
-        .query_map(params![&project_id], |row| {
-            Ok(Task {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                title: row.get(2)?,
-                description: row.get(3)?,
-                status: row.get(4)?,
-                task_type: row.get(5)?,
-                role_type: row.get(6)?,
-                assignee_agent_id: row.get(7)?,
-                assignee_project_agent_id: row.get(8)?,
-                assignee_agent_name: row.get(9)?,
-                assignee_agent_icon: row.get(10)?,
-                session_id: row.get(11)?,
-                last_checkpoint_id: row.get(12)?,
-                parent_task_id: row.get(13)?,
-                source_message_id: row.get(14)?,
-                crash_count: row.get(15)?,
-                qa_crash_count: row.get(16)?,
-                qa_fail_count: row.get(17)?,
-                qa_notes: row.get(18)?,
-                assigned_at: row.get(19)?,
-                started_execution_at: row.get(20)?,
-                completed_at: row.get(21)?,
-                sort_order: row.get(22)?,
-                created_at: row.get(23)?,
-                updated_at: row.get(24)?,
-            })
-        })
+        .query_map(params![&project_id], task_from_row)
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
@@ -149,49 +120,13 @@ pub async fn list_tasks(
     };
 
     let completed_sql = format!(
-        "SELECT id, project_id, title, description, status, task_type, role_type,
-                assignee_agent_id, assignee_project_agent_id, assignee_agent_name,
-                assignee_agent_icon, session_id, last_checkpoint_id, parent_task_id,
-                source_message_id, crash_count, qa_crash_count, qa_fail_count, qa_notes,
-                assigned_at, started_execution_at, completed_at, sort_order,
-                created_at, updated_at
-         FROM tasks
-         WHERE project_id = ?1 AND status = 'completed'
-         ORDER BY created_at DESC{}",
-        limit_clause
+        "SELECT {} FROM tasks WHERE project_id = ?1 AND status = 'completed' ORDER BY created_at DESC{}",
+        TASK_SELECT_COLS, limit_clause
     );
 
     let mut stmt2 = conn.prepare(&completed_sql).map_err(|e| e.to_string())?;
     let completed = stmt2
-        .query_map(params![&project_id], |row| {
-            Ok(Task {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                title: row.get(2)?,
-                description: row.get(3)?,
-                status: row.get(4)?,
-                task_type: row.get(5)?,
-                role_type: row.get(6)?,
-                assignee_agent_id: row.get(7)?,
-                assignee_project_agent_id: row.get(8)?,
-                assignee_agent_name: row.get(9)?,
-                assignee_agent_icon: row.get(10)?,
-                session_id: row.get(11)?,
-                last_checkpoint_id: row.get(12)?,
-                parent_task_id: row.get(13)?,
-                source_message_id: row.get(14)?,
-                crash_count: row.get(15)?,
-                qa_crash_count: row.get(16)?,
-                qa_fail_count: row.get(17)?,
-                qa_notes: row.get(18)?,
-                assigned_at: row.get(19)?,
-                started_execution_at: row.get(20)?,
-                completed_at: row.get(21)?,
-                sort_order: row.get(22)?,
-                created_at: row.get(23)?,
-                updated_at: row.get(24)?,
-            })
-        })
+        .query_map(params![&project_id], task_from_row)
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
@@ -518,6 +453,101 @@ pub async fn complete_testing(
 
         Ok(task)
     }
+}
+
+/// Batch confirm: move all draft tasks in a project to open, then trigger auto-assignment.
+#[tauri::command]
+pub async fn batch_confirm_tasks(
+    project_id: String,
+    db: State<'_, AgentDb>,
+    registry: State<'_, ProcessRegistryState>,
+    app: AppHandle,
+) -> Result<Vec<Task>, String> {
+    let confirmed: Vec<Task> = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE tasks SET status = 'open' WHERE project_id = ?1 AND status = 'draft'",
+            params![&project_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {} FROM tasks WHERE project_id = ?1 AND status = 'open' ORDER BY sort_order ASC",
+                TASK_SELECT_COLS
+            ))
+            .map_err(|e| e.to_string())?;
+
+        stmt.query_map(params![&project_id], task_from_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    for task in &confirmed {
+        emit_task_changed(&app, task, "draft");
+    }
+
+    let db_arc = db.0.clone();
+    let registry_arc = registry.0.clone();
+    let app_clone = app.clone();
+    let pid = project_id.clone();
+    tokio::spawn(async move {
+        crate::commands::task_scheduler::try_auto_assign_tasks(
+            pid, db_arc, registry_arc, app_clone,
+        )
+        .await;
+    });
+
+    Ok(confirmed)
+}
+
+/// Manually assign a task to a specific project agent.
+#[tauri::command]
+pub async fn assign_task(
+    task_id: String,
+    project_agent_id: String,
+    db: State<'_, AgentDb>,
+    app: AppHandle,
+) -> Result<Task, String> {
+    let (task, old_status) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let current = read_task(&conn, &task_id)?;
+        if !["draft", "open", "interrupted"].contains(&current.status.as_str()) {
+            return Err(format!("任务状态 '{}' 不允许手动指派", current.status));
+        }
+        let old = current.status.clone();
+
+        let (agent_id, agent_name, agent_icon): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT a.id, a.name, a.icon
+                 FROM project_agents pa
+                 INNER JOIN agents a ON pa.agent_id = a.id
+                 WHERE pa.id = ?1",
+                params![&project_agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| format!("Project agent not found: {}", e))?;
+
+        conn.execute(
+            "UPDATE tasks SET
+                status = 'open',
+                assignee_agent_id = ?1,
+                assignee_project_agent_id = ?2,
+                assignee_agent_name = ?3,
+                assignee_agent_icon = ?4,
+                assigned_at = CURRENT_TIMESTAMP
+             WHERE id = ?5",
+            params![&agent_id, &project_agent_id, &agent_name, &agent_icon, &task_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let updated = read_task(&conn, &task_id)?;
+        (updated, old)
+    };
+
+    emit_task_changed(&app, &task, &old_status);
+    Ok(task)
 }
 
 /// Frontend-facing trigger for message parsing (delegates to task_parser).

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { AlertCircle, Loader2 } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Card } from "@/components/ui/card";
 import { Toast, ToastContainer } from "@/components/ui/toast";
@@ -124,60 +124,53 @@ export const MCPManager: React.FC<MCPManagerProps> = ({
           )}
         </AnimatePresence>
 
-        {/* Content */}
-        {loading ? (
-          <div className="flex-1 flex items-center justify-center">
-            <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
-          </div>
-        ) : (
-          <div className="flex-1 overflow-y-auto p-6">
-            <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-              <TabsList className="grid grid-cols-3 w-full max-w-md mb-6 h-auto p-1">
-                <TabsTrigger value="servers" className="py-2.5 px-3">
-                  Servers
-                </TabsTrigger>
-                <TabsTrigger value="add" className="py-2.5 px-3">
-                  Add Server
-                </TabsTrigger>
-                <TabsTrigger value="import" className="py-2.5 px-3">
-                  Import/Export
-                </TabsTrigger>
-              </TabsList>
+        {/* Content：始终显示框架，仅 Servers 列表区随 loading 显示转圈，避免整页等待 */}
+        <div className="flex-1 overflow-y-auto p-6">
+          <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+            <TabsList className="grid grid-cols-3 w-full max-w-md mb-6 h-auto p-1">
+              <TabsTrigger value="servers" className="py-2.5 px-3">
+                Servers
+              </TabsTrigger>
+              <TabsTrigger value="add" className="py-2.5 px-3">
+                Add Server
+              </TabsTrigger>
+              <TabsTrigger value="import" className="py-2.5 px-3">
+                Import/Export
+              </TabsTrigger>
+            </TabsList>
 
-              {/* Servers Tab */}
-              <TabsContent value="servers" className="space-y-6 mt-6">
-                <Card>
-                  <MCPServerList
-                    servers={servers}
-                    loading={false}
-                    onServerRemoved={handleServerRemoved}
-                    onRefresh={loadServers}
-                  />
-                </Card>
-              </TabsContent>
+            {/* Servers Tab：仅此处依赖 mcpList 结果，loading 时在卡片内转圈 */}
+            <TabsContent value="servers" className="space-y-6 mt-6">
+              <Card>
+                <MCPServerList
+                  servers={servers}
+                  loading={loading}
+                  onServerRemoved={handleServerRemoved}
+                  onRefresh={loadServers}
+                />
+              </Card>
+            </TabsContent>
 
-              {/* Add Server Tab */}
-              <TabsContent value="add" className="space-y-6 mt-6">
-                <Card>
-                  <MCPAddServer
-                    onServerAdded={handleServerAdded}
-                    onError={(message: string) => setToast({ message, type: "error" })}
-                  />
-                </Card>
-              </TabsContent>
+            {/* Add Server / Import-Export 不依赖列表，立即可用 */}
+            <TabsContent value="add" className="space-y-6 mt-6">
+              <Card>
+                <MCPAddServer
+                  onServerAdded={handleServerAdded}
+                  onError={(message: string) => setToast({ message, type: "error" })}
+                />
+              </Card>
+            </TabsContent>
 
-              {/* Import/Export Tab */}
-              <TabsContent value="import" className="space-y-6 mt-6">
-                <Card className="overflow-hidden">
-                  <MCPImportExport
-                    onImportCompleted={handleImportCompleted}
-                    onError={(message: string) => setToast({ message, type: "error" })}
-                  />
-                </Card>
-              </TabsContent>
-            </Tabs>
-          </div>
-        )}
+            <TabsContent value="import" className="space-y-6 mt-6">
+              <Card className="overflow-hidden">
+                <MCPImportExport
+                  onImportCompleted={handleImportCompleted}
+                  onError={(message: string) => setToast({ message, type: "error" })}
+                />
+              </Card>
+            </TabsContent>
+          </Tabs>
+        </div>
       </div>
 
       {/* Toast Notifications */}

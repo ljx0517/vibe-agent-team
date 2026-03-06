@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  FolderOpen, FileText, Users, BarChart, MessageSquare, Settings,
+  FolderOpen, FileText, Users, BarChart, MessageSquare, Settings, Network,
   Search, Plus, MoreVertical, UserPlus, ChevronDown,
 } from 'lucide-react';
 import { cn, getRoleLabel } from '@/lib/utils';
@@ -23,6 +23,7 @@ import { Button } from '@/components/ui/button';
 import { CreateProjectDialog } from '@/components/CreateProjectDialog';
 import { Settings as SettingsComponent } from '@/components/Settings';
 import { Teammates } from './Teammates';
+import { MCPManager } from './MCPManager';
 import { api, type Agent } from '@/lib/api';
 import { ProjectChatView, type Member, type ProjectInfo } from './ProjectChatView';
 import { TaskBoard } from './TaskBoard';
@@ -41,6 +42,7 @@ const globalNavItems: NavItem[] = [
   { id: 'team', label: '成员管理', icon: <Users className="w-5 h-5" /> },
   { id: 'analytics', label: '分析', icon: <BarChart className="w-5 h-5" /> },
   { id: 'messages', label: '消息', icon: <MessageSquare className="w-5 h-5" /> },
+  { id: 'mcp', label: 'MCP', icon: <Network className="w-5 h-5" /> },
   { id: 'settings', label: '设置', icon: <Settings className="w-5 h-5" /> },
 ];
 
@@ -658,6 +660,13 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     </div>
   );
 
+  // 渲染 MCP Servers 页面 - Manage Model Context Protocol servers
+  const renderMCPPage = () => (
+    <div className="flex-1 bg-white overflow-hidden">
+      <MCPManager onBack={() => setSelectedNav('projects')} />
+    </div>
+  );
+
   // 渲染项目页面 - 二级布局
   const renderProjectPage = () => (
     <>
@@ -691,6 +700,8 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
           renderSettingsPage()
         ) : selectedNav === 'team' ? (
           renderTeamPage()
+        ) : selectedNav === 'mcp' ? (
+          renderMCPPage()
         ) : (
           renderProjectPage()
         )}

@@ -463,6 +463,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             qa_crash_count INTEGER NOT NULL DEFAULT 0,
             qa_fail_count INTEGER NOT NULL DEFAULT 0,
             qa_notes TEXT,
+            touches_files TEXT,
             assigned_at TEXT,
             started_execution_at TEXT,
             completed_at TEXT,
@@ -473,6 +474,12 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         )",
         [],
     )?;
+
+    // Migration: add touches_files column if it doesn't exist
+    let _ = conn.execute(
+        "ALTER TABLE tasks ADD COLUMN touches_files TEXT",
+        [],
+    );
 
     conn.execute(
         "CREATE TRIGGER IF NOT EXISTS update_task_timestamp

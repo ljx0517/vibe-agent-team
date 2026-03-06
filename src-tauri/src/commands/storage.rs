@@ -1164,6 +1164,22 @@ pub async fn execute_project_team_skill(
 
     log::info!("agent-team-comms skill installed at: {:?}", agent_comms_skill_dir);
 
+    // 2c. Install task-execution skill into .claude/skills/task-execution/
+    let task_exec_skill_dir = Path::new(&workspace_path)
+        .join(".claude")
+        .join("skills")
+        .join("task-execution");
+
+    fs::create_dir_all(&task_exec_skill_dir)
+        .map_err(|e| format!("Failed to create task-execution skill directory: {}", e))?;
+
+    fs::write(
+        task_exec_skill_dir.join("SKILL.md"),
+        include_str!("templates/task-execution/SKILL.md"),
+    ).map_err(|e| format!("Failed to write task-execution SKILL.md: {}", e))?;
+
+    log::info!("task-execution skill installed at: {:?}", task_exec_skill_dir);
+
     // Emit progress: finding claude
     let _ = app.emit("project-progress", serde_json::json!({
         "project_id": project_id,

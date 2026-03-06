@@ -15,6 +15,7 @@ struct TaskRow {
     title: String,
     description: Option<String>,
     role_type: Option<String>,
+    assignee_project_agent_id: Option<String>,
     qa_fail_count: i32,
     qa_notes: Option<String>,
 }
@@ -70,6 +71,70 @@ fn build_qa_message(task: &TaskRow) -> String {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Check if a task's files overlap with any currently in_progress task.
+fn has_file_conflict(
+    db: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    project_id: &str,
+    task_id: &str,
+) -> bool {
+    let conn = match db.lock() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    // Get this task's touches_files
+    let task_files: Option<String> = conn
+        .query_row(
+            "SELECT touches_files FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(None);
+
+    // No declared files → no conflict to detect
+    let task_files_str = match task_files {
+        Some(ref s) if !s.is_empty() => s.as_str(),
+        _ => return false,
+    };
+
+    let task_set: std::collections::HashSet<String> =
+        serde_json::from_str::<Vec<String>>(task_files_str)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+    if task_set.is_empty() {
+        return false;
+    }
+
+    // Get all in_progress tasks' touches_files in the same project
+    let mut stmt = match conn.prepare(
+        "SELECT touches_files FROM tasks
+         WHERE project_id = ?1 AND status = 'in_progress' AND id != ?2 AND touches_files IS NOT NULL",
+    ) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+
+    let active_files: Vec<String> = match stmt.query_map(params![project_id, task_id], |row| row.get::<_, String>(0)) {
+        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+        Err(_) => return false,
+    };
+
+    for af in &active_files {
+        if let Ok(files) = serde_json::from_str::<Vec<String>>(af) {
+            for f in &files {
+                if task_set.contains(f) {
+                    info!("task_scheduler: file conflict detected on '{}' for task {}", f, task_id);
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
 
 /// Return true if the agent is currently marked as "running" in MEMBER_STATUS.
 fn is_agent_running(project_id: &str, project_agent_id: &str) -> bool {
@@ -136,7 +201,7 @@ pub(crate) async fn try_auto_assign_tasks(
             }
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, title, description, role_type, qa_fail_count, qa_notes
+            "SELECT id, title, description, role_type, assignee_project_agent_id, qa_fail_count, qa_notes
              FROM tasks
              WHERE project_id = ?1 AND status = 'open'
              ORDER BY sort_order ASC, created_at DESC",
@@ -153,8 +218,9 @@ pub(crate) async fn try_auto_assign_tasks(
                 title: row.get(1)?,
                 description: row.get(2)?,
                 role_type: row.get(3)?,
-                qa_fail_count: row.get(4)?,
-                qa_notes: row.get(5)?,
+                assignee_project_agent_id: row.get(4)?,
+                qa_fail_count: row.get(5)?,
+                qa_notes: row.get(6)?,
             })
         }) {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
@@ -166,66 +232,118 @@ pub(crate) async fn try_auto_assign_tasks(
     };
 
     for task in &open_tasks {
-        let role_type = match task.role_type.as_deref() {
-            Some(r) if !r.is_empty() => r.to_string(),
-            _ => {
-                info!("task_scheduler: task {} has no role_type, skipping", task.id);
-                continue;
-            }
-        };
+        // --- Hybrid dispatch: 3 modes ---
+        // Mode 1: Pre-assigned agent (assignee_project_agent_id is set)
+        // Mode 2: Match by role_type
+        // Mode 3: No role_type → any idle non-teamlead/pm agent
 
-        // Query candidate agents with matching role_type
-        let candidates: Vec<AgentRow> = {
-            let conn = match db.lock() {
-                Ok(c) => c,
-                Err(e) => {
-                    error!("task_scheduler: db lock error (phase1 candidates): {}", e);
+        let agent: AgentRow;
+
+        if let Some(ref assigned_pa_id) = task.assignee_project_agent_id {
+            // Mode 1: designated agent — just look it up
+            let found = {
+                let conn = match db.lock() {
+                    Ok(c) => c,
+                    Err(e) => { error!("task_scheduler: db lock (mode1): {}", e); continue; }
+                };
+                conn.query_row(
+                    "SELECT pa.id, pa.agent_id, a.name, a.icon
+                     FROM project_agents pa
+                     INNER JOIN agents a ON pa.agent_id = a.id
+                     WHERE pa.id = ?1",
+                    params![assigned_pa_id],
+                    |row| Ok(AgentRow {
+                        project_agent_id: row.get(0)?,
+                        agent_id: row.get(1)?,
+                        agent_name: row.get(2)?,
+                        agent_icon: row.get(3)?,
+                    }),
+                ).ok()
+            };
+            match found {
+                Some(a) if !is_agent_running(&project_id, &a.project_agent_id) => { agent = a; }
+                Some(_) => {
+                    info!("task_scheduler: designated agent {} busy for task {}", assigned_pa_id, task.id);
                     continue;
+                }
+                None => {
+                    info!("task_scheduler: designated agent {} not found for task {}", assigned_pa_id, task.id);
+                    continue;
+                }
+            }
+        } else {
+            // Mode 2 or 3: find candidates
+            let query = if let Some(ref r) = task.role_type {
+                if !r.is_empty() {
+                    // Mode 2: match by role_type
+                    format!(
+                        "SELECT pa.id, pa.agent_id, a.name, a.icon
+                         FROM project_agents pa
+                         INNER JOIN agents a ON pa.agent_id = a.id
+                         WHERE pa.project_id = '{}' AND a.role_type = '{}'",
+                        project_id, r
+                    )
+                } else {
+                    // Mode 3: any non-teamlead/pm agent
+                    format!(
+                        "SELECT pa.id, pa.agent_id, a.name, a.icon
+                         FROM project_agents pa
+                         INNER JOIN agents a ON pa.agent_id = a.id
+                         WHERE pa.project_id = '{}' AND a.role_type NOT IN ('teamlead', 'pm')",
+                        project_id
+                    )
+                }
+            } else {
+                // Mode 3
+                format!(
+                    "SELECT pa.id, pa.agent_id, a.name, a.icon
+                     FROM project_agents pa
+                     INNER JOIN agents a ON pa.agent_id = a.id
+                     WHERE pa.project_id = '{}' AND a.role_type NOT IN ('teamlead', 'pm')",
+                    project_id
+                )
+            };
+
+            let candidates: Vec<AgentRow> = {
+                let conn = match db.lock() {
+                    Ok(c) => c,
+                    Err(e) => { error!("task_scheduler: db lock (mode2/3): {}", e); continue; }
+                };
+                let mut stmt = match conn.prepare(&query) {
+                    Ok(s) => s,
+                    Err(e) => { error!("task_scheduler: prepare (mode2/3): {}", e); continue; }
+                };
+                match stmt.query_map([], |row| {
+                    Ok(AgentRow {
+                        project_agent_id: row.get(0)?,
+                        agent_id: row.get(1)?,
+                        agent_name: row.get(2)?,
+                        agent_icon: row.get(3)?,
+                    })
+                }) {
+                    Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+                    Err(e) => { error!("task_scheduler: query (mode2/3): {}", e); continue; }
                 }
             };
-            let mut stmt = match conn.prepare(
-                "SELECT pa.id, pa.agent_id, a.name, a.icon
-                 FROM project_agents pa
-                 INNER JOIN agents a ON pa.agent_id = a.id
-                 WHERE pa.project_id = ?1 AND a.role_type = ?2",
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("task_scheduler: prepare error (phase1 candidates): {}", e);
-                    continue;
-                }
-            };
-            match stmt.query_map(params![&project_id, &role_type], |row| {
-                Ok(AgentRow {
-                    project_agent_id: row.get(0)?,
-                    agent_id: row.get(1)?,
-                    agent_name: row.get(2)?,
-                    agent_icon: row.get(3)?,
-                })
-            }) {
-                Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-                Err(e) => {
-                    error!("task_scheduler: query error (phase1 candidates): {}", e);
+
+            let idle_agent = candidates
+                .into_iter()
+                .find(|a| !is_agent_running(&project_id, &a.project_agent_id));
+
+            match idle_agent {
+                Some(a) => { agent = a; }
+                None => {
+                    info!("task_scheduler: no idle agent for task {}", task.id);
                     continue;
                 }
             }
-        };
+        }
 
-        // Pick first idle agent (lock dropped after find)
-        let idle_agent = candidates
-            .into_iter()
-            .find(|a| !is_agent_running(&project_id, &a.project_agent_id));
-
-        let agent = match idle_agent {
-            Some(a) => a,
-            None => {
-                info!(
-                    "task_scheduler: no idle agent with role_type={} for task {}",
-                    role_type, task.id
-                );
-                continue;
-            }
-        };
+        // File conflict check: skip if another in_progress task touches the same files
+        if has_file_conflict(&db, &project_id, &task.id) {
+            info!("task_scheduler: skipping task {} due to file conflict", task.id);
+            continue;
+        }
 
         info!(
             "task_scheduler: assigning task {} to agent {}",
@@ -324,7 +442,7 @@ pub(crate) async fn try_auto_assign_tasks(
             }
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, title, description, role_type, qa_fail_count, qa_notes
+            "SELECT id, title, description, role_type, assignee_project_agent_id, qa_fail_count, qa_notes
              FROM tasks
              WHERE project_id = ?1
                AND status = 'testing'
@@ -343,8 +461,9 @@ pub(crate) async fn try_auto_assign_tasks(
                 title: row.get(1)?,
                 description: row.get(2)?,
                 role_type: row.get(3)?,
-                qa_fail_count: row.get(4)?,
-                qa_notes: row.get(5)?,
+                assignee_project_agent_id: row.get(4)?,
+                qa_fail_count: row.get(5)?,
+                qa_notes: row.get(6)?,
             })
         }) {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
