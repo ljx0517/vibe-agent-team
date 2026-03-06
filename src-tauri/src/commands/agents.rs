@@ -44,6 +44,9 @@ pub struct Agent {
     pub role_type: Option<String>, // "teamlead" or "teammate"
     pub created_at: String,
     pub updated_at: String,
+    /// project_agents.id — agent 在某个项目中的席位 ID，仅 list_project_agents 返回时携带
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_agent_id: Option<String>,
 }
 
 /// Represents an agent execution run
@@ -437,6 +440,50 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         [],
     )?;
 
+    // Create tasks table (kanban board)
+    // status: draft | open | in_progress | completed | interrupted
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT,
+            status TEXT NOT NULL DEFAULT 'draft',
+            task_type TEXT NOT NULL DEFAULT 'task',
+            role_type TEXT,
+            assignee_agent_id TEXT,
+            assignee_project_agent_id TEXT,
+            assignee_agent_name TEXT,
+            assignee_agent_icon TEXT,
+            session_id TEXT,
+            last_checkpoint_id TEXT,
+            parent_task_id TEXT,
+            source_message_id TEXT,
+            crash_count INTEGER NOT NULL DEFAULT 0,
+            qa_crash_count INTEGER NOT NULL DEFAULT 0,
+            qa_fail_count INTEGER NOT NULL DEFAULT 0,
+            qa_notes TEXT,
+            assigned_at TEXT,
+            started_execution_at TEXT,
+            completed_at TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS update_task_timestamp
+         AFTER UPDATE ON tasks
+         FOR EACH ROW
+         BEGIN
+             UPDATE tasks SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
+         END",
+        [],
+    )?;
+
     Ok(conn)
 }
 
@@ -473,6 +520,7 @@ pub async fn list_agents(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
                 role_type: row.get(16).ok(),
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
+                project_agent_id: None,
             })
         })
         .map_err(|e| e.to_string())?
@@ -517,6 +565,7 @@ pub async fn list_teamleads(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String
                 role_type: row.get(16).ok(),
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
+                project_agent_id: None,
             })
         })
         .map_err(|e| e.to_string())?
@@ -633,7 +682,8 @@ pub async fn list_project_agents(
             "SELECT a.id, a.name, a.icon, a.color, a.nickname, a.gender,
                     a.agent_type, a.system_prompt, a.default_task, a.model, a.tools,
                     a.enable_file_read, a.enable_file_write, a.enable_network,
-                    a.hooks, a.settings, a.role_type, a.created_at, a.updated_at
+                    a.hooks, a.settings, a.role_type, a.created_at, a.updated_at,
+                    pa.id as project_agent_id
              FROM agents a
              INNER JOIN project_agents pa ON a.id = pa.agent_id
              WHERE pa.project_id = ?1
@@ -663,6 +713,7 @@ pub async fn list_project_agents(
                 role_type: row.get(16).ok(),
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
+                project_agent_id: row.get(19).ok(),
             })
         })
         .map_err(|e| e.to_string())?
@@ -734,6 +785,7 @@ pub async fn create_agent(
                     role_type: row.get(16).ok(),
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
+                    project_agent_id: None,
                 })
             },
         )
@@ -850,6 +902,7 @@ pub async fn update_agent(
                     role_type: row.get(16).ok(),
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
+                    project_agent_id: None,
                 })
             },
         )
@@ -899,6 +952,7 @@ pub async fn get_agent(db: State<'_, AgentDb>, id: String) -> Result<Agent, Stri
                     role_type: row.get(16).ok(),
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
+                    project_agent_id: None,
                 })
             },
         )
@@ -1099,12 +1153,16 @@ pub async fn execute_agent(
         }
     };
 
+    // Build final system prompt: DB personal prompt + fixed role template
+    let role_type = agent.role_type.as_deref().unwrap_or("teammate");
+    let final_system_prompt = build_system_prompt(&agent.system_prompt, role_type);
+
     // Build arguments
     let args = vec![
         "-p".to_string(),
         task.clone(),
         "--system-prompt".to_string(),
-        agent.system_prompt.clone(),
+        final_system_prompt,
         "--model".to_string(),
         execution_model.clone(),
         "--output-format".to_string(),
@@ -2000,6 +2058,30 @@ pub async fn list_claude_installations(
     Ok(installations)
 }
 
+/// Returns the fixed role prompt for the given role_type, embedded at compile time.
+fn get_role_prompt(role_type: &str) -> &'static str {
+    match role_type {
+        "teamlead" => include_str!("templates/role-prompts/teamlead.md"),
+        "pm"       => include_str!("templates/role-prompts/pm.md"),
+        "frontend" => include_str!("templates/role-prompts/frontend.md"),
+        "mobile"   => include_str!("templates/role-prompts/mobile.md"),
+        "backend"  => include_str!("templates/role-prompts/backend.md"),
+        "qa"       => include_str!("templates/role-prompts/qa.md"),
+        "uiux"     => include_str!("templates/role-prompts/uiux.md"),
+        _          => include_str!("templates/role-prompts/teammate.md"),
+    }
+}
+
+/// Combines the agent's personal system prompt from DB with the fixed role prompt template.
+fn build_system_prompt(agent_system_prompt: &str, role_type: &str) -> String {
+    let role_prompt = get_role_prompt(role_type);
+    if agent_system_prompt.trim().is_empty() {
+        role_prompt.to_string()
+    } else {
+        format!("{}\n\n---\n\n{}", agent_system_prompt.trim_end(), role_prompt)
+    }
+}
+
 /// Helper function to create a tokio Command with proper environment variables
 /// This ensures commands like Claude can find Node.js and other dependencies
 fn create_command_with_env(program: &str) -> Command {
@@ -2139,6 +2221,7 @@ pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<A
                     role_type: row.get(16).ok(),
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
+                    project_agent_id: None,
                 })
             },
         )
@@ -2420,6 +2503,7 @@ async fn create_agent_internal(
                     role_type: row.get(16).ok(),
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
+                    project_agent_id: None,
                 })
             },
         )
