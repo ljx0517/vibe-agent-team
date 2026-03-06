@@ -119,6 +119,18 @@ pub fn parse_multimodal_input(input: &str) -> ParsedInput {
     ParsedInput { text_parts, images }
 }
 
+/// Wrap plain text (and optional embedded images via `@"..."` syntax) into the
+/// stream-json format expected by `--input-format stream-json`.
+///
+/// Use this helper in callers that have a raw user prompt string.
+/// Callers that need to send complex content (tool results, multi-turn arrays …)
+/// should build the `serde_json::Value` themselves and call `.to_string()` before
+/// passing to [`ProcessRegistry::send_to_process_async`].
+pub fn build_user_message(text: &str) -> String {
+    let parsed = parse_multimodal_input(text);
+    build_claude_message(&parsed).to_string()
+}
+
 /// Build the message JSON for Claude CLI from parsed input
 pub fn build_claude_message(parsed: &ParsedInput) -> serde_json::Value {
     let mut content: Vec<ContentBlock> = Vec::new();
@@ -280,6 +292,13 @@ pub struct ProcessInfo {
     pub started_at: DateTime<Utc>,
     pub project_path: String,
     pub task: String,
+    pub model: String,
+}
+
+/// Information needed to restart a crashed TeammateAgent process
+pub struct RestartInfo {
+    pub agent_id: String,
+    pub project_path: String,
     pub model: String,
 }
 
@@ -833,31 +852,61 @@ impl ProcessRegistry {
         }
     }
 
-    /// Send input to a Claude process via stdin (async version)
+    /// Take the child handle out of the registry entry (for waiting on exit status).
+    /// The process must have already exited before calling this; wait() will return immediately.
+    pub fn take_process_child(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<tokio::process::Child>, String> {
+        let processes = self.processes.lock().map_err(|e| e.to_string())?;
+        if let Some(handle) = processes.get(run_id) {
+            let mut child_guard = handle.child.lock().map_err(|e| e.to_string())?;
+            Ok(child_guard.take())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Send a pre-formatted stream-json message to a process via stdin.
+    ///
+    /// `content` MUST already be a valid stream-json string, e.g.:
+    /// ```json
+    /// {"type":"user","message":{"role":"user","content":"hello"}}
+    /// ```
+    /// For simple plain-text messages use the [`build_user_message`] helper to build the JSON first.
+    /// Callers that need to attach tool results or image blocks should build the full content array
+    /// themselves before calling this method.
     pub async fn send_to_process_async(&self, run_id: &str, content: &str) -> Result<(), String> {
-        // 先获取 stdin句柄，释放锁后再使用
-        let stdin = {
+        // Take stdin handle out temporarily, write the message, then restore it.
+        let (stdin, run_id_owned) = {
             let processes = self.processes.lock().map_err(|e| e.to_string())?;
             let handle = processes.get(run_id).ok_or("Process not found")?;
             let mut stdin_guard = handle.stdin.lock().map_err(|e| e.to_string())?;
-            stdin_guard.take() // 取出 stdin 并释放锁
+
+            if stdin_guard.is_none() {
+                return Err("stdin not available".to_string());
+            }
+
+            (stdin_guard.take(), run_id.to_string())
         };
 
         if let Some(mut stdin) = stdin {
             use tokio::io::AsyncWriteExt;
 
-            // Parse multimodal input (text + images)
-            let parsed = parse_multimodal_input(content);
+            // Write the stream-json message directly — no additional wrapping.
+            log::info!("send_to_process_async [{}]: {}", run_id, content);
 
-            // Build the appropriate message format
-            let msg = build_claude_message(&parsed);
-
-            log::info!("Sending multimodal message to Claude: {} text parts, {} images",
-                parsed.text_parts.len(), parsed.images.len());
-
-            stdin.write_all(msg.to_string().as_bytes()).await.map_err(|e| e.to_string())?;
+            stdin.write_all(content.as_bytes()).await.map_err(|e| e.to_string())?;
             stdin.write_all(b"\n").await.map_err(|e| e.to_string())?;
             stdin.flush().await.map_err(|e| e.to_string())?;
+
+            // Restore stdin so subsequent messages can be received.
+            let processes = self.processes.lock().map_err(|e| e.to_string())?;
+            if let Some(handle) = processes.get(&run_id_owned) {
+                let mut stdin_guard = handle.stdin.lock().map_err(|e| e.to_string())?;
+                *stdin_guard = Some(stdin);
+            }
+
             return Ok(());
         }
         Err("stdin not available".to_string())
@@ -891,6 +940,64 @@ impl ProcessRegistry {
         }
 
         Ok(finished_runs)
+    }
+
+    /// 向进程发送 SIGINT 两次（模拟两次 ESC），用于中断 Claude 执行
+    pub async fn send_interrupt(&self, run_id: &str) -> Result<bool, String> {
+        let pid = {
+            let processes = self.processes.lock().map_err(|e| e.to_string())?;
+            if let Some(handle) = processes.get(run_id) {
+                handle.info.pid
+            } else {
+                return Ok(false);
+            }
+        };
+
+        std::process::Command::new("kill")
+            .arg("-2")
+            .arg(pid.to_string())
+            .output()
+            .map_err(|e| format!("Failed to send first SIGINT to PID {}: {}", pid, e))?;
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        std::process::Command::new("kill")
+            .arg("-2")
+            .arg(pid.to_string())
+            .output()
+            .map_err(|e| format!("Failed to send second SIGINT to PID {}: {}", pid, e))?;
+
+        Ok(true)
+    }
+
+    /// 在进程退出后、unregister 之前，尝试获取退出码
+    /// SIGINT/SIGKILL 信号终止时返回 None；正常退出返回 Some(0)
+    pub fn try_get_exit_code(&self, run_id: &str) -> Option<i32> {
+        let processes = self.processes.lock().ok()?;
+        let handle = processes.get(run_id)?;
+        let mut child_guard = handle.child.lock().ok()?;
+        if let Some(child) = child_guard.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => status.code(),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// 供崩溃重启时读取进程元数据，仅对 TeammateAgent 类型有意义
+    pub fn get_process_info(&self, run_id: &str) -> Option<RestartInfo> {
+        let processes = self.processes.lock().ok()?;
+        let handle = processes.get(run_id)?;
+        match &handle.info.process_type {
+            ProcessType::TeammateAgent { agent_id, .. } => Some(RestartInfo {
+                agent_id: agent_id.clone(),
+                project_path: handle.info.project_path.clone(),
+                model: handle.info.model.clone(),
+            }),
+            _ => None,
+        }
     }
 }
 
