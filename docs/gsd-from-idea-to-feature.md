@@ -1,0 +1,176 @@
+# 从模糊主意到完整功能：GSD 安装与使用指引
+
+> 你只有一个模糊的想法，想通过 GSD 一步步被引导成可交付的功能。本文说明：如何安装 GSD，以及从「主意」到「功能」的完整路径。  
+> 作者：Jaxon
+
+---
+
+## 一、安装 GSD（二选一）
+
+在**你要做这个功能的那个项目目录**下操作（即项目根目录，将来 Claude 会以这里为工作目录）。
+
+### 方式 A：用 npx（推荐，需有 Node.js）
+
+在项目根目录打开终端，执行：
+
+```bash
+cd /path/to/your-project
+npx get-shit-done-cc@latest --claude --local
+```
+
+- 会往**当前目录**下的 `.claude/` 安装 GSD（命令、工作流、agents）。
+- 仅此项目能用这些命令；其他项目不受影响。
+- 若提示选择 runtime / location，选 **Claude Code**、**Local** 即可（或已用上面参数跳过选择）。
+
+### 方式 B：用本仓库自带的 GSD（不依赖 npx）
+
+本仓库已有一份 GSD 参考副本在 `docs/get-shit-done-main/`。在**你的项目根目录**执行：
+
+```bash
+cd /path/to/your-project
+node /path/to/vibe-agent-team/main/docs/get-shit-done-main/bin/install.js --claude --local
+```
+
+（把 `/path/to/vibe-agent-team/main` 换成你本机上的实际路径。）
+
+- 效果同样是：在当前项目下生成 `.claude/`，仅当前项目可用。
+
+**验证安装：** 在**同一项目目录**下用 Claude Code 打开该项目，在对话里输入 `/gsd:help`，若能看到 GSD 命令列表说明安装成功。
+
+---
+
+## 二、用 Claude 时要注意的两点
+
+1. **工作目录**  
+   一定要在**该项目的根目录**下启动 Claude（或在本应用中把该目录设为项目路径）。这样 Claude 才能读到 `./.claude/` 里的 GSD 命令和 `.planning/` 里的状态。
+
+2. **权限**  
+   GSD 会频繁执行 `git`、`date`、读写文件等，建议以「跳过权限确认」方式跑 Claude，例如：
+   ```bash
+   claude --dangerously-skip-permissions
+   ```
+   否则会反复弹确认，体验很差。
+
+---
+
+## 三、从「模糊主意」到「完整功能」的流程
+
+整体就是：**先装 GSD → 用一条命令把「主意」变成「项目设定 + 需求 + 路线图」→ 按阶段讨论、规划、执行、验收**。你只需要会发几条命令、按提示回答即可。
+
+### 第 1 步：把模糊主意「立项」——`/gsd:new-project`
+
+在项目里打开 Claude，输入：
+
+```
+/gsd:new-project
+```
+
+然后**用自然语言描述你的模糊想法**，例如：
+
+- 「我想做一个在侧边栏里能快速记待办、支持分类的小工具」
+- 「我想给当前后台加一个导出报表为 Excel 的功能，按筛选条件导出」
+- 「我想有一个简单的接口 Mock 服务，能按 URL 返回我配置的 JSON」
+
+**GSD 会：**
+
+1. **提问**——不断问你目标、边界、技术偏好、异常情况，直到把「模糊主意」澄清清楚。
+2. **（可选）调研**——派子 Agent 查技术栈、常见做法、坑，写进 `.planning/research/`。
+3. **产出需求与路线图**——生成：
+   - `.planning/PROJECT.md`（项目愿景与约束）
+   - `.planning/REQUIREMENTS.md`（v1 / v2 / 不做）
+   - `.planning/ROADMAP.md`（分阶段：Phase 1、Phase 2…）
+   - `.planning/STATE.md`（后续状态与决策）
+   - `.planning/config.json`（工作流偏好）
+
+你**确认路线图**后，就完成了「从主意到可执行阶段」的拆解。
+
+---
+
+### 第 2 步：按「阶段」循环做下去
+
+路线图里会有一个个 **Phase**（阶段）。每个阶段都走下面四小步（顺序固定）：
+
+| 顺序 | 命令 | 作用 |
+|------|------|------|
+| ① | `/gsd:discuss-phase N` | 和 GSD 讨论「这个阶段你具体想做成什么样」（交互、接口、内容等），锁定偏好，生成该阶段的 `CONTEXT.md`。 |
+| ② | `/gsd:plan-phase N` | 根据 CONTEXT 做调研 + 制定该阶段的执行计划（若干 PLAN），并做校验，保证计划能达成阶段目标。 |
+| ③ | `/gsd:execute-phase N` | 按计划执行：子 Agent 写代码、按 task 提交、生成 SUMMARY；你基本可以等着看结果。 |
+| ④ | `/gsd:verify-work N` | 你自己验收：按 GSD 列出的可测点逐项试，通过就打勾；有问题 GSD 会帮你生成修复计划，再执行即可。 |
+
+**N** 是阶段编号（1、2、3…）。例如第一个阶段就是：
+
+```
+/gsd:discuss-phase 1
+/gsd:plan-phase 1
+/gsd:execute-phase 1
+/gsd:verify-work 1
+```
+
+然后 Phase 2、Phase 3… 重复同样四步，直到路线图里的阶段都做完。
+
+---
+
+### 第 3 步：随时查看进度——`/gsd:progress`
+
+中途忘了「做到哪了」或「下一步该干啥」，在对话里输入：
+
+```
+/gsd:progress
+```
+
+GSD 会根据 `.planning/` 里的内容告诉你：当前阶段、各阶段完成情况、建议的下一步命令。
+
+---
+
+### 第 4 步：阶段都做完了——收尾
+
+当所有 Phase 都 **discuss → plan → execute → verify** 过一遍后：
+
+- 用 `/gsd:audit-milestone` 做一次整体检查（看是否还有缺口）。
+- 用 `/gsd:complete-milestone` 归档当前里程碑、打 tag，本版本就收尾了。
+- 若要接着做「下一版」功能，用 `/gsd:new-milestone` 再开一个新里程碑，继续用 discuss → plan → execute → verify 循环。
+
+---
+
+## 四、一张图串起来
+
+```
+模糊主意
+    │
+    ▼
+/gsd:new-project   ← 你描述想法，GSD 提问、调研、产出 PROJECT / REQUIREMENTS / ROADMAP
+    │
+    ▼
+确认路线图后，对每个 Phase N：
+    │
+    ├─► /gsd:discuss-phase N   （讨论「这个阶段要做成啥样」）
+    ├─► /gsd:plan-phase N     （出计划并校验）
+    ├─► /gsd:execute-phase N  （自动执行、提交、写 SUMMARY）
+    └─► /gsd:verify-work N    （你验收，有问题就修再验）
+    │
+    ▼
+/gsd:progress      （随时可查「做到哪了、下一步干啥」）
+    │
+    ▼
+/gsd:audit-milestone → /gsd:complete-milestone   （全部阶段做完后收尾）
+```
+
+---
+
+## 五、常见问题
+
+**Q：我只有一句话想法，说不细怎么办？**  
+A：没关系。直接 `/gsd:new-project` 后把那句话发出去。GSD 会通过**提问**帮你把目标、范围、技术偏好、边界都问清楚，你再按问题回答即可。
+
+**Q：必须一次把需求想全吗？**  
+A：不用。`/gsd:new-project` 会帮你把「第一版要做啥」和「以后再做啥」拆开（v1 / v2 / 不做）。先做 v1，后面用 `/gsd:new-milestone` 再加新功能。
+
+**Q：装 GSD 是每个项目装一次吗？**  
+A：若用 `--local`，是「每个项目装一次」：在该项目根执行安装，只会在这个项目下出现 `.claude/` 和 GSD 命令。若用 `--global`，则是装到 `~/.claude/`，所有项目共用（不推荐和他人协作时混用，除非你们说好）。
+
+**Q：已有代码的项目能用吗？**  
+A：能。先在该项目根安装 GSD（`--local`），然后可先跑一次 `/gsd:map-codebase` 让 GSD 分析现有代码库，再跑 `/gsd:new-project`，GSD 会基于现有结构问你「要加什么、改什么」，需求会更有针对性。
+
+---
+
+按上面步骤：**先安装 GSD（二选一）→ 项目里用 `/gsd:new-project` 把模糊主意变成路线图 → 每个阶段 discuss → plan → execute → verify**，就能在 GSD 的引导下，把一个模糊主意落实成完整功能。
