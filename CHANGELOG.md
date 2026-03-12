@@ -1,8 +1,253 @@
 # CHANGELOG
 
-## [Unreleased] - 2026-03-06
+## [Unreleased] - 2026-03-09
 
 ### Author: Jaxon
+
+### 📋 tasks 表与 GSD plan 互通性分析
+
+- **文档**：新增 `docs/gsd-tasks-table-interop-analysis.md`，分析 tasks 表与 GSD plan 的对应关系；结论：任务内容与完成状态可从 GSD 文件读取（待办=无 SUMMARY 的 PLAN），但「谁在做、session_id、QA、崩溃」GSD 不包含，需最小运行时存储；建议以 GSD 为任务定义与完成状态唯一源，用最小表或 .planning/assignments 存分配与状态，可废弃完整 tasks 表或仅保留非 GSD 任务。
+
+### 📋 GSD execute-phase 与多 Teammate 结合方案
+
+- **文档**：新增 `docs/gsd-execute-phase-with-teammates.md`，说明把 GSD 的「按 wave 执行多个 plan」交给本项目的多 teammate 执行：后端做 GSD Phase 编排（调 gsd-tools phase-plan-index）、按 plan 创建 task（title/description/role_type/touches_files）、由现有 task_scheduler 按 role 分配、wave 顺序与验证衔接、实施顺序建议。
+
+### 📋 从模糊主意到完整功能：GSD 安装与使用指引
+
+- **文档**：新增 `docs/gsd-from-idea-to-feature.md`，面向「只有一个模糊主意、想用 GSD 引导成完整功能」的场景：安装 GSD（npx 或本仓库 docs/get-shit-done-main）、用 Claude 的注意事项、从 `/gsd:new-project` 到 discuss/plan/execute/verify 的完整流程与常见问题。
+
+### 📋 GSD 集成到本项目的建议
+
+- **文档**：新增 `docs/gsd-integration-suggestions.md`，给出三种集成深度（仅文档 / 推荐：可选安装+引导+角色 prompt / 完整：与 BMAD 并列路由），推荐在创建项目时增加「启用 GSD 流程」、项目本地安装 GSD、聊天「GSD 引导」按钮、PM/Team Lead 的 GSD 阶段与命令说明；并说明安装实现要点与实施顺序。
+
+### 📋 Get Shit Done (GSD) 项目代码与原理分析
+
+- **文档**：在 `docs/get-shit-done-main/ANALYSIS.md` 新增 GSD 项目分析文档。
+- **内容**：梳理 GSD 定位（元提示 + 上下文工程 + 规格驱动）、五层架构（命令→工作流→工具→Agent）、核心原理（上下文工程、多 Agent 编排、Wave 执行、原子提交、XML Plan）、以及代码结构（install.js、gsd-tools.cjs、lib/*.cjs、workflows、agents、templates）。
+- **用途**：便于在 vibe-agent-team 中借鉴 GSD 的流程与设计，或与 BMAD/消息路由等文档结合使用。
+
+### 📋 Teammate 主进程 + Subagent 机制实现
+
+- **架构**：每个 teammate 一个主进程（收件箱）；task 由调度器启动的 **subagent** 执行，run_id = `task:{project_agent_id}:{task_id}`，主进程可继续接收非 task 输入。
+- **ProcessRegistry**：新增 `has_teammate_busy(project_agent_id)`，用于判断该成员是否有主进程或任意 subagent 在跑。
+- **teammate.rs**：新增 `start_task_subagent`，启动仅执行单任务的子进程；subagent 退出时按 session_id 更新任务状态并清理；主进程退出时仅处理 session_id 为自身或 NULL 的任务（避免误匹配 subagent 任务）。
+- **task_scheduler**：Phase1/Phase2 改为调用 `start_task_subagent` 并写入 task.session_id = run_id；空闲判断改为 `is_teammate_busy(registry, project_agent_id)`。
+- **message_middleware**：`find_active_task` 支持 subagent run_id（按 session_id 查任务）；`get_agent_info_by_run_id` 对 `task:pa:task_id` 解析出 project_agent_id 再查表。
+- **tasks.rs**：`interrupt_task` 优先按 session_id（subagent run_id）发 SIGINT，否则按 assignee_project_agent_id。
+- 文档：**docs/teammate-main-subagent-architecture.md** 已存在，本实现与之对应。
+- **测试**：`ProcessRegistry::has_teammate_busy` 单元测试（空 / 主进程 / subagent / 主+subagent）；`message_middleware` 中 `project_agent_id_for_lookup` 与 `find_active_task` 测试（subagent run_id 按 session_id 查、主进程按 assignee 查）；`teammate::TASK_SUBAGENT_RUN_ID_PREFIX` 与 run_id 格式测试。
+- **docs/test-coverage-analysis.md**：57 个 lib 测试覆盖范围分析（已覆盖模块、缺口、建议补测优先级）。
+
+### 📋 Token 与 Context 展示实现（按文档建议）
+
+- **ClaudeCodeSession.tsx**：从 `messages` 用 `useMemo` 计算 `lastUsage`（最后一条带 usage 的 response）；底部 Token 浮动条改为千位 `formatTokens` 显示，并用 **TooltipSimple** 悬停展示「累计 / 上轮 in·out / Context ≈」及说明文案。
+- **SessionHeader.tsx**：新增可选 prop `lastUsage?: { input_tokens, output_tokens }`；累计 Badge 使用 `formatTokens`；当 `lastUsage` 存在时增加 Badge「X in / Y out · Context ≈ X」；两处 Badge 均加 **Tooltip** 说明 Total 与 Context ≈ 含义。
+- **ClaudeCodeSession.refactored.tsx**：用 `useMemo` 从 `messages` 计算 `lastUsage` 并传入 **SessionHeader**，与主会话组件行为一致。
+- 文档见 **docs/token-and-context-from-claude.md** §5。
+
+### 📋 不保存、不展示 type=user（skill/tool_result 注入）消息
+
+- **需求**：`{"type":"user","message":{"role":"user","content":[...]}}` 类消息（如 skill 说明注入、`tool_result` 的「Launching skill」「File created」等）不在项目聊天中展示。
+- **message_middleware.rs**：`handle_outgoing` 开头若检测到顶层 `type == "user"`，直接 `return Ok(None)`，不写入 DB、不 emit，避免此类消息进入聊天列表。
+
+### 📋 type=result & subtype=success 作为最终对用户展示的消息并向前端推送
+
+- **约定**：`{"type":"result","subtype":"success", ...}` 表示 agent 的**最终展示给用户的消息**，应推送到前端并在项目聊天中显示。
+- **message_middleware.rs**：`handle_outgoing` 中 `should_skip_emit` 调整：仅当 `type=="result"` 且 `subtype != "success"` 时不推送（统计类 result 不展示）；`type=="result"` 且 `subtype=="success"` 时照常写入 DB 并 emit `new-message`，前端即可展示该条最终消息。
+
+### 📋 项目聊天消息乐观更新：发送即显示 +「发送中」状态
+
+- **需求**：项目聊天窗口发送消息后不等后端返回就显示在列表中，并显示「发送中」状态，成功后再更新为正式消息。
+- **ProjectChatView.tsx**：引入 `DisplayMessage` 类型（`Message & { _sending?: boolean }`），发送时先向列表追加一条乐观消息（临时 id `opt-${Date.now()}`，`_sending: true`），请求成功后用后端返回的 `Message` 替换该条；失败则从列表中移除该条。气泡旁在「发送中」时显示旋转图标 +「发送中」文案。
+
+### 📋 创建项目时生成 .vibe-team-workspace 目录及默认 docs 子目录
+
+- **需求**：`.vibe-team-workspace` 为**目录**，并在其中默认生成 `docs` 子目录（`.vibe-team-workspace/docs`）。
+- **storage.rs**：`check_directory_status` 仅当 `.vibe-team-workspace` 为**目录**时视为有效工作空间（`is_dir()`）。
+- **storage.rs**：`create_workspace_marker` 创建目录 `.vibe-team-workspace` 并创建子目录 `docs`（`create_dir_all(.vibe-team-workspace/docs)`）；若该路径已存在且为文件则先删除再创建目录。
+- **storage.rs**：`storage_create_project` 在写入数据库后确保存在 `.vibe-team-workspace` 目录及 `.vibe-team-workspace/docs`；若已存在为文件则先删除再创建目录结构。
+
+### 📋 BMAD 改为可选项，默认不启用
+
+- **需求**：BMAD 仅当用户配置启用时使用，默认不开启。
+- **agents.rs**：`projects` 表新增 `bmad_enabled INTEGER NOT NULL DEFAULT 0`（CREATE 与 ALTER 迁移）。
+- **storage.rs**：`CreateProjectInput` 新增可选字段 `bmad_enabled: Option<bool>`（默认 false）；创建项目 INSERT 时写入 `bmad_enabled`；后台任务与 `execute_project_team_skill` 增加参数 `bmad_enabled`，仅当为 true 时执行 BMAD 安装/升级步骤，否则跳过并发送进度「未启用 BMAD，跳过」。
+- **message_middleware.rs**：解析目标时从 `projects` 读取 `working_dir, bmad_enabled`；仅当 `bmad_enabled` 为真时才做「BMAD 未完成 → 路由到 PM、注入 PRD 引导提示」逻辑，否则无 @ 时一律路由到 Team Lead。
+- **message.rs**：`get_project_path_and_bmad` 返回 `(path, bmad_enabled)`；无 @ 时仅当 `bmad_enabled && is_bmad_incomplete` 时路由到 PM，否则 Team Lead。
+- **前端**：`CreateProjectDialog` 增加「启用 BMAD 流程」开关（Switch），默认关闭；创建时传入 `bmad_enabled`；`ThreeLevelLayout` / `App.tsx` 将 `project.bmadEnabled` 传给 `storage_create_project` 的 `input.bmad_enabled`。
+- **文档**：`create-project-team/SKILL.md`、`docs/bmad-pm-integration.md` 更新为「BMAD 为可选项，默认不启用；仅勾选时安装并参与路由」。
+
+### 📋 界面隐藏 call_function / tool 消息，日志保留
+
+- **ClaudeCodeSession.tsx / AgentExecution.tsx / AgentRunOutputViewer.tsx / SessionOutputViewer.tsx**：在 `displayableMessages` 中过滤：仅含 `tool_use` 的 assistant 消息（call_function）、仅含 `tool_result` 的 user 消息（tool）不再在界面展示；`messages` 与 raw JSONL、checkpoint 等仍完整保留，日志不受影响。
+
+### 📋 项目聊天同一条消息显示两条 — 去重修复
+
+- **message_middleware.rs**：对 agent 输出的 `type: "assistant"` 且带 `message.id` 的 JSON，使用 payload 中的 `message.id` 作为入库消息的 `id`，避免同一条 stdout 被处理两次时产生两条展示。`save_message` 改为 `INSERT OR IGNORE` 并返回是否插入；仅当实际插入时才向前端 `emit("new-message")`，重复 id 不再推送。
+- **ProjectChatView.tsx**：监听 `new-message` 时按 `message.id` 去重，已存在相同 id 则不追加，防止重复事件或重复展示。
+
+### 📋 创建项目时：若目录已有 BMAD 则只做检查/升级
+
+- **storage.rs**：执行 BMad 步骤前检测工作目录是否已存在 `_bmad/` 或 `_bmad-output/`；若存在则只运行 `npx bmad-method install --action quick-update --yes`（检查升级），否则执行完整安装（`--modules bmm,bmb,cis,gds,tea --tools claude-code,cursor --yes`）。进度文案区分「正在安装」与「正在检查/升级 BMad Method...」。
+- **create-project-team/SKILL.md**：「BMAD 自动安装」改为「BMAD 自动安装或升级」，说明已有 BMAD 时仅 quick-update。
+
+### 📋 创建项目时同时创建 PM 与 Team Lead 并加入项目
+
+- **storage.rs**：解析 skill 输出后增加 `ensure_teamlead_and_pm()`，若成员列表中缺少 `teamlead` 或 `pm` 则补全默认成员（使用 `templates/role-prompts/teamlead.md`、`pm.md` 作为 prompt），保证新建项目必有 PM 与 Team Lead；并为此逻辑增加单元测试。
+- **storage.rs**：补全的默认 PM/Team Lead 使用 `name_generator::random_english_name` 生成随机英文名+性别（`nickname` 为中文名），并与现有成员不同名；颜色使用 `get_random_color()`。
+
+### 📋 Teammate 恢复会话：使用 Claude 的 session_id 而非 project_agent_id
+
+- **teammate.rs**：修复 “No conversation found with session ID” 问题。`--resume` 改为使用 `project_agents.session_id` 中存储的 **Claude 返回的会话 ID**；若无则不再传 `--resume`（新会话）。启动后从 teammate 进程 stdout 解析首条含 `session_id` 的 JSON 并写回 `project_agents.session_id`，供下次恢复使用。
+
+### 📋 BMAD 安装改为最全面：安装全部官方模块
+
+- **storage.rs**：创建项目时 BMAD 安装由 `--modules bmm` 改为 `--modules bmm,bmb,cis,gds,tea`，即安装 BMad Method 主模块(bmm)、BMad Builder(bmb)、Creative Intelligence Suite(cis)、Game Dev Studio(gds)、Test Architect(tea)，功能最全。
+- **docs/bmad-pm-integration.md**、**create-project-team/SKILL.md**：同步更新安装命令与说明。
+
+### 📋 approvals::manager 测试：避免在 runtime 内阻塞
+
+- **approvals/manager.rs**：`test_tool_check` 从 `#[tokio::test]` 改为普通 `#[test]`，用 `Runtime::new_current_thread().block_on` 仅做 cache 写入，再在同步上下文中调用 `is_tool_auto_approved`，避免在 tokio 工作线程上调用 `blocking_read()` 导致 “Cannot block the current thread from within a runtime” panic。
+
+### 📋 集成测试 JSON 解析：TeamMember 支持 camelCase
+
+- **storage.rs**：为 `TeamMember` 的 `agent_id`、`agent_type`、`role_type` 增加 `#[serde(alias = "agentId")]` 等别名，使从 Claude CLI / skill 输出的 camelCase JSON 能正确反序列化，消除 `test_real_claude_skill_execution` 中的 “missing field `agent_id`” 解析警告。
+
+### 📋 自动创建项目 — 自动化测试
+
+- **storage.rs**：为 `find_json_in_output`、`parse_team_members_from_output` 增加单元测试（`#[cfg(test)] mod tests`），覆盖 skill 输出 JSON 解析与 role 推断。
+- **tests/integration/project_creation_test.rs**：修正 `project_agents` INSERT 为 3 个占位符（id, project_id, agent_id）；`AgentDb` 使用 `Arc::new(Mutex::new(conn))` 以匹配类型；`create_test_db` 改为 `open_in_memory()` 避免并行测试锁冲突；`test_project_name_validation` 改为接受 DB 接受或拒绝空名称两种结果。
+- **docs/project-creation-testing.md**：新增自动化测试方案说明（单元/集成/可选 E2E、运行命令、扩展方式）；新增 §6 覆盖率：如何用 cargo-llvm-cov / cargo-tarpaulin 查看行与分支覆盖率，以及创建项目流程/功能/分支的覆盖对照表。
+
+### 📋 真实 LLM 测试：API Key 回退
+
+- **tests/integration/project_creation_test.rs**：`test_real_claude_skill_execution` 读取 API Key 时在 `ANTHROPIC_API_KEY` 之后增加 `ANTHROPIC_AUTH_TOKEN` 回退，未找到时提示设置二者之一。
+
+### 📋 测试环境：测试 DB 与真实 LLM 测试后清理
+
+- **agents.rs**：新增 `is_test_run()`、`get_database_path(app)`；`init_database` 在环境变量 `VIBE_AGENT_TEAM_TEST` 或 `VIBE_AGENT_TEAM_TEST_DB` 存在时使用测试用 SQLite 路径（不写正式 app 数据目录）。
+- **claude_binary.rs**：查找 Claude 二进制时改为使用 `agents::get_database_path`，测试模式下与 agents 共用同一测试 DB 路径。
+- **tests/integration/project_creation_test.rs**：`test_real_claude_skill_execution` 使用临时目录并在其下创建测试 DB、设置 `VIBE_AGENT_TEAM_TEST_DB`，测试结束由 `TestRunCleanupGuard` 恢复环境变量并随 `TempDir` 删除临时目录（含测试 DB）；可真实调用 LLM/API，跑完即清理。
+- **docs/project-creation-testing.md**：新增 §3 测试环境（测试 DB 与真实 LLM 调用后清理），并顺延原 §4–§6 为 §5–§7。
+
+### 📋 BMAD 安装时 communication_language 固定为中文
+
+- **storage.rs**：创建项目时自动安装/升级 BMAD 的 npx 命令增加 `--communication-language Chinese`（全新安装与 quick-update 均生效），BMAD 智能体与工作流对话一律使用中文。
+
+### 📋 无 PM 时回退到 Team Lead，修复发消息后无响应
+
+- **message.rs**：当 bmad_incomplete 且 find_pm 返回 None 时，不再返回 Err，改为回退到 find_teamlead 并打日志「no PM in project, falling back to Team Lead」，保证消息有去处。
+- **message_middleware.rs**：无 @ 且 BMAD 未完成时先查 PM，若无 PM 再查 Team Lead；无 PM 时打日志「no PM in project, using Team Lead as default target」。
+
+### 📋 新建项目默认 BMAD 优先 + 按意图分流
+
+- **message_middleware.rs**：注入 PM 的系统提示改为：用简洁话术引导用户从「头脑风暴 / 市场与竞争 / 行业与领域 / 敲定产品想法」中选一步，再过渡到需求文档，全程勿提及任何方法论或工具名称。
+- **role-prompts/pm.md**：「未产出需求文档时的引导规则」：提供口语化选项（引导式头脑风暴、市场与竞争、行业与领域、敲定产品想法），简短问用户想先做哪一块，不提及 BMAD 或任何工具名。
+- **docs/bmad-pm-integration.md**：新增 §4「新建项目后默认 BMAD 优先（按意图分流）」；章节号顺延。
+
+### 📋 项目聊天窗口启动 BMAD 引导
+
+- **ProjectChatView.tsx**：在项目聊天输入栏上方工具栏增加「BMAD 引导」按钮（绿色，ListChecks 图标）；点击后自动发送「请按 BMAD 阶段告诉我下一步该执行什么命令」，由后端路由到 PM，PM 按 BMAD 阶段回复建议命令。发送中按钮禁用。
+- **docs/bmad-pm-integration.md**：新增 §4「在项目聊天窗口启动 BMAD 引导」，说明通过「BMAD 引导」按钮或手动输入相同/类似文案两种方式启动。
+
+### 📋 BMAD 创建项目时全自动安装
+
+- **storage.rs**：在 `execute_project_team_skill` 中，团队解析完成后增加步骤 8：在项目工作目录自动执行 `npx bmad-method@6.0.4 install --directory . --modules bmm --tools claude-code,cursor --yes`；失败仅打日志，不导致项目创建失败。
+- **ThreeLevelLayout.tsx**：进度条增加 `installing_bmad` 步骤（75%），并调整 saving_agents 为 85%。
+- **create-project-team/SKILL.md**：将「可选：安装 BMAD」改为「BMAD 自动安装」，说明创建时自动执行及失败可手动安装。
+- **docs/bmad-pm-integration.md**：§2 改为「创建项目时自动执行」；§4 动线去掉手动安装步骤。
+
+### 📋 PM + BMAD：去掉引导询问，按阶段直接使用命令
+
+- **role-prompts/pm.md**：「当项目已安装 BMad Method 时」改为仅保留阶段→命令表，去掉「推荐第一步 /bmad-help」与「你可以这样说」示例；明确「无需先做引导性询问」，未安装时仅告知 `npx bmad-method install`。
+- **docs/bmad-pm-integration.md**：标题与正文去掉「引导」表述；§3 改为阶段命令对应表，不再写「PM 会建议先运行 /bmad-help」；§4 动线改为按阶段直接运行命令。
+- **create-project-team/SKILL.md**：「可选：安装 BMAD 并由 PM 引导」改为「可选：安装 BMAD 并由 PM 按阶段使用」，去掉引导询问描述。
+
+### 📋 Doc — BMAD-METHOD 参考项目分析
+
+- **docs/reference-bmad-method-analysis.md**：新增对 `reference/BMAD-METHOD-main` 的完整分析。涵盖：项目定位（AI 驱动敏捷框架、免费开源）；技术栈与入口（Node/npx、CLI、Astro 文档）；核心架构（Module/Agent/Workflow/Skill、module-help.csv、Party Mode）；安装与 IDE 集成（Installer、BaseIdeSetup、配置与路径）；工作流设计模式（步骤文件、配置驱动、阶段顺序、Skill 引用）；与 Vibe Agent Team 的对照及可借鉴点（Agent 元数据与 persona、Menu/Trigger、阶段顺序、步骤状态、Skill manifest）；文件结构速览与小结。
+
+### 📋 Doc — 消息路由三文档遗漏/疏忽/不清晰点分析
+
+- **docs/message-routing-review-gaps.md**：新增评审文档，对 message-routing-execution-plan、message-routing-llm-design、message-routing-prompts 做交叉分析。涵盖：命名与术语不统一（list_agents_for_routing vs list_project_agents_for_routing、字 vs 字符）；数据与实现未定（ORDER BY 用 agents 还是 project_agents.created_at、数据来源 A/B、project_path 是否传入 LLM）；边界与异常（成员列表为空、API Key 无效、多块返回解析）；可选功能与 sender/分支 B 衔接；Prompt 与 LLM 参数（模型、max_tokens、UI/UX 示例）；实现与文档一致性（resolve 的 db 入参、CLI fallback 未进 Todo）；可观测与运维；与现有代码对应。文末附 Phase 0 建议补充项清单，供实现前定稿。
+
+### 📋 Doc — 消息路由执行计划与 Todo 列表（待检查后执行）
+
+- **docs/message-routing-execution-plan.md**：新增执行计划与 Todo 列表。计划分 Phase 0（范围确认）→ 1（数据层与 resolve）→ 2（LLM 调用）→ 3（handle_incoming 统一分支与兜底）→ 4 可选（任务上下文）→ 5 可选（teammate 成员注入）→ 6（role @ 错话术）→ 7（配置/日志/测试）；Todo 为可勾选清单，供检查通过后再执行，不自动执行。
+
+### 📋 Doc — 方案对比：统一经消息路由 + @ 错由 teammate 回复话术
+
+- **docs/message-routing-llm-design.md**：新增 §15「方案对比：统一经消息路由 vs 当前分叉」：所有消息经同一消息路由/中间件，统一整合成员 + tasks（含 assignee）；有 @ 则直接转发目标，无 @ 再走任务上下文/LLM/兜底；@ 错了不由系统改发，由被 @ 的 teammate 回复固定话术。结论：该设计合理且更简单统一，推荐采用。
+- **docs/message-routing-prompts.md**：在兜底规则下补充「@ 错了的处理」：由被 @ 的 teammate 用固定话术回复，各 role prompt 可约定此条。
+
+### 📋 Doc — message_middleware 与消息路由整合设计
+
+- **docs/message-routing-llm-design.md**：新增 §14「与 message_middleware 的整合设计」：handle_incoming 内选目标的分支顺序（A 有 @ → B 任务上下文 → C LLM 路由 → D 兜底 Team Lead）；sender 语义与可选扩展以支持任务上下文；middleware / message_routing / send_message 的模块分工；try_resolve_target_by_task_context 的接口约定与调用时机；与现有有 @/无 @ 分支及存库的衔接。实现时按此顺序与兜底规则接入即可。
+
+### 📋 Doc — 消息路由兜底规则：分析不出该 @ 谁则 @ Team Lead
+
+- **docs/message-routing-prompts.md**：在 §0 下新增「兜底规则（全路径适用）」：无论 LLM 路由、任务推断、按角色 @ 等，只要最终分析不出该 @ 谁，一律 fallback 到 @ Team Lead；实现时在所有选目标分支末尾加一层未得到有效 target 则用 Team Lead。
+
+### 📋 Doc — Teammate 如何知道其他成员 name（用于正确 @）
+
+- **docs/message-routing-prompts.md**：新增 §0.1「本系统内：Teammate 如何知道其他成员的 name」：说明用户可通过群成员列表看到 name；当前 teammate 启动时**未**注入项目成员列表，role 模板使用通用名可能导致 @ 失败；建议在 `start_teammate_agent_core` 或拼装 system prompt 时用 project_id 查成员列表并自动追加到 teammate 的 system prompt，便于正确 @ 其他成员。
+
+### 📋 Doc — 消息路由 Prompt 文案（可落地使用）
+
+- **docs/message-routing-prompts.md**：新增路由用 prompt 正文：系统提示（消息路由器规则、只输出 pm/teamlead/name）、用户消息模板（【用户消息】+【当前项目成员】）、示例与实现注意（长度截断、解析顺序）。设计文档 §5 已引用该文件。**整合用户提供的完整 prompt**：Role（资深研发协作专家/智能任务路由器）、固定角色职责边界 R&I 矩阵（PM/UI/UX/Team Lead/前端/后端/移动端/QA）、统一路由规则（一句话映射）、协作与优先级、回答纪律；输出仍为仅一个词以兼容后端解析；并注明后续可扩展「沟通建议」等结构化输出。
+
+### 📋 Doc — 方案 2（Message Middleware + LLM 路由）设计与实现规划
+
+- **docs/message-routing-llm-design.md**：新增设计文档，包含：当前流程 vs 新流程（无 @ 时先 LLM 路由再 resolve）；数据需求（项目成员 id/name/role_type）；LLM 调用方式（推荐 Anthropic HTTP API，可选 Claude CLI fallback）；Prompt 与输出格式（pm/teamlead/AgentName）；解析与 fallback（失败/超时→Team Lead）；配置开关与超时；模块与文件规划（message_middleware + 新增 message_routing）；测试建议；与 create-project-team 约定的一致性；实现顺序建议（仅规划，不编码）。**§12 不足与模糊点分析**：曾列出 10 项待澄清点；**已全部并入正文**：§2 锁与异步顺序、§3.1/3.2 数据来源与排序、§4.3 成本与频率、§5 语言与长消息截断与 name 原文、§6 规范化/排序/角色缺失/静默 fallback、§7 功能开关落点与超时、§8 成员列表由谁提供、§11 实现顺序与修订说明。
+
+**§13 技术角度分析**：新增技术分析章节：架构与集成（target 为 agents.id、ORDER BY 用 a.created_at 或 pa.created_at 约定）；异步与锁（Mutex 边界、错误类型）；LLM 调用 HTTP（API 形态、超时、响应解析）与 CLI（进程、超时、跨平台）；安全与鲁棒性（API Key、prompt 注入、输入长度）；可观测性（日志、指标）；测试与 Mock；与现有 handle_incoming 的衔接及 project_path 一次查完建议。
+
+### 📋 Skill — create-project-team 与消息路由决策对齐
+
+- **create-project-team/SKILL.md**：新增「角色与消息路由约定」小节，明确产品设计→PM、进度/技术决策→Team Lead、技术实现→对应开发；在步骤 3（Team Lead Prompt）、步骤 4（PM Prompt）与注意事项中注明 prompt 需体现上述职责，便于后续 message_middleware 按意图路由。
+
+### 📋 Doc — 用户消息路由方案对比（方案1 各 teammate 自决 vs 方案2 message_middleware + LLM）
+
+- **背景**：用户发一条问题（无 @mention）时，需要决定「这条消息该发给哪个 teammate」。
+- **方案1（各 teammate 自己决定）**：每条消息先广播/通知给所有 teammate，每个 teammate 各自调一次 LLM 判断「是不是发给我的」「是否该我来回应」，再决定是否接手。
+  - 优点：每个 agent 最了解自己的职责，自判「是否该我接」理论上更贴角色。
+  - 缺点：N 个 teammate = N 次 LLM 调用，成本与延迟成倍增加；多人同时判「该我接」时需要额外冲突解决（谁真正接手）；需实现「广播 → 各 agent 过滤 → 再选一个/多个」的流程，架构更复杂。
+- **方案2（message_middleware 统一调 LLM 路由）**：在现有 `MessageMiddleware::handle_incoming` 中，当没有 @mention 时，先调一次大模型，输入「当前消息 + 项目内 teammate 列表（名称、角色/技能）」→ 输出「目标 agent_id 或 teamlead」，再按结果单点转发。
+  - 优点：一次 LLM 调用完成路由，成本与延迟可控；决策单一、易日志与排查；与现有「无 @ 则走 TeamLead」的 fallback 自然兼容；路由逻辑集中，便于加规则（如歧义时默认 TeamLead）。
+  - 缺点：middleware 需能拿到各 teammate 的 role/skill 信息（当前已有 agent 表与 project_agents，可查 role_type 等）；若路由错误，可依赖「agent 回复时转交」或默认 TeamLead 兜底。
+- **结论**：更推荐 **方案2（message_middleware + 单次 LLM 路由）**：在成本、延迟、实现复杂度和可维护性上更优；方案1 适合对「谁该接」要求极高且可接受 N 倍调用与冲突处理的场景，当前系统下优先采用方案2。
+
+### ✨ Feat — 新建项目预置 Team Lead + PM 双角色，PM 可选已有替换
+
+- **Skill（templates/create-project-team/SKILL.md）**：新建项目时预置两个角色 Team Lead 与 PM；PM 人名与 Team Lead 不同名；PM 的 prompt 使用同目录下 `pm-role-prompt.md`（方案 B：与项目内 role-prompts/pm.md 一致，由后端写入工作区）。
+- **后端**：`execute_project_team_skill` 在写入 SKILL.md 后写入 `pm-role-prompt.md`（来自 `templates/role-prompts/pm.md`）；解析 skill 输出时优先使用 JSON 中每个 member 的 `role_type`，无则按 leadAgentId 推断；支持 `existing_pm` 与 `existing_teamlead` 一致逻辑：替换姓名/昵称/性别、写回 config.json、从待插入列表中过滤并改为关联已有 agent。
+- **CreateProjectInput**：新增 `pm: Option<SelectedTeamlead>`；后台保存成员时对 PM 使用 `existing_pm_id`，并在完成后将已有 PM 写入 project_agents。
+- **API**：新增 `list_pms`（agents 表 role_type='pm'），前端 `api.listPms()`、apiAdapter 中 list_pms 映射。
+- **前端**：CreateProjectDialog 增加 PM 下拉（新建 / 选择已有），onConfirm 传 `pm`；ThreeLevelLayout / App 将 `project.pm` 传入 `storage_create_project`。
+
+### 🔧 Refactor — src-libs/workspace：默认目录与命名与项目一致
+
+- **get_worktree_base_dir()**：默认目录改为项目的 working_dir（通过 `set_default_working_dir` 设置）；未设置时仍使用系统临时目录。Debug 下临时目录名为 `vibe-team-dev`，否则 `vibe-team`。
+- **命名**：`.vibe-kanban-workspaces` 改为 `.vibe-team-workspace`，与项目内 `.vibe-team-workspace` 标记一致。
+- **API**：新增 `WorktreeManager::set_default_working_dir(PathBuf)`，用于设置项目 working_dir 作为 worktree 根目录。
+
+### 🔧 Feat — project_agents 表增加 git_repo、git_branch，添加项目成员时可配置
+
+- **需求**：某 agent 在某个项目里可配置使用的 Git 仓库地址与分支。
+- **DB**：`project_agents` 表新增 `git_repo TEXT`、`git_branch TEXT`；新建表与已有库均通过迁移支持（CREATE TABLE 与 ALTER TABLE）。
+- **后端**：`add_agent_to_project` 增加可选参数 `git_repo`、`git_branch`，写入 `project_agents`；`list_project_agents` 的 SELECT 与 `Agent` 结构体增加 `git_repo`、`git_branch`（仅列表接口返回）；所有构造 `Agent` 的地方补全 `git_repo`/`git_branch`（非列表处为 `None`）。
+- **前端**：「添加项目成员」弹窗改为每人一行、右侧「添加」按钮，无勾选；点击「添加」后弹出「设置 Git 信息」小窗（Git 仓库地址、Git 分支，可选），确认后添加该成员；`api.addAgentToProject` 支持传入 `gitRepo`、`gitBranch`；`Agent`/`Member` 类型与列表映射增加 `git_repo`、`git_branch`。
+- **测试**：`project_creation_test.rs` 中 `project_agents` 的 CREATE TABLE 增加 `git_repo`、`git_branch` 列。
+
+### 📋 Doc — 创建项目逻辑流程（每步骤说明）
+
+- **入口（三栏布局）**：用户点击项目列表旁的「+」→ 打开 `CreateProjectDialog`，填写名称、描述、工作目录、可选 TeamLead；点确认 → `handleConfirm` 校验名称/工作目录，调用 `onConfirm(project)`。
+- **App 层**：`onAddClick` 收到 project → 调用 Tauri `storage_create_project`，传入 name、description、work_dir、teamlead 等；拿到 `project_id`、`workspace_id` 后，立即把新项目加入 `dbProjects`（`initializing: true`，`progress: { step: 'starting', message: '启动后台任务...' }`），并关闭弹窗/loading，展示 Toast。
+- **后端 storage_create_project**：① 生成 `project_id`、`workspace_id`；② 在 DB 插入 `projects`（initializing=1）、`workspaces`；③ 用 `tokio::spawn` 延迟约 100ms 后发 `project-progress`（step: starting）；④ 再 `tokio::spawn` 后台任务执行 `execute_project_team_skill`；⑤ 立即返回 `CreateProjectResult`，不等待后台完成。
+- **后台 execute_project_team_skill**：① 发 progress「准备环境」；② 创建 `.claude/skills/create-project-team` 并写入 `SKILL.md`；③ 发 progress「写入 Skill 文件」；④ 安装 agent-team-comms skill（.claude/skills/agent-team-comms/）；⑤ 安装 task-execution skill（.claude/skills/task-execution/）；⑥ 发 progress「查找 Claude」；⑦ 查找 Claude 二进制、拼装 `/create-project-team "name" "desc" path`；⑧ 发 progress「正在调用 Claude Code (40%)」并启动随机进度条（40%→90%）；⑨ 同步执行 `claude --print --init --dangerously-skip-permissions` 子进程；⑩ 发 progress「解析 JSON」；⑪ 从 stdout 用 `parse_team_members_from_output` 解析 leadAgentId + members 数组；⑫ 若传入 existing_teamlead 则替换 teamlead 的 name/nickname/gender；⑬ 返回 members 列表。
+- **后台保存成员并收尾**：① 发 progress「调用 Claude Code 完成，正在保存团队成员」；② 打开 DB，逐条 INSERT `agents` 与 `project_agents`（teamlead 可用已有 agent_id），每保存一人发 progress「正在保存 (n/total)」；③ 若有 existing_teamlead 再 INSERT 一条 project_agents 关联；④ UPDATE projects SET initializing=0；⑤ 发 project-progress step completed；⑥ 发 `project-initialized` 事件。
+- **前端监听**：`project-progress` 更新对应项目的 `progress.step/message`（列表项展示进度）；`project-initialized` 触发 `storage_list_projects` 刷新列表，合并后将该项目标记为已完成（initializing=false）。
+- **说明**：选目录入口（FilePicker）走的是 `api.createProject(path)` → Tauri `create_project`（claude.rs），在 ~/.claude/projects 下建目录，与上述「新建项目」流程不同。
 
 ### 🔧 Feat — 左侧一级导航增加 MCP 入口
 
