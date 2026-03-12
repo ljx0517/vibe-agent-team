@@ -3,7 +3,7 @@ use rusqlite::params;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use crate::commands::teammate::{start_teammate_agent_core, MEMBER_STATUS};
+use crate::commands::teammate::start_task_subagent;
 use crate::process::registry::build_user_message;
 
 // ---------------------------------------------------------------------------
@@ -136,15 +136,12 @@ fn has_file_conflict(
     false
 }
 
-/// Return true if the agent is currently marked as "running" in MEMBER_STATUS.
-fn is_agent_running(project_id: &str, project_agent_id: &str) -> bool {
-    let statuses = MEMBER_STATUS.lock().unwrap();
-    if let Some(project_map) = statuses.get(project_id) {
-        if let Some(status) = project_map.get(project_agent_id) {
-            return status.status == "running";
-        }
-    }
-    false
+/// Return true if this teammate has any running process (main or task subagent).
+fn is_teammate_busy(
+    registry: &std::sync::Arc<crate::process::ProcessRegistry>,
+    project_agent_id: &str,
+) -> bool {
+    registry.has_teammate_busy(project_agent_id).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +258,7 @@ pub(crate) async fn try_auto_assign_tasks(
                 ).ok()
             };
             match found {
-                Some(a) if !is_agent_running(&project_id, &a.project_agent_id) => { agent = a; }
+                Some(a) if !is_teammate_busy(&registry, &a.project_agent_id) => { agent = a; }
                 Some(_) => {
                     info!("task_scheduler: designated agent {} busy for task {}", assigned_pa_id, task.id);
                     continue;
@@ -328,7 +325,7 @@ pub(crate) async fn try_auto_assign_tasks(
 
             let idle_agent = candidates
                 .into_iter()
-                .find(|a| !is_agent_running(&project_id, &a.project_agent_id));
+                .find(|a| !is_teammate_busy(&registry, &a.project_agent_id));
 
             match idle_agent {
                 Some(a) => { agent = a; }
@@ -346,39 +343,37 @@ pub(crate) async fn try_auto_assign_tasks(
         }
 
         info!(
-            "task_scheduler: assigning task {} to agent {}",
+            "task_scheduler: assigning task {} to agent {} (subagent)",
             task.id, agent.project_agent_id
         );
 
-        // Start agent (synchronous, no await)
-        if let Err(e) = start_teammate_agent_core(
+        let run_id = match start_task_subagent(
             app.clone(),
             agent.project_agent_id.clone(),
             agent.agent_id.clone(),
             project_path.clone(),
             project_id.clone(),
+            task.id.clone(),
             None,
             db.clone(),
             registry.clone(),
         ) {
-            error!(
-                "task_scheduler: failed to start agent {}: {}",
-                agent.project_agent_id, e
-            );
-            continue;
-        }
+            Ok(id) => id,
+            Err(e) => {
+                error!(
+                    "task_scheduler: failed to start task subagent for {}: {}",
+                    agent.project_agent_id, e
+                );
+                continue;
+            }
+        };
 
-        // Send task message — no lock held across this await
         let msg = build_task_message(task);
         let json_msg = build_user_message(&msg);
-        if let Err(e) = registry
-            .send_to_process_async(&agent.project_agent_id, &json_msg)
-            .await
-        {
-            error!("task_scheduler: failed to send task message: {}", e);
+        if let Err(e) = registry.send_to_process_async(&run_id, &json_msg).await {
+            error!("task_scheduler: failed to send task message to subagent: {}", e);
         }
 
-        // Update task row in DB
         {
             let conn = match db.lock() {
                 Ok(c) => c,
@@ -403,7 +398,7 @@ pub(crate) async fn try_auto_assign_tasks(
                     &agent.project_agent_id,
                     &agent.agent_name,
                     &agent.agent_icon,
-                    &agent.project_agent_id, // session_id = project_agent_id
+                    &run_id,
                     &task.id,
                 ],
             ) {
@@ -412,7 +407,6 @@ pub(crate) async fn try_auto_assign_tasks(
             }
         }
 
-        // Emit task-changed event
         let payload = TaskChangedPayload {
             project_id: project_id.clone(),
             task: serde_json::json!({
@@ -422,7 +416,7 @@ pub(crate) async fn try_auto_assign_tasks(
                 "assignee_project_agent_id": agent.project_agent_id,
                 "assignee_agent_name": agent.agent_name,
                 "assignee_agent_icon": agent.agent_icon,
-                "session_id": agent.project_agent_id,
+                "session_id": run_id,
             }),
             old_status: "open".to_string(),
         };
@@ -515,7 +509,7 @@ pub(crate) async fn try_auto_assign_tasks(
         // Pick first idle QA agent
         let idle_qa = qa_candidates
             .into_iter()
-            .find(|a| !is_agent_running(&project_id, &a.project_agent_id));
+            .find(|a| !is_teammate_busy(&registry, &a.project_agent_id));
 
         let qa_agent = match idle_qa {
             Some(a) => a,
@@ -529,39 +523,37 @@ pub(crate) async fn try_auto_assign_tasks(
         };
 
         info!(
-            "task_scheduler: assigning testing task {} to QA agent {}",
+            "task_scheduler: assigning testing task {} to QA agent {} (subagent)",
             task.id, qa_agent.project_agent_id
         );
 
-        // Start QA agent (synchronous)
-        if let Err(e) = start_teammate_agent_core(
+        let run_id = match start_task_subagent(
             app.clone(),
             qa_agent.project_agent_id.clone(),
             qa_agent.agent_id.clone(),
             project_path.clone(),
             project_id.clone(),
+            task.id.clone(),
             None,
             db.clone(),
             registry.clone(),
         ) {
-            error!(
-                "task_scheduler: failed to start QA agent {}: {}",
-                qa_agent.project_agent_id, e
-            );
-            continue;
-        }
+            Ok(id) => id,
+            Err(e) => {
+                error!(
+                    "task_scheduler: failed to start QA subagent for {}: {}",
+                    qa_agent.project_agent_id, e
+                );
+                continue;
+            }
+        };
 
-        // Send QA test message — no lock held across this await
         let msg = build_qa_message(task);
         let json_msg = build_user_message(&msg);
-        if let Err(e) = registry
-            .send_to_process_async(&qa_agent.project_agent_id, &json_msg)
-            .await
-        {
-            error!("task_scheduler: failed to send QA message: {}", e);
+        if let Err(e) = registry.send_to_process_async(&run_id, &json_msg).await {
+            error!("task_scheduler: failed to send QA message to subagent: {}", e);
         }
 
-        // Update task row
         {
             let conn = match db.lock() {
                 Ok(c) => c,
@@ -584,7 +576,7 @@ pub(crate) async fn try_auto_assign_tasks(
                     &qa_agent.project_agent_id,
                     &qa_agent.agent_name,
                     &qa_agent.agent_icon,
-                    &qa_agent.project_agent_id,
+                    &run_id,
                     &task.id,
                 ],
             ) {
@@ -593,7 +585,6 @@ pub(crate) async fn try_auto_assign_tasks(
             }
         }
 
-        // Emit task-changed event
         let payload = TaskChangedPayload {
             project_id: project_id.clone(),
             task: serde_json::json!({
@@ -603,7 +594,7 @@ pub(crate) async fn try_auto_assign_tasks(
                 "assignee_project_agent_id": qa_agent.project_agent_id,
                 "assignee_agent_name": qa_agent.agent_name,
                 "assignee_agent_icon": qa_agent.agent_icon,
-                "session_id": qa_agent.project_agent_id,
+                "session_id": run_id,
             }),
             old_status: "testing".to_string(),
         };
