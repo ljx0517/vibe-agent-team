@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod claude;
+pub mod gsd;
 pub mod mcp;
 pub mod message;
 pub mod message_middleware;
