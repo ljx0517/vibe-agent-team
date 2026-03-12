@@ -385,6 +385,8 @@ pub fn start_teammate_agent_core(
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
                     project_agent_id: None,
+                    git_repo: None,
+                    git_branch: None,
                 })
             },
         )
@@ -398,8 +400,22 @@ pub fn start_teammate_agent_core(
     let settings = parse_agent_settings(&agent.settings);
     let hooks = parse_agent_hooks(&agent.hooks);
 
-    // Use project_agent_id as session_id
+    // Registry key: use project_agent_id so we can route messages to this process
     let session_id = project_agent_id.clone();
+
+    // Claude --resume expects Claude's own conversation ID, not our project_agent_id.
+    // Only pass --resume when we have a stored Claude session_id from a previous run.
+    let claude_session_id: Option<String> = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT session_id FROM project_agents WHERE id = ?1",
+            params![&project_agent_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    };
+    let resume_id = claude_session_id.as_deref().filter(|s| !s.is_empty());
 
     // Check if already running
     if registry.exists(&session_id)? {
@@ -486,9 +502,9 @@ pub fn start_teammate_agent_core(
     }
 
     let mut args = vec![];
-    if !session_id.is_empty() {
+    if let Some(sid) = resume_id {
         args.push("--resume".to_string());
-        args.push(session_id.clone());
+        args.push(sid.to_string());
     }
     args.push("--output-format".to_string());
     args.push("stream-json".to_string());
@@ -557,6 +573,21 @@ pub fn start_teammate_agent_core(
 
         while let Ok(Some(line)) = lines.next_line().await {
             info!("Teammate stdout (core): {}", line);
+
+            // Persist Claude's session_id when we see it so next run can use --resume
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                if let Some(sid) = json.get("session_id").and_then(|v| v.as_str()) {
+                    if !sid.is_empty() {
+                        if let Ok(conn) = db_for_output.lock() {
+                            let _ = conn.execute(
+                                "UPDATE project_agents SET session_id = ?1, updated_at = datetime('now') WHERE id = ?2",
+                                params![sid, session_id_clone.as_str()],
+                            );
+                            info!("Persisted Claude session_id for project_agent {}: {}", session_id_clone, sid);
+                        }
+                    }
+                }
+            }
 
             let _ = registry_clone.append_live_output(session_id_clone.clone(), &line);
             let _ = app_handle.emit(
@@ -629,15 +660,16 @@ pub fn start_teammate_agent_core(
         let exit_code = registry_monitor.try_get_exit_code(&session_id_monitor);
         let proc_info = registry_monitor.get_process_info(&session_id_monitor);
 
-        // 2. 用 assignee_project_agent_id 定位当前活跃 task
-        //    interrupt_task 已预先将 status 改为 interrupted，所以该查询在主动中断时返回 None
+        // 2. 用 assignee_project_agent_id + session_id 定位当前活跃 task（仅主进程自己跑的任务；subagent 任务 session_id = run_id）
+        //    session_id IS NULL OR session_id = project_agent_id 表示任务在主进程执行；subagent 时 session_id = "task:pa:task_id"
         let task_opt = {
             db_monitor.lock().ok().and_then(|c| {
                 c.query_row(
                     "SELECT id, project_id, crash_count, qa_crash_count, status
                      FROM tasks
-                     WHERE assignee_project_agent_id = ?1 AND status IN ('in_progress', 'testing')",
-                    rusqlite::params![&project_agent_id_for_monitor],
+                     WHERE assignee_project_agent_id = ?1 AND status IN ('in_progress', 'testing')
+                       AND (session_id IS NULL OR session_id = ?1)",
+                    rusqlite::params![&project_agent_id_for_monitor, &project_agent_id_for_monitor],
                     |row| Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -778,6 +810,405 @@ pub fn start_teammate_agent_core(
     });
 
     Ok(session_id)
+}
+
+/// Run_id prefix for task subagent processes. run_id = "task:{project_agent_id}:{task_id}"
+pub const TASK_SUBAGENT_RUN_ID_PREFIX: &str = "task:";
+
+/// Start a subagent process to execute a single task. The main teammate process (if any) stays free to receive other input.
+/// Returns the subagent run_id (format: "task:{project_agent_id}:{task_id}"). Caller must send task message and update task row (session_id = run_id).
+pub fn start_task_subagent(
+    app: AppHandle,
+    project_agent_id: String,
+    agent_id: String,
+    project_path: String,
+    project_id: String,
+    task_id: String,
+    model: Option<String>,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    registry: std::sync::Arc<crate::process::ProcessRegistry>,
+) -> Result<String, String> {
+    let run_id = format!("{}{}:{}", TASK_SUBAGENT_RUN_ID_PREFIX, project_agent_id, task_id);
+    info!(
+        "Starting task subagent: run_id={} (task_id={}) for project_agent_id={}",
+        run_id, task_id, project_agent_id
+    );
+
+    let agent = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, name, icon, color, nickname, gender, agent_type, system_prompt, default_task, model, tools, \
+             enable_file_read, enable_file_write, enable_network, hooks, settings, role_type, created_at, updated_at \
+             FROM agents WHERE id = ?1",
+            rusqlite::params![&agent_id],
+            |row| {
+                Ok(crate::commands::agents::Agent {
+                    id: Some(row.get(0)?),
+                    name: row.get(1)?,
+                    icon: row.get(2)?,
+                    color: row.get(3)?,
+                    nickname: row.get(4)?,
+                    gender: row.get(5)?,
+                    agent_type: row.get::<_, String>(6).unwrap_or_else(|_| "general-purpose".to_string()),
+                    system_prompt: row.get(7)?,
+                    default_task: row.get(8)?,
+                    model: row.get::<_, String>(9).unwrap_or_else(|_| "sonnet".to_string()),
+                    tools: row.get(10)?,
+                    enable_file_read: row.get::<_, bool>(11).unwrap_or(true),
+                    enable_file_write: row.get::<_, bool>(12).unwrap_or(true),
+                    enable_network: row.get::<_, bool>(13).unwrap_or(false),
+                    hooks: row.get(14)?,
+                    settings: row.get(15)?,
+                    role_type: row.get(16).ok(),
+                    created_at: row.get(17)?,
+                    updated_at: row.get(18)?,
+                    project_agent_id: None,
+                    git_repo: None,
+                    git_branch: None,
+                })
+            },
+        )
+        .map_err(|e| format!("Failed to get agent {}: {}", agent_id, e))?
+    };
+
+    let execution_model = model.unwrap_or_else(|| agent.model.clone());
+    let settings = parse_agent_settings(&agent.settings);
+    let hooks = parse_agent_hooks(&agent.hooks);
+
+    if registry.exists(&run_id)? {
+        return Err(format!("Subagent for task {} already running", task_id));
+    }
+
+    let skip_permissions = true;
+    let permission_mode = get_permission_mode(
+        agent.enable_file_read,
+        agent.enable_file_write,
+        agent.enable_network,
+        skip_permissions,
+    );
+    let disallowed_tools = get_disallowed_tools(
+        agent.enable_file_read,
+        agent.enable_file_write,
+        agent.enable_network,
+    );
+
+    let tools: Vec<String> = agent
+        .tools
+        .as_ref()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(t).ok())
+        .unwrap_or_default();
+
+    let mut agent_config = serde_json::json!({
+        "description": agent.default_task.clone().unwrap_or_else(|| format!("Task subagent: {}", agent.name)),
+        "prompt": agent.system_prompt,
+        "tools": tools,
+        "model": execution_model.clone(),
+        "permissionMode": permission_mode,
+    });
+
+    if !disallowed_tools.is_empty() {
+        agent_config["disallowedTools"] = serde_json::json!(disallowed_tools);
+    }
+    if let Some(max_turns) = settings.max_turns {
+        agent_config["maxTurns"] = serde_json::json!(max_turns);
+    }
+    if let Some(background) = settings.background {
+        agent_config["background"] = serde_json::json!(background);
+    }
+    if let Some(memory) = settings.memory {
+        agent_config["memory"] = serde_json::json!(memory);
+    }
+    if let Some(skills) = settings.skills {
+        agent_config["skills"] = serde_json::json!(skills);
+    }
+    if let Some(mcp_servers) = settings.mcp_servers {
+        agent_config["mcpServers"] = mcp_servers;
+    }
+
+    let has_hooks = hooks.pre_tool_use.as_ref().map_or(false, |v| !v.is_empty())
+        || hooks.post_tool_use.as_ref().map_or(false, |v| !v.is_empty())
+        || hooks.stop.is_some();
+
+    if has_hooks {
+        let mut hooks_config = serde_json::json!({});
+        let mut has_any_hook = false;
+        if let Some(pre_tool_use) = hooks.pre_tool_use {
+            if !pre_tool_use.is_empty() {
+                hooks_config["PreToolUse"] = serde_json::json!(pre_tool_use);
+                has_any_hook = true;
+            }
+        }
+        if let Some(post_tool_use) = hooks.post_tool_use {
+            if !post_tool_use.is_empty() {
+                hooks_config["PostToolUse"] = serde_json::json!(post_tool_use);
+                has_any_hook = true;
+            }
+        }
+        if let Some(stop) = hooks.stop {
+            if !stop.is_empty() {
+                hooks_config["Stop"] = serde_json::json!(stop);
+                has_any_hook = true;
+            }
+        }
+        if has_any_hook {
+            agent_config["hooks"] = hooks_config;
+        }
+    }
+
+    let mut args = vec![];
+    args.push("--output-format".to_string());
+    args.push("stream-json".to_string());
+    args.push("--input-format".to_string());
+    args.push("stream-json".to_string());
+    args.push("--verbose".to_string());
+
+    if !agent.system_prompt.is_empty() {
+        args.push("--system-prompt".to_string());
+        args.push(agent.system_prompt.clone());
+    }
+    if !execution_model.is_empty() {
+        args.push("--model".to_string());
+        args.push(execution_model.clone());
+    }
+    if permission_mode == "bypassPermissions" {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+
+    let claude_path = find_claude_bin(&app).map_err(|e| {
+        error!("Failed to find claude binary: {}", e);
+        e
+    })?;
+
+    let mut cmd = create_command_with_env(&claude_path);
+    if std::env::var("API_TIMEOUT_MS").is_err() {
+        cmd.env("API_TIMEOUT_MS", "600000");
+    }
+    if std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").is_err() {
+        cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    }
+    if std::env::var("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS").is_err() {
+        cmd.env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+    }
+
+    cmd.args(&args)
+        .current_dir(&project_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        error!("Failed to spawn task subagent: {}", e);
+        format!("Failed to spawn task subagent: {}", e)
+    })?;
+
+    let stdout = child.stdout.take().ok_or("Failed to get stdout")?;
+    let stderr = child.stderr.take().ok_or("Failed to get stderr")?;
+    let stdin = child.stdin.take().ok_or("Failed to get stdin")?;
+    let pid = child.id().unwrap_or(0);
+    info!("Task subagent spawned run_id={} PID={}", run_id, pid);
+
+    let app_handle = app.clone();
+    let registry_clone = registry.clone();
+    let run_id_stdout = run_id.clone();
+    let project_path_mw = project_path.clone();
+    let project_id_mw = project_id.clone();
+    let db_for_output = db.clone();
+
+    let stdout_task = tokio::spawn(async move {
+        let stdout_reader = tokio::io::BufReader::new(stdout);
+        let mut lines = stdout_reader.lines();
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            info!("Subagent stdout ({}): {}", run_id_stdout, line);
+
+            if !run_id_stdout.starts_with(TASK_SUBAGENT_RUN_ID_PREFIX) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    if let Some(sid) = json.get("session_id").and_then(|v| v.as_str()) {
+                        if !sid.is_empty() {
+                            if let Ok(conn) = db_for_output.lock() {
+                                let _ = conn.execute(
+                                    "UPDATE project_agents SET session_id = ?1, updated_at = datetime('now') WHERE id = ?2",
+                                    params![sid, run_id_stdout.as_str()],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = registry_clone.append_live_output(run_id_stdout.clone(), &line);
+            let _ = app_handle.emit(&format!("teammate-output:{}", run_id_stdout), &line);
+
+            let db_clone = db_for_output.clone();
+            let registry_mw = registry_clone.clone();
+            let session_id_mw = run_id_stdout.clone();
+            let project_id_mw = project_id_mw.clone();
+            let app_clone = app_handle.clone();
+
+            tokio::spawn(async move {
+                let middleware = crate::commands::message_middleware::MessageMiddleware::new(
+                    db_clone,
+                    registry_mw,
+                );
+                if let Err(e) = middleware.handle_outgoing(app_clone, session_id_mw, project_id_mw, line).await {
+                    log::debug!("Message middleware error (subagent, non-fatal): {}", e);
+                }
+            });
+        }
+        info!("Task subagent stdout reader finished run_id={}", run_id_stdout);
+    });
+
+    let app_handle_stderr = app.clone();
+    let run_id_stderr = run_id.clone();
+    let stderr_task = tokio::spawn(async move {
+        let stderr_reader = tokio::io::BufReader::new(stderr);
+        let mut lines = stderr_reader.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            error!("Subagent stderr ({}): {}", run_id_stderr, line);
+            let _ = app_handle_stderr.emit(&format!("teammate-error:{}", run_id_stderr), &line);
+            let _ = app_handle_stderr.emit("teammate-error", &line);
+        }
+        info!("Task subagent stderr reader finished run_id={}", run_id_stderr);
+    });
+
+    registry
+        .register_teammate_agent(
+            run_id.clone(),
+            agent_id.clone(),
+            agent.name.clone(),
+            pid,
+            project_path.clone(),
+            String::new(),
+            execution_model.clone(),
+            child,
+            stdin,
+        )
+        .map_err(|e| format!("Failed to register task subagent: {}", e))?;
+
+    update_member_status(&app, &project_id, &project_agent_id, "running");
+
+    let app_monitor = app.clone();
+    let registry_monitor = registry.clone();
+    let run_id_monitor = run_id.clone();
+    let project_agent_id_monitor = project_agent_id.clone();
+    let project_id_monitor = project_id.clone();
+    let db_monitor = db.clone();
+
+    tokio::spawn(async move {
+        let _ = stdout_task.await;
+        let _ = stderr_task.await;
+        info!("Task subagent {} finished", run_id_monitor);
+
+        let exit_code = registry_monitor.try_get_exit_code(&run_id_monitor);
+
+        let task_opt = db_monitor.lock().ok().and_then(|c| {
+            c.query_row(
+                "SELECT id, project_id, crash_count, qa_crash_count, status
+                 FROM tasks
+                 WHERE session_id = ?1 AND status IN ('in_progress', 'testing')",
+                rusqlite::params![&run_id_monitor],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                    row.get::<_, i32>(3)?,
+                    row.get::<_, String>(4)?,
+                )),
+            )
+            .ok()
+        });
+
+        if let Some((task_id, task_project_id, crash_count, qa_crash_count, task_status)) = task_opt {
+            match exit_code {
+                Some(0) => {
+                    if task_status == "in_progress" {
+                        if let Ok(conn) = db_monitor.lock() {
+                            let _ = conn.execute(
+                                "UPDATE tasks SET status='testing',
+                                 assignee_agent_id=NULL, assignee_project_agent_id=NULL,
+                                 assignee_agent_name=NULL, assignee_agent_icon=NULL, session_id=NULL
+                                 WHERE id=?1",
+                                rusqlite::params![&task_id],
+                            );
+                        }
+                        let _ = app_monitor.emit(
+                            &format!("task-changed:{}", task_project_id),
+                            serde_json::json!({"project_id": &task_project_id, "old_status": "in_progress"}),
+                        );
+                    } else {
+                        if let Ok(conn) = db_monitor.lock() {
+                            let _ = conn.execute(
+                                "UPDATE tasks SET assignee_agent_id=NULL,
+                                 assignee_project_agent_id=NULL,
+                                 assignee_agent_name=NULL, assignee_agent_icon=NULL, session_id=NULL
+                                 WHERE id=?1",
+                                rusqlite::params![&task_id],
+                            );
+                        }
+                        let _ = app_monitor.emit(
+                            &format!("task-changed:{}", task_project_id),
+                            serde_json::json!({"project_id": &task_project_id, "old_status": "testing"}),
+                        );
+                    }
+                    crate::commands::task_scheduler::try_auto_assign_tasks(
+                        task_project_id.clone(),
+                        db_monitor.clone(),
+                        registry_monitor.clone(),
+                        app_monitor.clone(),
+                    )
+                    .await;
+                }
+                _ => {
+                    let (count_field, current_count) = if task_status == "in_progress" {
+                        ("crash_count", crash_count)
+                    } else {
+                        ("qa_crash_count", qa_crash_count)
+                    };
+
+                    if current_count < 3 {
+                        if let Ok(conn) = db_monitor.lock() {
+                            let _ = conn.execute(
+                                &format!("UPDATE tasks SET {} = {} + 1 WHERE id=?1", count_field, count_field),
+                                rusqlite::params![&task_id],
+                            );
+                        }
+                        let new_status = if task_status == "testing" { "testing" } else { "open" };
+                        if let Ok(conn) = db_monitor.lock() {
+                            let sql = format!("UPDATE tasks SET status='{}',
+                                 assignee_agent_id=NULL, assignee_project_agent_id=NULL,
+                                 assignee_agent_name=NULL, assignee_agent_icon=NULL, session_id=NULL
+                                 WHERE id=?1", new_status);
+                            let _ = conn.execute(&sql, rusqlite::params![&task_id]);
+                        }
+                        let _ = app_monitor.emit(
+                            &format!("task-changed:{}", task_project_id),
+                            serde_json::json!({"project_id": &task_project_id, "old_status": &task_status}),
+                        );
+                    } else {
+                        if let Ok(conn) = db_monitor.lock() {
+                            let _ = conn.execute(
+                                "UPDATE tasks SET status='interrupted',
+                                 assignee_agent_id=NULL, assignee_project_agent_id=NULL, session_id=NULL
+                                 WHERE id=?1",
+                                rusqlite::params![&task_id],
+                            );
+                        }
+                        let _ = app_monitor.emit(
+                            &format!("task-changed:{}", task_project_id),
+                            serde_json::json!({"project_id": &task_project_id, "old_status": &task_status}),
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = registry_monitor.unregister_process(run_id_monitor.clone());
+        update_member_status(&app_monitor, &project_id_monitor, &project_agent_id_monitor, "stopped");
+        let _ = app_monitor.emit(&format!("teammate-stopped:{}", run_id_monitor), ());
+        let _ = app_monitor.emit("teammate-stopped", &run_id_monitor);
+    });
+
+    Ok(run_id)
 }
 
 /// Start a teammate agent process
@@ -945,4 +1376,18 @@ pub async fn get_project_member_statuses(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_subagent_run_id_format() {
+        let project_agent_id = "pa-uuid";
+        let task_id = "task-uuid";
+        let run_id = format!("{}{}:{}", TASK_SUBAGENT_RUN_ID_PREFIX, project_agent_id, task_id);
+        assert_eq!(run_id, "task:pa-uuid:task-uuid");
+        assert!(run_id.starts_with(TASK_SUBAGENT_RUN_ID_PREFIX));
+    }
 }
