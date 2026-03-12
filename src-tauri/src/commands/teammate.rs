@@ -387,6 +387,7 @@ pub fn start_teammate_agent_core(
                     project_agent_id: None,
                     git_repo: None,
                     git_branch: None,
+                    work_dir: None,
                 })
             },
         )
@@ -660,6 +661,50 @@ pub fn start_teammate_agent_core(
         let exit_code = registry_monitor.try_get_exit_code(&session_id_monitor);
         let proc_info = registry_monitor.get_process_info(&session_id_monitor);
 
+        // 2a. GSD plan subagent: run_id like "task:pa:gsd:01-02" → update gsd_assignments only
+        if session_id_monitor.contains(":gsd:") {
+            let (gsd_project_id, gsd_plan_id) = {
+                let conn = db_monitor.lock().ok();
+                let r = conn.and_then(|c| {
+                    c.query_row(
+                        "SELECT project_id, plan_id FROM gsd_assignments WHERE session_id = ?1",
+                        rusqlite::params![&session_id_monitor],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    ).ok()
+                });
+                match r {
+                    Some((pid, plan_id)) => (pid, plan_id),
+                    None => (String::new(), String::new()),
+                }
+            };
+            if !gsd_project_id.is_empty() {
+                let new_status = if exit_code == Some(0) { "testing" } else { "open" };
+                {
+                    let conn = db_monitor.lock().ok();
+                    conn.map(|c| {
+                        let _ = c.execute(
+                            "UPDATE gsd_assignments SET status = ?1,
+                             assignee_project_agent_id = NULL, assignee_agent_id = NULL,
+                             assignee_agent_name = NULL, assignee_agent_icon = NULL, session_id = NULL,
+                             updated_at = datetime('now') WHERE session_id = ?2",
+                            rusqlite::params![&new_status, &session_id_monitor],
+                        );
+                    });
+                }
+                let _ = app_handle_monitor.emit(
+                    &format!("gsd-assignment:{}", gsd_project_id),
+                    serde_json::json!({
+                        "plan_id": gsd_plan_id,
+                        "status": new_status,
+                        "session_id": null
+                    }),
+                );
+                update_member_status(&app_handle_monitor, &gsd_project_id, &project_agent_id_for_monitor, "stopped");
+                let _ = registry_monitor.unregister_process(session_id_monitor.clone());
+                return;
+            }
+        }
+
         // 2. 用 assignee_project_agent_id + session_id 定位当前活跃 task（仅主进程自己跑的任务；subagent 任务 session_id = run_id）
         //    session_id IS NULL OR session_id = project_agent_id 表示任务在主进程执行；subagent 时 session_id = "task:pa:task_id"
         let task_opt = {
@@ -865,6 +910,7 @@ pub fn start_task_subagent(
                     project_agent_id: None,
                     git_repo: None,
                     git_branch: None,
+                    work_dir: None,
                 })
             },
         )

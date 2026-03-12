@@ -7,6 +7,8 @@ use rusqlite::{params, Connection, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::Command as StdCommand;
 use std::process::Stdio;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -53,6 +55,9 @@ pub struct Agent {
     /// 该成员在此项目中使用的 Git 分支（仅 list_project_agents 返回时携带）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
+    /// 该成员专属工作目录（配置了 git_repo 时自动 clone 到此路径，格式 branch@agent_name）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
 }
 
 /// Represents an agent execution run
@@ -389,6 +394,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             initializing INTEGER NOT NULL DEFAULT 1,
             remote_project_id TEXT,
             bmad_enabled INTEGER NOT NULL DEFAULT 0,
+            gsd_enabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
@@ -442,6 +448,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             session_id TEXT,
             git_repo TEXT,
             git_branch TEXT,
+            work_dir TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
@@ -450,10 +457,12 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         [],
     )?;
 
-    // Migration: add git_repo, git_branch to project_agents if missing (existing DBs)
+    // Migration: add git_repo, git_branch, work_dir to project_agents if missing (existing DBs)
     let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN git_repo TEXT", []);
     let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN git_branch TEXT", []);
+    let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN work_dir TEXT", []);
     let _ = conn.execute("ALTER TABLE projects ADD COLUMN bmad_enabled INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE projects ADD COLUMN gsd_enabled INTEGER NOT NULL DEFAULT 0", []);
 
     // Create messages table
     conn.execute(
@@ -524,6 +533,29 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         [],
     )?;
 
+    // GSD plan assignments: minimal runtime state when using GSD files as task source
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS gsd_assignments (
+            project_id TEXT NOT NULL,
+            plan_id TEXT NOT NULL,
+            phase_dir TEXT NOT NULL,
+            wave INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'open',
+            assignee_project_agent_id TEXT,
+            assignee_agent_id TEXT,
+            assignee_agent_name TEXT,
+            assignee_agent_icon TEXT,
+            session_id TEXT,
+            touches_files TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (project_id, plan_id),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )",
+        [],
+    )?;
+    let _ = conn.execute("ALTER TABLE gsd_assignments ADD COLUMN touches_files TEXT", []);
+
     Ok(conn)
 }
 
@@ -563,6 +595,7 @@ pub async fn list_agents(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
                 project_agent_id: None,
                 git_repo: None,
                 git_branch: None,
+                work_dir: None,
             })
         })
         .map_err(|e| e.to_string())?
@@ -610,6 +643,7 @@ pub async fn list_teamleads(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String
                 project_agent_id: None,
                 git_repo: None,
                 git_branch: None,
+                work_dir: None,
             })
         })
         .map_err(|e| e.to_string())?
@@ -653,12 +687,119 @@ pub async fn list_pms(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
                 project_agent_id: None,
                 git_repo: None,
                 git_branch: None,
+                work_dir: None,
             })
         })
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
     Ok(agents)
+}
+
+/// Check if an agent name is unique within a project.
+/// Returns true if no other agent in the project has this name (or only the excluded agent does).
+/// Used to enforce one name per project for @mention routing.
+pub fn is_agent_name_unique_in_project(
+    conn: &Connection,
+    project_id: &str,
+    agent_name: &str,
+    exclude_agent_id: Option<&str>,
+) -> Result<bool, String> {
+    let count: i32 = match exclude_agent_id {
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM project_agents pa
+             INNER JOIN agents a ON pa.agent_id = a.id
+             WHERE pa.project_id = ?1 AND a.name = ?2",
+            params![project_id, agent_name],
+            |row| row.get(0),
+        ),
+        Some(exclude_id) => conn.query_row(
+            "SELECT COUNT(*) FROM project_agents pa
+             INNER JOIN agents a ON pa.agent_id = a.id
+             WHERE pa.project_id = ?1 AND a.name = ?2 AND a.id != ?3",
+            params![project_id, agent_name, exclude_id],
+            |row| row.get(0),
+        ),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(count == 0)
+}
+
+/// Sanitize a string for use as a directory name (replace / and spaces, remove invalid chars).
+fn sanitize_for_dir_name(s: &str) -> String {
+    let s = s.trim();
+    if s.is_empty() {
+        return "default".to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '/' | '\\' => out.push('-'),
+            ' ' | '\t' => out.push('-'),
+            '@' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push('_'),
+            c if c.is_ascii_alphanumeric() || c == '-' || c == '_' => out.push(c),
+            _ => out.push('_'),
+        }
+    }
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
+/// Compute agent work dir name: "branch@agent_name" for unique clone path under working_dir.
+pub fn compute_agent_work_dir_name(branch: &str, agent_name: &str) -> String {
+    format!(
+        "{}@{}",
+        sanitize_for_dir_name(branch),
+        sanitize_for_dir_name(agent_name)
+    )
+}
+
+/// Clone a git repo (branch) into dest_path. Idempotent: if dest_path exists and has .git, skip.
+fn clone_repo_for_agent(url: &str, branch: &str, dest_path: &Path) -> Result<(), String> {
+    let dest_path = dest_path.to_path_buf();
+    if dest_path.exists() {
+        if dest_path.join(".git").exists() {
+            log::info!("clone_repo_for_agent: path already exists and is git repo, skipping: {:?}", dest_path);
+            return Ok(());
+        }
+        return Err(format!(
+            "目录已存在且不是 Git 仓库: {}",
+            dest_path.display()
+        ));
+    }
+    if let Some(p) = dest_path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("创建父目录失败: {}", e))?;
+    }
+    let url = url.to_string();
+    let branch = branch.to_string();
+    let output = StdCommand::new("git")
+        .args(["clone", "-b", &branch, "--", &url, dest_path.to_str().unwrap_or("")])
+        .output()
+        .map_err(|e| format!("执行 git clone 失败: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git clone 失败: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// Get project path for a project_agent: work_dir if set, else project working_dir.
+pub fn get_project_path_for_project_agent(
+    conn: &Connection,
+    project_id: &str,
+    project_agent_id: &str,
+) -> Result<String, String> {
+    conn.query_row(
+        "SELECT COALESCE(pa.work_dir, p.working_dir) FROM project_agents pa
+         INNER JOIN projects p ON pa.project_id = p.id
+         WHERE pa.project_id = ?1 AND pa.id = ?2",
+        params![project_id, project_agent_id],
+        |row| row.get::<_, String>(0),
+    )
+    .map_err(|e| format!("Project or project agent not found: {}", e))
 }
 
 /// Add an agent to a project (via project_agents table)
@@ -673,6 +814,23 @@ pub async fn add_agent_to_project(
 ) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
+    // Enforce unique name per project: get agent name and check no other member has it
+    let agent_name: String = conn
+        .query_row("SELECT name FROM agents WHERE id = ?1", params![agent_id], |row| row.get(0))
+        .map_err(|e| {
+            if let rusqlite::Error::QueryReturnedNoRows = e {
+                "Agent not found".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+    if !is_agent_name_unique_in_project(&conn, &project_id, &agent_name, None)? {
+        return Err(format!(
+            "项目内已存在名为「{}」的成员，请使用其他名字或先修改已有成员名称。",
+            agent_name
+        ));
+    }
+
     let project_agent_uuid = Uuid::new_v4().to_string();
     log::info!("add_agent_to_project: project_id={}, agent_id={}, id={}", project_id, agent_id, project_agent_uuid);
 
@@ -685,6 +843,30 @@ pub async fn add_agent_to_project(
         Ok(rows) => log::info!("add_agent_to_project: inserted {} rows, id={}", rows, project_agent_uuid),
         Err(e) => log::error!("add_agent_to_project: failed to insert: {}", e),
     }
+
+    // Auto-clone when git_repo and git_branch are set
+    let (git_repo, git_branch) = match (git_repo.as_deref(), git_branch.as_deref()) {
+        (Some(r), Some(b)) if !r.trim().is_empty() && !b.trim().is_empty() => (r.trim().to_string(), b.trim().to_string()),
+        _ => return Ok(()),
+    };
+    let working_dir: String = conn
+        .query_row("SELECT working_dir FROM projects WHERE id = ?1", params![&project_id], |row| row.get(0))
+        .map_err(|e| format!("项目不存在或无 working_dir: {}", e))?;
+    let dir_name = compute_agent_work_dir_name(&git_branch, &agent_name);
+    let agent_work_dir = Path::new(&working_dir).join(&dir_name);
+    let agent_work_dir_str = agent_work_dir.to_string_lossy().to_string();
+
+    drop(conn);
+
+    clone_repo_for_agent(&git_repo, &git_branch, &agent_work_dir)?;
+
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE project_agents SET work_dir = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![&agent_work_dir_str, &project_agent_uuid],
+    )
+    .map_err(|e| e.to_string())?;
+    log::info!("add_agent_to_project: cloned repo to work_dir={}", agent_work_dir_str);
 
     Ok(())
 }
@@ -772,7 +954,7 @@ pub async fn list_project_agents(
                     a.agent_type, a.system_prompt, a.default_task, a.model, a.tools,
                     a.enable_file_read, a.enable_file_write, a.enable_network,
                     a.hooks, a.settings, a.role_type, a.created_at, a.updated_at,
-                    pa.id as project_agent_id, pa.git_repo, pa.git_branch
+                    pa.id as project_agent_id, pa.git_repo, pa.git_branch, pa.work_dir
              FROM agents a
              INNER JOIN project_agents pa ON a.id = pa.agent_id
              WHERE pa.project_id = ?1
@@ -805,6 +987,7 @@ pub async fn list_project_agents(
                 project_agent_id: row.get(19).ok(),
                 git_repo: row.get(20).ok(),
                 git_branch: row.get(21).ok(),
+                work_dir: row.get(22).ok(),
             })
         })
         .map_err(|e| e.to_string())?
@@ -879,6 +1062,7 @@ pub async fn create_agent(
                     project_agent_id: None,
                     git_repo: None,
                     git_branch: None,
+                    work_dir: None,
                 })
             },
         )
@@ -908,6 +1092,23 @@ pub async fn update_agent(
 ) -> Result<Agent, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let model = model.unwrap_or_else(|| "sonnet".to_string());
+
+    // When changing name: ensure it stays unique in every project this agent belongs to
+    let project_ids: Vec<String> = conn
+        .prepare("SELECT project_id FROM project_agents WHERE agent_id = ?1")
+        .map_err(|e| e.to_string())?
+        .query_map(params![id.clone()], |row| row.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<SqliteResult<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    for project_id in &project_ids {
+        if !is_agent_name_unique_in_project(&conn, project_id, &name, Some(&id))? {
+            return Err(format!(
+                "项目内已存在名为「{}」的成员，请使用其他名字以保证 @ 提及 唯一。",
+                name
+            ));
+        }
+    }
 
     // Build dynamic query based on provided parameters
     let mut query =
@@ -998,6 +1199,7 @@ pub async fn update_agent(
                     project_agent_id: None,
                     git_repo: None,
                     git_branch: None,
+                    work_dir: None,
                 })
             },
         )
@@ -1050,6 +1252,7 @@ pub async fn get_agent(db: State<'_, AgentDb>, id: String) -> Result<Agent, Stri
                     project_agent_id: None,
                     git_repo: None,
                     git_branch: None,
+                    work_dir: None,
                 })
             },
         )
@@ -2321,6 +2524,7 @@ pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<A
                     project_agent_id: None,
                     git_repo: None,
                     git_branch: None,
+                    work_dir: None,
                 })
             },
         )
@@ -2605,6 +2809,7 @@ async fn create_agent_internal(
                     project_agent_id: None,
                     git_repo: None,
                     git_branch: None,
+                    work_dir: None,
                 })
             },
         )
