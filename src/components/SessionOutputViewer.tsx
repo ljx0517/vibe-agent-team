@@ -287,6 +287,7 @@ export function SessionOutputViewer({ session, onClose, className }: SessionOutp
     loadOutput();
   }, [session.id]);
 
+  // Tool/call_function messages hidden from UI but kept in logs
   const displayableMessages = useMemo(() => {
     return messages.filter((message, index) => {
       // Skip meta messages without meaningful content
@@ -295,6 +296,13 @@ export function SessionOutputViewer({ session, onClose, className }: SessionOutp
       // Skip system messages (e.g., init messages like {"type":"system","subtype":"init"})
       if (message.type === "system") return false;
 
+      // Skip assistant messages that only contain tool_use (call_function)
+      if (message.type === "assistant" && message.message?.content && Array.isArray(message.message.content)) {
+        const content = message.message.content;
+        const onlyToolUse = content.length > 0 && content.every((c: any) => c.type === "tool_use");
+        if (onlyToolUse) return false;
+      }
+
       if (message.type === "user" && message.message) {
         if (message.isMeta) return false;
 
@@ -302,6 +310,9 @@ export function SessionOutputViewer({ session, onClose, className }: SessionOutp
         if (!msg.content || (Array.isArray(msg.content) && msg.content.length === 0)) return false;
 
         if (Array.isArray(msg.content)) {
+          const onlyToolResult = msg.content.length > 0 && msg.content.every((c: any) => c.type === "tool_result");
+          if (onlyToolResult) return false;
+
           let hasVisibleContent = false;
           for (const content of msg.content) {
             if (content.type === "text") { hasVisibleContent = true; break; }

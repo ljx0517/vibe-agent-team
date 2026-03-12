@@ -14,12 +14,25 @@ import { Button } from '@/components/ui/button';
 import { Popover } from '@/components/ui/popover';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Badge } from '@/components/ui/badge';
+import { TooltipSimple } from '@/components/ui/tooltip-modern';
 import { cn } from '@/lib/utils';
+
+/** Format token count for display (e.g. 1234 → "1.2k") */
+function formatTokens(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n.toString();
+}
+
+export interface LastUsage {
+  input_tokens: number;
+  output_tokens: number;
+}
 
 interface SessionHeaderProps {
   projectPath: string;
   claudeSessionId: string | null;
   totalTokens: number;
+  /** Last response usage for "Context ≈" and "in/out" display */
+  lastUsage?: LastUsage | null;
   isStreaming: boolean;
   hasMessages: boolean;
   showTimeline: boolean;
@@ -38,6 +51,7 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(({
   projectPath,
   claudeSessionId,
   totalTokens,
+  lastUsage,
   isStreaming,
   hasMessages,
   showTimeline,
@@ -51,6 +65,10 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(({
   onSlashCommandsSettings,
   setCopyPopoverOpen
 }) => {
+  const tokenTooltip =
+    lastUsage != null
+      ? `Total：本会话累计 token。Context ≈ 上轮请求的输入 token 数（约等于当前对话占用的 context 大小）。`
+      : `本会话累计 token 数。`;
   return (
     <motion.div 
       initial={{ opacity: 0, y: -20 }}
@@ -95,9 +113,20 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(({
                 {claudeSessionId.slice(0, 8)}
               </Badge>
               {totalTokens > 0 && (
-                <Badge variant="secondary" className="text-xs">
-                  {totalTokens.toLocaleString()} tokens
-                </Badge>
+                <>
+                  <TooltipSimple content={tokenTooltip} side="bottom">
+                    <Badge variant="secondary" className="text-xs cursor-help">
+                      {formatTokens(totalTokens)} tokens
+                    </Badge>
+                  </TooltipSimple>
+                  {lastUsage != null && (
+                    <TooltipSimple content={tokenTooltip} side="bottom">
+                      <Badge variant="outline" className="text-xs cursor-help">
+                        {formatTokens(lastUsage.input_tokens)} in / {formatTokens(lastUsage.output_tokens)} out · Context ≈ {formatTokens(lastUsage.input_tokens)}
+                      </Badge>
+                    </TooltipSimple>
+                  )}
+                </>
               )}
             </div>
           )}

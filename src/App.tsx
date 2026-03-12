@@ -489,7 +489,6 @@ function AppContent() {
                       work_dir: project.workDir,
                       teamlead: project.teamlead ? {
                         id: project.teamlead.id,
-                        project_agent_id: "",
                         name: project.teamlead.name,
                         nickname: project.teamlead.nickname,
                         gender: project.teamlead.gender,
@@ -497,6 +496,16 @@ function AppContent() {
                         model: project.teamlead.model,
                         color: project.teamlead.color,
                       } : undefined,
+                      pm: project.pm ? {
+                        id: project.pm.id,
+                        name: project.pm.name,
+                        nickname: project.pm.nickname,
+                        gender: project.pm.gender,
+                        prompt: project.pm.prompt,
+                        model: project.pm.model,
+                        color: project.pm.color,
+                      } : undefined,
+                      bmad_enabled: project.bmadEnabled ?? false,
                     },
                   }
                 ).catch(err => {

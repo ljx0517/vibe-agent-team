@@ -191,6 +191,10 @@ export interface Agent {
   updated_at: string;
   /** agent 在某个项目中的席位 ID（project_agents.id），仅 listProjectAgents 返回时携带 */
   project_agent_id?: string;
+  /** 该成员在此项目中使用的 Git 仓库地址（仅 listProjectAgents 返回时携带） */
+  git_repo?: string;
+  /** 该成员在此项目中使用的 Git 分支（仅 listProjectAgents 返回时携带） */
+  git_branch?: string;
 }
 
 export interface AgentExport {
@@ -816,10 +820,24 @@ export const api = {
    * @param projectId - The project ID to add the agent to
    * @param agentId - The agent ID to add
    * @param projectPrompt - Optional project-specific prompt for the agent
+   * @param gitRepo - Optional Git repository URL for this agent in the project
+   * @param gitBranch - Optional Git branch for this agent in the project
    */
-  async addAgentToProject(projectId: string, agentId: string, projectPrompt?: string): Promise<void> {
+  async addAgentToProject(
+    projectId: string,
+    agentId: string,
+    projectPrompt?: string,
+    gitRepo?: string,
+    gitBranch?: string,
+  ): Promise<void> {
     try {
-      await apiCall<void>('add_agent_to_project', { projectId, agentId, projectPrompt });
+      await apiCall<void>('add_agent_to_project', {
+        projectId,
+        agentId,
+        projectPrompt,
+        gitRepo,
+        gitBranch,
+      });
     } catch (error) {
       console.error("Failed to add agent to project:", error);
       throw error;
@@ -877,6 +895,19 @@ export const api = {
       return await apiCall<Agent[]>('list_teamleads');
     } catch (error) {
       console.error("Failed to list teamleads:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Lists all PM agents (role_type = 'pm')
+   * @returns Promise resolving to an array of PM agents
+   */
+  async listPms(): Promise<Agent[]> {
+    try {
+      return await apiCall<Agent[]>('list_pms');
+    } catch (error) {
+      console.error("Failed to list PMs:", error);
       throw error;
     }
   },

@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -66,7 +67,7 @@ interface SelectedTeamlead {
 interface CreateProjectDialogProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead }) => void;
+  onConfirm: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean }) => void;
   isLoading?: boolean;
   onLoadingChange?: (isLoading: boolean) => void;
 }
@@ -87,13 +88,19 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
   const [workDirStatus, setWorkDirStatus] = useState<"empty" | "workspace" | "invalid" | null>(null);
   const [teamleads, setTeamleads] = useState<TeamleadAgent[]>([]);
   const [selectedTeamlead, setSelectedTeamlead] = useState<string>("new");
+  const [pms, setPms] = useState<TeamleadAgent[]>([]);
+  const [selectedPm, setSelectedPm] = useState<string>("new");
+  const [bmadEnabled, setBmadEnabled] = useState(false);
 
-  // Load teamleads when dialog opens
+  // Load teamleads and PMs when dialog opens
   useEffect(() => {
     if (isOpen) {
       api.listTeamleads()
         .then((data) => setTeamleads(data as unknown as TeamleadAgent[]))
         .catch(err => console.error("Failed to load teamleads:", err));
+      api.listPms()
+        .then((data) => setPms(data as unknown as TeamleadAgent[]))
+        .catch(err => console.error("Failed to load PMs:", err));
     }
   }, [isOpen]);
 
@@ -172,6 +179,22 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
         };
       }
     }
+    // 处理 PM 选择
+    let pm: SelectedTeamlead | undefined;
+    if (selectedPm !== "new") {
+      const selected = pms.find(t => String(t.id) === selectedPm);
+      if (selected) {
+        pm = {
+          id: String(selected.id || ""),
+          name: selected.name,
+          nickname: selected.nickname,
+          gender: selected.gender,
+          prompt: selected.system_prompt || "",
+          model: selected.model,
+          color: selected.color,
+        };
+      }
+    }
 
     onConfirm({
       name: name.trim(),
@@ -179,6 +202,8 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       description: description.trim(),
       workDir: workDir.trim(),
       teamlead,
+      pm,
+      bmadEnabled,
     });
     // 重置表单（保持 loading 状态由父组件控制）
     setName("");
@@ -189,6 +214,8 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setWorkDirError(null);
     setWorkDirStatus(null);
     setSelectedTeamlead("new");
+    setSelectedPm("new");
+    setBmadEnabled(false);
   };
 
   const handleClose = () => {
@@ -199,6 +226,9 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setNameError(false);
     setWorkDirError(null);
     setWorkDirStatus(null);
+    setSelectedTeamlead("new");
+    setSelectedPm("new");
+    setBmadEnabled(false);
     onClose();
   };
 
@@ -262,6 +292,39 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
                 ))}
               </SelectContent>
             </Select>
+          </div>
+
+          {/* PM 选择 */}
+          <div className="grid gap-2">
+            <Label htmlFor="pm">PM</Label>
+            <Select value={selectedPm} onValueChange={setSelectedPm}>
+              <SelectTrigger>
+                <SelectValue placeholder="选择 PM" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="new">New PM（新建）</SelectItem>
+                {pms.map((pmItem) => (
+                  <SelectItem key={String(pmItem.id)} value={String(pmItem.id || "")}>
+                    {pmItem.nickname || pmItem.name} ({pmItem.name})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          {/* 启用 BMAD 流程（可选） */}
+          <div className="flex items-center justify-between rounded-lg border p-4">
+            <div className="space-y-0.5">
+              <Label htmlFor="bmad-enabled">启用 BMAD 流程</Label>
+              <p className="text-xs text-muted-foreground">
+                创建时自动安装 BMAD，未写 PRD 时由 PM 引导需求；默认关闭
+              </p>
+            </div>
+            <Switch
+              id="bmad-enabled"
+              checked={bmadEnabled}
+              onCheckedChange={setBmadEnabled}
+            />
           </div>
 
           {/* 项目描述 */}

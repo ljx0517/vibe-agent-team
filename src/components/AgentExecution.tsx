@@ -128,7 +128,7 @@ export const AgentExecution: React.FC<AgentExecutionProps> = ({
   const elapsedTimeIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const [runId, setRunId] = useState<number | null>(null);
 
-  // Filter out messages that shouldn't be displayed
+  // Filter out messages that shouldn't be displayed (tool/call_function hidden from UI, kept in logs)
   const displayableMessages = React.useMemo(() => {
     return messages.filter((message, index) => {
       // Skip meta messages that don't have meaningful content
@@ -141,37 +141,44 @@ export const AgentExecution: React.FC<AgentExecutionProps> = ({
         return false;
       }
 
-      // Skip empty user messages
+      // Skip assistant messages that only contain tool_use (call_function) — keep in logs, hide from UI
+      if (message.type === "assistant" && message.message?.content && Array.isArray(message.message.content)) {
+        const content = message.message.content;
+        const onlyToolUse = content.length > 0 && content.every((c: any) => c.type === "tool_use");
+        if (onlyToolUse) return false;
+      }
+
+      // Skip empty user messages and user messages that only contain tool_result (tool)
       if (message.type === "user" && message.message) {
         if (message.isMeta) return false;
-        
+
         const msg = message.message;
         if (!msg.content || (Array.isArray(msg.content) && msg.content.length === 0)) {
           return false;
         }
-        
-        // Check if user message has visible content by checking its parts
+
         if (Array.isArray(msg.content)) {
+          const onlyToolResult = msg.content.length > 0 && msg.content.every((c: any) => c.type === "tool_result");
+          if (onlyToolResult) return false;
+
           let hasVisibleContent = false;
           for (const content of msg.content) {
             if (content.type === "text") {
               hasVisibleContent = true;
               break;
             } else if (content.type === "tool_result") {
-              // Check if this tool result will be skipped by a widget
               let willBeSkipped = false;
               if (content.tool_use_id) {
-                // Look for the matching tool_use in previous assistant messages
                 for (let i = index - 1; i >= 0; i--) {
                   const prevMsg = messages[i];
                   if (prevMsg.type === 'assistant' && prevMsg.message?.content && Array.isArray(prevMsg.message.content)) {
-                    const toolUse = prevMsg.message.content.find((c: any) => 
+                    const toolUse = prevMsg.message.content.find((c: any) =>
                       c.type === 'tool_use' && c.id === content.tool_use_id
                     );
                     if (toolUse) {
                       const toolName = toolUse.name?.toLowerCase();
                       const toolsWithWidgets = [
-                        'task', 'edit', 'multiedit', 'todowrite', 'ls', 'read', 
+                        'task', 'edit', 'multiedit', 'todowrite', 'ls', 'read',
                         'glob', 'bash', 'write', 'grep'
                       ];
                       if (toolsWithWidgets.includes(toolName) || toolUse.name?.startsWith('mcp__')) {
@@ -182,17 +189,13 @@ export const AgentExecution: React.FC<AgentExecutionProps> = ({
                   }
                 }
               }
-              
               if (!willBeSkipped) {
                 hasVisibleContent = true;
                 break;
               }
             }
           }
-          
-          if (!hasVisibleContent) {
-            return false;
-          }
+          if (!hasVisibleContent) return false;
         }
       }
 

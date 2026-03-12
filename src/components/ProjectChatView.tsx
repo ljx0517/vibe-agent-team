@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { listen } from '@tauri-apps/api/event';
 import {
   MessageSquare, Smile, Scissors, Image, FileVideo,
-  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen,
+  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, ListChecks,
 } from 'lucide-react';
 import { Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -12,6 +12,9 @@ import { ICON_MAP } from './IconPicker';
 import { FloatingPromptInput } from './FloatingPromptInput';
 import { ThinkingWidget } from './ToolWidgets';
 import { api, type Message } from '@/lib/api';
+
+/** 用于列表展示的消息，可带前端仅有的「发送中」状态 */
+type DisplayMessage = Message & { _sending?: boolean };
 
 // ── 共享类型（ThreeLevelLayout 会从此处导入） ──────────────────────────────
 
@@ -31,6 +34,10 @@ export interface Member {
   avatar?: string;
   role_type?: string;
   status?: 'pending' | 'running' | 'completed' | 'stopped' | 'error';
+  /** 该成员在此项目中使用的 Git 仓库地址 */
+  git_repo?: string;
+  /** 该成员在此项目中使用的 Git 分支 */
+  git_branch?: string;
 }
 
 // ── Props ───────────────────────────────────────────────────────────────────
@@ -51,7 +58,7 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   const PAGE_SIZE = 20;
 
   // ── 消息状态 ──────────────────────────────────────────────────────────────
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messages, setMessages] = useState<DisplayMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [isSending, setIsSending] = useState(false);
 
@@ -76,16 +83,34 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   const [dividerPosition, setDividerPosition] = useState(70);
   const [isDragging, setIsDragging] = useState(false);
 
-  // ── 发送消息 ─────────────────────────────────────────────────────────────
+  // ── 发送消息（乐观更新：先显示「发送中」，成功后再替换为后端返回的消息）──
   const handleSendMessage = async (text: string, _model: 'sonnet' | 'opus') => {
     if (!text.trim()) return;
+    const optimisticId = `opt-${Date.now()}`;
+    const optimisticMsg: DisplayMessage = {
+      id: optimisticId,
+      project_id: projectId,
+      sender_id: 'user',
+      sender_name: 'You',
+      target_id: '',
+      target_name: undefined,
+      content: text.trim(),
+      message_type: 'user',
+      created_at: new Date().toISOString(),
+      _sending: true,
+    };
+    setMessages(prev => [...prev, optimisticMsg]);
+    shouldAutoScrollRef.current = true;
     setIsSending(true);
     try {
       const sentMessage = await api.sendMessage(projectId, text.trim());
-      setMessages(prev => [...prev, sentMessage]);
+      setMessages(prev =>
+        prev.map(m => (m.id === optimisticId ? { ...sentMessage } : m))
+      );
       shouldAutoScrollRef.current = true;
     } catch (error) {
       console.error('Failed to send message:', error);
+      setMessages(prev => prev.filter(m => m.id !== optimisticId));
     } finally {
       setIsSending(false);
     }
@@ -195,10 +220,12 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
     let unlisten: (() => void) | undefined;
     const setupListener = async () => {
       unlisten = await listen<Message>('new-message', (event) => {
-        if (event.payload.project_id === projectId) {
-          setMessages(prev => [...prev, event.payload]);
-          shouldAutoScrollRef.current = true;
-        }
+        if (event.payload.project_id !== projectId) return;
+        // Dedupe by id so the same message is not shown twice (e.g. duplicate emit or same payload processed twice)
+        setMessages(prev =>
+          prev.some((m) => m.id === event.payload.id) ? prev : [...prev, event.payload]
+        );
+        shouldAutoScrollRef.current = true;
       });
     };
     setupListener();
@@ -341,6 +368,12 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                         <span className="text-xs text-gray-400">
                           {new Date(msg.created_at).toLocaleTimeString()}
                         </span>
+                        {(msg as DisplayMessage)._sending && (
+                          <span className="text-xs text-amber-500 flex items-center gap-1">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            发送中
+                          </span>
+                        )}
                       </div>
                       <div
                         className={cn(
@@ -415,6 +448,17 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
           <div className="flex-1" />
 
           <div className="flex items-center gap-2">
+            <motion.button
+              whileHover={{ scale: 1.02 }}
+              whileTap={{ scale: 0.98 }}
+              onClick={() => handleSendMessage('请按 BMAD 阶段告诉我下一步该执行什么命令', 'sonnet')}
+              disabled={isSending}
+              className="h-8 px-3 bg-emerald-600 text-white rounded-md flex items-center gap-1.5 text-sm hover:bg-emerald-700 disabled:opacity-50"
+              title="由 PM 按 BMAD 阶段给出下一步命令（如 /bmad-create-prd）"
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+              BMAD 引导
+            </motion.button>
             <motion.button
               whileHover={{ scale: 1.02 }}
               whileTap={{ scale: 0.98 }}

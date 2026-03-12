@@ -145,6 +145,7 @@ async function restApiCall<T>(endpoint: string, params?: any): Promise<T> {
  */
 const TAURI_ONLY_COMMANDS = [
   'list_teamleads',
+  'list_pms',
   'list_agents',
   'create_agent',
   'update_agent',
@@ -206,6 +207,7 @@ function mapCommandToEndpoint(command: string, _params?: any): string {
     // Agent commands
     'list_agents': '/api/agents',
     'list_teamleads': '/api/agents/teamleads',
+    'list_pms': '/api/agents/pms',
     'fetch_github_agents': '/api/agents/github',
     'fetch_github_agent_content': '/api/agents/github/content',
     'import_agent_from_github': '/api/agents/import/github',

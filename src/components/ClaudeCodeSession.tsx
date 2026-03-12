@@ -219,7 +219,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     return null;
   }, [session, extractedSessionInfo, projectPath]);
 
-  // Filter out messages that shouldn't be displayed
+  // Filter out messages that shouldn't be displayed (tool/call_function messages hidden from UI but kept in logs)
   const displayableMessages = useMemo(() => {
     return messages.filter((message, index) => {
       // Skip meta messages that don't have meaningful content
@@ -232,7 +232,14 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         return false;
       }
 
-      // Skip user messages that only contain tool results that are already displayed
+      // Skip assistant messages that only contain tool_use (call_function) — keep in logs, hide from UI
+      if (message.type === "assistant" && message.message?.content && Array.isArray(message.message.content)) {
+        const content = message.message.content;
+        const onlyToolUse = content.length > 0 && content.every((c: any) => c.type === "tool_use");
+        if (onlyToolUse) return false;
+      }
+
+      // Skip user messages that only contain tool_result (tool) — keep in logs, hide from UI
       if (message.type === "user" && message.message) {
         if (message.isMeta) return false;
 
@@ -242,6 +249,10 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         }
 
         if (Array.isArray(msg.content)) {
+          const hasText = msg.content.some((c: any) => c.type === "text");
+          const onlyToolResult = msg.content.length > 0 && msg.content.every((c: any) => c.type === "tool_result");
+          if (onlyToolResult && !hasText) return false;
+
           let hasVisibleContent = false;
           for (const content of msg.content) {
             if (content.type === "text") {
@@ -251,17 +262,16 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
             if (content.type === "tool_result") {
               let willBeSkipped = false;
               if (content.tool_use_id) {
-                // Look for the matching tool_use in previous assistant messages
                 for (let i = index - 1; i >= 0; i--) {
                   const prevMsg = messages[i];
                   if (prevMsg.type === 'assistant' && prevMsg.message?.content && Array.isArray(prevMsg.message.content)) {
-                    const toolUse = prevMsg.message.content.find((c: any) => 
+                    const toolUse = prevMsg.message.content.find((c: any) =>
                       c.type === 'tool_use' && c.id === content.tool_use_id
                     );
                     if (toolUse) {
                       const toolName = toolUse.name?.toLowerCase();
                       const toolsWithWidgets = [
-                        'task', 'edit', 'multiedit', 'todowrite', 'ls', 'read', 
+                        'task', 'edit', 'multiedit', 'todowrite', 'ls', 'read',
                         'glob', 'bash', 'write', 'grep'
                       ];
                       if (toolsWithWidgets.includes(toolName) || toolUse.name?.startsWith('mcp__')) {
@@ -278,9 +288,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
               }
             }
           }
-          if (!hasVisibleContent) {
-            return false;
-          }
+          if (!hasVisibleContent) return false;
         }
       }
       return true;
@@ -435,7 +443,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages.length]);
 
-  // Calculate total tokens from messages
+  // Calculate total tokens and last-turn usage from messages
   useEffect(() => {
     const tokens = messages.reduce((total, msg) => {
       if (msg.message?.usage) {
@@ -447,6 +455,21 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       return total;
     }, 0);
     setTotalTokens(tokens);
+  }, [messages]);
+
+  // Last response usage (for "Context ≈" and "in/out" display)
+  const lastUsage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      const usage = msg.message?.usage ?? msg.usage;
+      if (usage && (usage.input_tokens !== undefined || usage.output_tokens !== undefined)) {
+        return {
+          input_tokens: usage.input_tokens ?? 0,
+          output_tokens: usage.output_tokens ?? 0,
+        };
+      }
+    }
+    return null;
   }, [messages]);
 
   const loadSessionHistory = async () => {
@@ -1750,27 +1773,40 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
             />
           </div>
 
-          {/* Token Counter - positioned under the Send button */}
-          {totalTokens > 0 && (
-            <div className="fixed bottom-0 left-0 right-0 z-30 pointer-events-none">
-              <div className="max-w-6xl mx-auto">
-                <div className="flex justify-end px-4 pb-2">
-                  <motion.div
-                    initial={{ opacity: 0, scale: 0.8 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.8 }}
-                    className="bg-background/95 backdrop-blur-md border rounded-full px-3 py-1 shadow-lg pointer-events-auto"
-                  >
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <Hash className="h-3 w-3 text-muted-foreground" />
-                      <span className="font-mono">{totalTokens.toLocaleString()}</span>
-                      <span className="text-muted-foreground">tokens</span>
-                    </div>
-                  </motion.div>
+          {/* Token Counter - positioned under the Send button; hover shows cumulative + last turn + context */}
+          {totalTokens > 0 && (() => {
+            const formatTokens = (n: number) =>
+              n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n.toString();
+            const pill = (
+              <motion.div
+                initial={{ opacity: 0, scale: 0.8 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.8 }}
+                className="bg-background/95 backdrop-blur-md border rounded-full px-3 py-1 shadow-lg pointer-events-auto cursor-default"
+              >
+                <div className="flex items-center gap-1.5 text-xs">
+                  <Hash className="h-3 w-3 text-muted-foreground" />
+                  <span className="font-mono">{formatTokens(totalTokens)}</span>
+                  <span className="text-muted-foreground">tokens</span>
+                </div>
+              </motion.div>
+            );
+            const tooltipContent =
+              lastUsage != null
+                ? `累计：${formatTokens(totalTokens)} · 上轮：${formatTokens(lastUsage.input_tokens)} in / ${formatTokens(lastUsage.output_tokens)} out · Context ≈ ${formatTokens(lastUsage.input_tokens)}（上轮输入 token，近似当前 context）`
+                : `累计：${formatTokens(totalTokens)} tokens`;
+            return (
+              <div className="fixed bottom-0 left-0 right-0 z-30 pointer-events-none">
+                <div className="max-w-6xl mx-auto">
+                  <div className="flex justify-end px-4 pb-2 pointer-events-auto">
+                    <TooltipSimple content={tooltipContent} side="top">
+                      {pill}
+                    </TooltipSimple>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </ErrorBoundary>
 
         {/* Timeline */}

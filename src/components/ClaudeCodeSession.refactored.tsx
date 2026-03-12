@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { motion } from "framer-motion";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -250,6 +250,21 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     }
   }, [session, loadMessages, loadCheckpoints]);
 
+  // Last response usage for "Context ≈" and "in/out" in header
+  const lastUsage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i] as { message?: { usage?: { input_tokens?: number; output_tokens?: number } }; usage?: { input_tokens?: number; output_tokens?: number } };
+      const usage = msg.message?.usage ?? msg.usage;
+      if (usage && (usage.input_tokens !== undefined || usage.output_tokens !== undefined)) {
+        return {
+          input_tokens: usage.input_tokens ?? 0,
+          output_tokens: usage.output_tokens ?? 0,
+        };
+      }
+    }
+    return null;
+  }, [messages]);
+
   return (
     <ErrorBoundary>
       <div className={cn("flex flex-col h-screen bg-background", className)}>
@@ -258,6 +273,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
           projectPath={projectPath}
           claudeSessionId={claudeSessionId}
           totalTokens={totalTokens}
+          lastUsage={lastUsage}
           isStreaming={isStreaming}
           hasMessages={messages.length > 0}
           showTimeline={showTimeline}
