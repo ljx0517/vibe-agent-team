@@ -506,6 +506,7 @@ function AppContent() {
                         color: project.pm.color,
                       } : undefined,
                       bmad_enabled: project.bmadEnabled ?? false,
+                      gsd_enabled: project.gsdEnabled ?? false,
                     },
                   }
                 ).catch(err => {

@@ -67,7 +67,7 @@ interface SelectedTeamlead {
 interface CreateProjectDialogProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean }) => void;
+  onConfirm: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean; gsdEnabled?: boolean }) => void;
   isLoading?: boolean;
   onLoadingChange?: (isLoading: boolean) => void;
 }
@@ -91,6 +91,7 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
   const [pms, setPms] = useState<TeamleadAgent[]>([]);
   const [selectedPm, setSelectedPm] = useState<string>("new");
   const [bmadEnabled, setBmadEnabled] = useState(false);
+  const [gsdEnabled, setGsdEnabled] = useState(false);
 
   // Load teamleads and PMs when dialog opens
   useEffect(() => {
@@ -204,6 +205,7 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       teamlead,
       pm,
       bmadEnabled,
+      gsdEnabled,
     });
     // 重置表单（保持 loading 状态由父组件控制）
     setName("");
@@ -216,6 +218,7 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setSelectedTeamlead("new");
     setSelectedPm("new");
     setBmadEnabled(false);
+    setGsdEnabled(false);
   };
 
   const handleClose = () => {
@@ -229,6 +232,7 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setSelectedTeamlead("new");
     setSelectedPm("new");
     setBmadEnabled(false);
+    setGsdEnabled(false);
     onClose();
   };
 
@@ -324,6 +328,21 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
               id="bmad-enabled"
               checked={bmadEnabled}
               onCheckedChange={setBmadEnabled}
+            />
+          </div>
+
+          {/* 启用 GSD 流程（可选） */}
+          <div className="flex items-center justify-between rounded-lg border p-4">
+            <div className="space-y-0.5">
+              <Label htmlFor="gsd-enabled">启用 GSD 流程</Label>
+              <p className="text-xs text-muted-foreground">
+                创建时自动安装 Get Shit Done，按 phase 规划与执行任务；默认关闭
+              </p>
+            </div>
+            <Switch
+              id="gsd-enabled"
+              checked={gsdEnabled}
+              onCheckedChange={setGsdEnabled}
             />
           </div>
 

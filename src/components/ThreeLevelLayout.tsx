@@ -58,7 +58,7 @@ interface SelectedTeamlead {
 
 interface ThreeLevelLayoutProps {
   className?: string;
-  onAddClick?: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean }) => void;
+  onAddClick?: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean; gsdEnabled?: boolean }) => void;
   projects?: ProjectInfo[];
   members?: Member[];
   isCreatingProject?: boolean;
@@ -152,6 +152,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
         role_type: agent.role_type,
         git_repo: agent.git_repo ?? undefined,
         git_branch: agent.git_branch ?? undefined,
+        work_dir: agent.work_dir ?? undefined,
       }));
       setProjectMembers(members);
       setAvailableMembers(prev => prev.filter(a => a.id !== agentToAddForGit.id));
@@ -184,6 +185,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
             project_agent_id?: string | null;
             git_repo?: string | null;
             git_branch?: string | null;
+            work_dir?: string | null;
           }>>('list_project_agents', { projectId: selectedProject.project_id });
 
           // 转换为 Member 格式
@@ -195,6 +197,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
             role_type: agent.role_type,
             git_repo: agent.git_repo ?? undefined,
             git_branch: agent.git_branch ?? undefined,
+            work_dir: agent.work_dir ?? undefined,
           }));
           setProjectMembers(members);
 
@@ -393,7 +396,8 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                                      project.progress.step === 'executing_claude' ? '40%' :
                                      project.progress.step === 'parsing_json' ? '60%' :
                                      project.progress.step === 'installing_bmad' ? '75%' :
-                                     project.progress.step === 'saving_agents' ? '85%' :
+                                     project.progress.step === 'installing_gsd' ? '80%' :
+                                     project.progress.step === 'saving_agents' ? '90%' :
                                      project.progress.step === 'completed' ? '100%' : '30%'
                             }}
                           />
