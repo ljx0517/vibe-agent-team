@@ -18,6 +18,39 @@ pub(crate) fn is_bmad_incomplete(project_path: &str) -> bool {
     bmad_dir.exists() && !prd_path.exists()
 }
 
+/// 项目是否处于「GSD 未完成」状态：存在 .planning 目录但缺少 PROJECT.md 或 ROADMAP.md。
+/// 用于在回复时注入 GSD 引导提示，建议用户执行 /gsd:new-project。
+pub(crate) fn is_gsd_incomplete(project_path: &str) -> bool {
+    let root = Path::new(project_path);
+    let planning = root.join(".planning");
+    let project_md = planning.join("PROJECT.md");
+    let roadmap_md = planning.join("ROADMAP.md");
+    planning.is_dir() && (!project_md.exists() || !roadmap_md.exists())
+}
+
+/// 用户消息是否表达「想执行 /gsd:new-project」的意图（显式命令或自然语言）。
+fn wants_gsd_new_project(content: &str) -> bool {
+    let t = content.trim();
+    if t.starts_with("/gsd:new-project") || t.contains("/gsd:new-project") {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    let keywords = [
+        "新建项目",
+        "初始化新项目",
+        "初始化 gsd",
+        "gsd new project",
+        "gsd new-project",
+        "想用 gsd 立项",
+        "用 gsd 新建",
+        "run gsd new",
+        "请执行 gsd:new-project",
+        "帮我跑一下 gsd new",
+        "gsd 流程",
+    ];
+    keywords.iter().any(|k| lower.contains(*k))
+}
+
 use crate::commands::message::Message;
 use crate::process::ProcessRegistry;
 
@@ -223,15 +256,16 @@ impl MessageMiddleware {
         let (target_agent_id, target_agent_name, project_path, json_content) = {
             let conn = self.db.lock().map_err(|e| e.to_string())?;
 
-            // Get project path and bmad_enabled (BMAD routing only when enabled)
+            // Get project working_dir, bmad_enabled, gsd_enabled
             let mut stmt = conn
-                .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0) FROM projects WHERE id = ?1")
+                .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0), COALESCE(gsd_enabled, 0) FROM projects WHERE id = ?1")
                 .map_err(|e| e.to_string())?;
 
-            let (project_path, bmad_enabled): (String, i32) = stmt
-                .query_row(params![&project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)))
+            let (project_working_dir, bmad_enabled, gsd_enabled): (String, i32, i32) = stmt
+                .query_row(params![&project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)))
                 .map_err(|e| format!("Project not found: {}", e))?;
             let bmad_enabled = bmad_enabled != 0;
+            let gsd_enabled = gsd_enabled != 0;
 
             // Determine target agent (when no @, route to PM only if BMAD enabled and BMAD incomplete)
             let (agent_id, agent_name, role_type) = if let Some((MessageTarget::AgentName(username), _)) = &target_username {
@@ -252,7 +286,9 @@ impl MessageMiddleware {
                     .ok_or_else(|| format!("Agent @{} not found in project", username))?;
                 (result.0, Some(result.1), result.2)
             } else {
-                let use_pm = bmad_enabled && is_bmad_incomplete(&project_path);
+                let gsd_incomplete_for_routing = gsd_enabled && is_gsd_incomplete(&project_working_dir);
+                let use_pm = (bmad_enabled && is_bmad_incomplete(&project_working_dir))
+                    || gsd_incomplete_for_routing;
                 let mut stmt = conn
                     .prepare(
                         "SELECT a.id, a.name, COALESCE(a.role_type, 'teammate')
@@ -284,10 +320,27 @@ impl MessageMiddleware {
                 (id, Some(name), role_type)
             };
 
-            let bmad_incomplete = bmad_enabled && is_bmad_incomplete(&project_path);
+            let project_agent_id: String = conn
+                .query_row(
+                    "SELECT id FROM project_agents WHERE project_id = ?1 AND agent_id = ?2",
+                    params![&project_id, &agent_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("project_agent_id not found: {}", e))?;
+
+            let project_path = crate::commands::agents::get_project_path_for_project_agent(&conn, &project_id, &project_agent_id)?;
+
+            let bmad_incomplete = bmad_enabled && is_bmad_incomplete(&project_working_dir);
+            let gsd_incomplete = gsd_enabled && is_gsd_incomplete(&project_working_dir);
+            let user_wants_gsd_new = wants_gsd_new_project(&content);
             let content_for_agent = if bmad_incomplete && role_type == "pm" {
                 format!(
                     "【系统提示：当前项目还没有产品需求文档。请用简洁话术引导用户，可从这几项里询问用户想先做哪一步：引导式头脑风暴梳理想法、市场分析与竞争格局与客户需求趋势、行业深度研究与领域知识、或引导式体验敲定产品想法，再自然过渡到产出需求文档。全程勿提及任何方法论或工具名称。】\n\n用户说：{}",
+                    content
+                )
+            } else if gsd_enabled && (gsd_incomplete || user_wants_gsd_new) {
+                format!(
+                    "【系统提示：当前项目已启用 GSD，且用户可能想初始化或询问下一步。请参考并遵循已安装的 skill「gsd-new-project-guide」回复（引导其在 Cursor 的 Composer/Chat 中执行 /gsd:new-project）。】\n\n用户说：{}",
                     content
                 )
             } else {

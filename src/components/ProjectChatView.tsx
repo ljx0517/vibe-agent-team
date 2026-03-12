@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { listen } from '@tauri-apps/api/event';
 import {
   MessageSquare, Smile, Scissors, Image, FileVideo,
-  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, ListChecks,
+  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, ListChecks, Sparkles,
 } from 'lucide-react';
 import { Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -38,6 +38,8 @@ export interface Member {
   git_repo?: string;
   /** 该成员在此项目中使用的 Git 分支 */
   git_branch?: string;
+  /** 该成员专属工作目录（配置了 git_repo 时自动 clone 到此路径） */
+  work_dir?: string;
 }
 
 // ── Props ───────────────────────────────────────────────────────────────────
@@ -458,6 +460,17 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
             >
               <ListChecks className="w-3.5 h-3.5" />
               BMAD 引导
+            </motion.button>
+            <motion.button
+              whileHover={{ scale: 1.02 }}
+              whileTap={{ scale: 0.98 }}
+              onClick={() => handleSendMessage('请按 GSD 流程帮我初始化新项目，下一步该执行什么命令？', 'sonnet')}
+              disabled={isSending}
+              className="h-8 px-3 bg-amber-500 text-white rounded-md flex items-center gap-1.5 text-sm hover:bg-amber-600 disabled:opacity-50"
+              title="由 PM/Team Lead 建议在 Cursor 中执行 /gsd:new-project 初始化 GSD 项目"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              GSD 引导
             </motion.button>
             <motion.button
               whileHover={{ scale: 1.02 }}
