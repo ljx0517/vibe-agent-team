@@ -1,4 +1,4 @@
-use super::agents::AgentDb;
+use super::agents::{is_agent_name_unique_in_project, AgentDb};
 use super::name_generator::{get_random_color, random_english_name};
 use anyhow::Result;
 use rusqlite::{params, types::ValueRef, Connection, Result as SqliteResult};
@@ -727,6 +727,9 @@ pub struct CreateProjectInput {
     /// When true, auto-install BMAD in workspace and use BMAD-based routing/hints; default false.
     #[serde(default)]
     pub bmad_enabled: Option<bool>,
+    /// When true, auto-install GSD (Get Shit Done) in workspace; default false.
+    #[serde(default)]
+    pub gsd_enabled: Option<bool>,
 }
 
 /// Project creation result
@@ -755,14 +758,15 @@ pub async fn storage_create_project(
     log::info!("Generated workspace_id: {}", workspace_id);
 
     let bmad_enabled = input.bmad_enabled.unwrap_or(false);
+    let gsd_enabled = input.gsd_enabled.unwrap_or(false);
     // Insert project and workspace with a scoped lock
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         // Insert into projects table (initializing = 1 means "initializing")
         conn.execute(
-            "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, bmad_enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now'))",
-            params![project_id, input.name, input.project_code, input.description, input.work_dir, input.prompt, if bmad_enabled { 1i32 } else { 0i32 }],
+            "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, bmad_enabled, gsd_enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, datetime('now'), datetime('now'))",
+            params![project_id, input.name, input.project_code, input.description, input.work_dir, input.prompt, if bmad_enabled { 1i32 } else { 0i32 }, if gsd_enabled { 1i32 } else { 0i32 }],
         )
         .map_err(|e| format!("创建项目失败: {}", e))?;
 
@@ -816,13 +820,14 @@ pub async fn storage_create_project(
     let existing_teamlead_id = existing_teamlead.as_ref().map(|t| t.id.clone());
     let existing_pm = input.pm.clone();
     let existing_pm_id = existing_pm.as_ref().map(|t| t.id.clone());
+    let gsd_enabled = input.gsd_enabled.unwrap_or(false);
 
     // Execute skill in background task (non-blocking)
     tokio::spawn(async move {
         log::info!("[Background Task] Starting project team skill for project: {}", project_name);
         log::info!("[Background Task] Project ID: {}", project_id_clone);
         log::info!("[Background Task] Working directory: {}", project_path);
-        log::info!("[Background Task] BMAD enabled: {}", bmad_enabled);
+        log::info!("[Background Task] BMAD enabled: {}, GSD enabled: {}", bmad_enabled, gsd_enabled);
 
         // Execute the skill (this is the耗时操作)
         let members = match execute_project_team_skill(
@@ -834,6 +839,7 @@ pub async fn storage_create_project(
             existing_teamlead.clone(),
             existing_pm.clone(),
             bmad_enabled,
+            gsd_enabled,
         ).await {
             Ok(m) => m,
             Err(e) => {
@@ -862,6 +868,13 @@ pub async fn storage_create_project(
 
                 let mut saved_count = 0;
                 for member in members {
+                    // Enforce unique name per project: skip duplicate names in this batch
+                    if let Ok(unique) = is_agent_name_unique_in_project(&conn, &project_id_clone, &member.name, None) {
+                        if !unique {
+                            log::error!("Skipping duplicate name in project: 「{}」 already exists in project", member.name);
+                            continue;
+                        }
+                    }
                     // Use existing agent_id when user selected existing teamlead or existing pm
                     let agent_id = if member.role_type == "teamlead" && existing_teamlead_id.is_some() {
                         existing_teamlead_id.clone().unwrap()
@@ -916,30 +929,38 @@ pub async fn storage_create_project(
 
                 // If existing_teamlead is provided, link it to the new project (project_agents only)
                 if let Some(ref teamlead) = existing_teamlead {
-                    log::info!("Linking existing teamlead to project: {}", teamlead.name);
-                    let project_agent_uuid = Uuid::new_v4().to_string();
-                    if let Err(e) = conn.execute(
-                        "INSERT INTO project_agents (id, project_id, agent_id, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
-                        params![project_agent_uuid, project_id_clone, teamlead.id],
-                    ) {
-                        log::error!("Failed to link existing teamlead to project_agents: {}", e);
+                    if is_agent_name_unique_in_project(&conn, &project_id_clone, &teamlead.name, None).unwrap_or(false) {
+                        log::info!("Linking existing teamlead to project: {}", teamlead.name);
+                        let project_agent_uuid = Uuid::new_v4().to_string();
+                        if let Err(e) = conn.execute(
+                            "INSERT INTO project_agents (id, project_id, agent_id, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
+                            params![project_agent_uuid, project_id_clone, teamlead.id],
+                        ) {
+                            log::error!("Failed to link existing teamlead to project_agents: {}", e);
+                        } else {
+                            log::info!("Existing teamlead linked to project via project_agents table");
+                        }
                     } else {
-                        log::info!("Existing teamlead linked to project via project_agents table");
+                        log::warn!("Skipping existing teamlead: name 「{}」 already exists in project", teamlead.name);
                     }
                 }
                 // If existing_pm is provided, link it to the new project (project_agents only)
                 if let Some(ref pm) = existing_pm {
-                    log::info!("Linking existing PM to project: {}", pm.name);
-                    let project_agent_uuid = Uuid::new_v4().to_string();
-                    if let Err(e) = conn.execute(
-                        "INSERT INTO project_agents (id, project_id, agent_id, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
-                        params![project_agent_uuid, project_id_clone, pm.id],
-                    ) {
-                        log::error!("Failed to link existing PM to project_agents: {}", e);
+                    if is_agent_name_unique_in_project(&conn, &project_id_clone, &pm.name, None).unwrap_or(false) {
+                        log::info!("Linking existing PM to project: {}", pm.name);
+                        let project_agent_uuid = Uuid::new_v4().to_string();
+                        if let Err(e) = conn.execute(
+                            "INSERT INTO project_agents (id, project_id, agent_id, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
+                            params![project_agent_uuid, project_id_clone, pm.id],
+                        ) {
+                            log::error!("Failed to link existing PM to project_agents: {}", e);
+                        } else {
+                            log::info!("Existing PM linked to project via project_agents table");
+                        }
                     } else {
-                        log::info!("Existing PM linked to project via project_agents table");
+                        log::warn!("Skipping existing PM: name 「{}」 already exists in project", pm.name);
                     }
                 }
 
@@ -1145,6 +1166,7 @@ pub async fn execute_project_team_skill(
     existing_teamlead: Option<SelectedTeamlead>,
     existing_pm: Option<SelectedTeamlead>,
     bmad_enabled: bool,
+    gsd_enabled: bool,
 ) -> Result<Vec<TeamMember>, String> {
     use std::path::Path;
     use std::fs;
@@ -1235,6 +1257,24 @@ pub async fn execute_project_team_skill(
     ).map_err(|e| format!("Failed to write task-execution SKILL.md: {}", e))?;
 
     log::info!("task-execution skill installed at: {:?}", task_exec_skill_dir);
+
+    // 2d. When gsd_enabled: install gsd-new-project-guide skill (PM/Team Lead 用其回复「请执行 /gsd:new-project」)
+    if gsd_enabled {
+        let gsd_guide_skill_dir = Path::new(&workspace_path)
+            .join(".claude")
+            .join("skills")
+            .join("gsd-new-project-guide");
+
+        fs::create_dir_all(&gsd_guide_skill_dir)
+            .map_err(|e| format!("Failed to create gsd-new-project-guide skill directory: {}", e))?;
+
+        fs::write(
+            gsd_guide_skill_dir.join("SKILL.md"),
+            include_str!("templates/gsd-new-project-guide/SKILL.md"),
+        ).map_err(|e| format!("Failed to write gsd-new-project-guide SKILL.md: {}", e))?;
+
+        log::info!("gsd-new-project-guide skill installed at: {:?}", gsd_guide_skill_dir);
+    }
 
     // Emit progress: finding claude
     let _ = app.emit("project-progress", serde_json::json!({
@@ -1577,6 +1617,54 @@ pub async fn execute_project_team_skill(
             "project_id": project_id,
             "step": "installing_bmad",
             "message": "未启用 BMAD，跳过"
+        }));
+    }
+
+    // 9. When gsd_enabled: auto-install GSD in workspace (non-interactive); failure does not fail project creation
+    if gsd_enabled {
+        let _ = app.emit("project-progress", serde_json::json!({
+            "project_id": project_id,
+            "step": "installing_gsd",
+            "message": "正在安装 GSD (Get Shit Done)..."
+        }));
+        let gsd_result = std::process::Command::new("npx")
+            .args([
+                "get-shit-done-cc@latest",
+                "--claude",
+                "--local",
+            ])
+            .current_dir(&workspace_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output();
+        match gsd_result {
+            Ok(ref out) if out.status.success() => {
+                log::info!("GSD installed successfully in {}", workspace_path);
+            }
+            Ok(ref out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                log::warn!("GSD install failed (project creation succeeded): {}", stderr);
+                let _ = app.emit("project-progress", serde_json::json!({
+                    "project_id": project_id,
+                    "step": "installing_gsd",
+                    "message": "GSD 安装失败，可稍后在项目根手动执行: npx get-shit-done-cc --claude --local"
+                }));
+            }
+            Err(e) => {
+                log::warn!("GSD install skipped (npx not available or error): {}", e);
+                let _ = app.emit("project-progress", serde_json::json!({
+                    "project_id": project_id,
+                    "step": "installing_gsd",
+                    "message": "GSD 安装跳过（npx 不可用），可稍后手动执行: npx get-shit-done-cc --claude --local"
+                }));
+            }
+        }
+    } else {
+        log::info!("GSD not enabled for this project, skipping install");
+        let _ = app.emit("project-progress", serde_json::json!({
+            "project_id": project_id,
+            "step": "installing_gsd",
+            "message": "未启用 GSD，跳过"
         }));
     }
 
