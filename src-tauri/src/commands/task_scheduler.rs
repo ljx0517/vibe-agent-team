@@ -161,10 +161,8 @@ pub(crate) async fn try_auto_assign_tasks(
 ) {
     info!("try_auto_assign_tasks: project_id={}", project_id);
 
-    // -----------------------------------------------------------------------
-    // Fetch project working_dir (project_path)
-    // -----------------------------------------------------------------------
-    let project_path = {
+    // Project working_dir (for GSD plan reading; per-agent path resolved when assigning)
+    let project_working_dir = {
         let conn = match db.lock() {
             Ok(c) => c,
             Err(e) => {
@@ -341,6 +339,23 @@ pub(crate) async fn try_auto_assign_tasks(
             info!("task_scheduler: skipping task {} due to file conflict", task.id);
             continue;
         }
+
+        let project_path = match {
+            let conn = match db.lock() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("task_scheduler: db lock error getting project path for agent: {}", e);
+                    continue;
+                }
+            };
+            crate::commands::agents::get_project_path_for_project_agent(&conn, &project_id, &agent.project_agent_id)
+        } {
+            Ok(p) => p,
+            Err(e) => {
+                error!("task_scheduler: project path for agent {}: {}", agent.project_agent_id, e);
+                continue;
+            }
+        };
 
         info!(
             "task_scheduler: assigning task {} to agent {} (subagent)",
@@ -522,6 +537,23 @@ pub(crate) async fn try_auto_assign_tasks(
             }
         };
 
+        let project_path = match {
+            let conn = match db.lock() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("task_scheduler: db lock error getting project path for QA agent: {}", e);
+                    continue;
+                }
+            };
+            crate::commands::agents::get_project_path_for_project_agent(&conn, &project_id, &qa_agent.project_agent_id)
+        } {
+            Ok(p) => p,
+            Err(e) => {
+                error!("task_scheduler: project path for QA agent {}: {}", qa_agent.project_agent_id, e);
+                continue;
+            }
+        };
+
         info!(
             "task_scheduler: assigning testing task {} to QA agent {} (subagent)",
             task.id, qa_agent.project_agent_id
@@ -599,6 +631,22 @@ pub(crate) async fn try_auto_assign_tasks(
             old_status: "testing".to_string(),
         };
         let _ = app.emit(&format!("task-changed:{}", project_id), &payload);
+    }
+
+    // -----------------------------------------------------------------------
+    // GSD: try to assign one open gsd_assignments plan to an idle teammate
+    // -----------------------------------------------------------------------
+    let registry_state = crate::process::ProcessRegistryState(registry.clone());
+    if crate::commands::gsd::try_assign_one_gsd_plan(
+        &project_id,
+        &project_working_dir,
+        &db,
+        &registry_state,
+        &app,
+    )
+    .await
+    {
+        info!("try_auto_assign_tasks: assigned one GSD plan for project_id={}", project_id);
     }
 
     info!("try_auto_assign_tasks: done for project_id={}", project_id);

@@ -116,15 +116,23 @@ fn get_project_path_and_bmad(
     conn: &rusqlite::Connection,
     project_id: &str,
 ) -> Result<(String, bool), String> {
+    get_project_path_bmad_gsd(conn, project_id).map(|(path, bmad, _gsd)| (path, bmad))
+}
+
+/// Get project path, bmad_enabled, gsd_enabled for routing (PM when BMAD or GSD incomplete).
+fn get_project_path_bmad_gsd(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<(String, bool, bool), String> {
     let mut stmt = conn
-        .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0) FROM projects WHERE id = ?1")
+        .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0), COALESCE(gsd_enabled, 0) FROM projects WHERE id = ?1")
         .map_err(|e| e.to_string())?;
 
-    let (path, bmad_enabled): (String, i32) = stmt
-        .query_row(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)))
+    let (path, bmad_enabled, gsd_enabled): (String, i32, i32) = stmt
+        .query_row(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)))
         .map_err(|e| format!("Project not found: {}", e))?;
 
-    Ok((path, bmad_enabled != 0))
+    Ok((path, bmad_enabled != 0, gsd_enabled != 0))
 }
 
 /// Start a teammate agent if not already running
@@ -135,10 +143,19 @@ async fn start_teammate_agent_only(
     project_id: String,
     agent_id: String,
 ) -> Result<String, String> {
-    // Get project path, model, and project_agents.id (run_id)
+    // Get project_agent_id, then project path for this agent (work_dir if set else project working_dir), model
     let (project_path, model, project_agent_id, agent_id_clone, project_id_clone) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let project_path = get_project_path(&conn, &project_id)?;
+
+        let mut stmt2 = conn
+            .prepare("SELECT id FROM project_agents WHERE project_id = ?1 AND agent_id = ?2")
+            .map_err(|e| e.to_string())?;
+
+        let project_agent_id: String = stmt2
+            .query_row(params![project_id, agent_id], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Project agent not found: {}", e))?;
+
+        let project_path = crate::commands::agents::get_project_path_for_project_agent(&conn, &project_id, &project_agent_id)?;
 
         let mut stmt = conn
             .prepare("SELECT name, model FROM agents WHERE id = ?1")
@@ -147,15 +164,6 @@ async fn start_teammate_agent_only(
         let model: String = stmt
             .query_row(params![agent_id], |row| row.get::<_, String>(1))
             .map_err(|e| format!("Agent not found: {}", e))?;
-
-        // Get project_agents.id as run_id
-        let mut stmt2 = conn
-            .prepare("SELECT id FROM project_agents WHERE project_id = ?1 AND agent_id = ?2")
-            .map_err(|e| e.to_string())?;
-
-        let project_agent_id: String = stmt2
-            .query_row(params![project_id, agent_id], |row| row.get::<_, String>(0))
-            .map_err(|e| format!("Project agent not found: {}", e))?;
 
         (project_path, model, project_agent_id, agent_id.clone(), project_id.clone())
     };
@@ -209,8 +217,8 @@ pub async fn send_message(
         let conn = db.0.lock().map_err(|e| e.to_string())?;
 
         let target_username = parse_target_username(&content);
-        let (path, bmad_enabled) = get_project_path_and_bmad(&conn, &project_id)?;
-        info!("send_message: project_path={}, bmad_enabled={}", path, bmad_enabled);
+        let (path, bmad_enabled, gsd_enabled) = get_project_path_bmad_gsd(&conn, &project_id)?;
+        info!("send_message: project_path={}, bmad_enabled={}, gsd_enabled={}", path, bmad_enabled, gsd_enabled);
 
         let agent_id = if let Some(username) = target_username {
             let result = find_agent_by_name(&conn, &project_id, &username)
@@ -218,10 +226,12 @@ pub async fn send_message(
                 .ok_or_else(|| format!("Agent @{} not found in project", username))?;
             result.0
         } else {
-            // No @: when BMAD enabled and BMAD incomplete route to PM, else Team Lead
+            // No @: when BMAD incomplete or GSD incomplete route to PM, else Team Lead
             let bmad_incomplete = bmad_enabled && crate::commands::message_middleware::is_bmad_incomplete(&path);
-            info!("send_message: no @, bmad_enabled={}, bmad_incomplete={}, resolving default target", bmad_enabled, bmad_incomplete);
-            if bmad_incomplete {
+            let gsd_incomplete = gsd_enabled && crate::commands::message_middleware::is_gsd_incomplete(&path);
+            let use_pm = bmad_incomplete || gsd_incomplete;
+            info!("send_message: no @, bmad_incomplete={}, gsd_incomplete={}, use_pm={}", bmad_incomplete, gsd_incomplete, use_pm);
+            if use_pm {
                 match find_pm(&conn, &project_id).map_err(|e| format!("Failed to find PM: {}", e))? {
                     Some((id, _)) => id,
                     None => {
