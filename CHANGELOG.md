@@ -4,6 +4,16 @@
 
 ### Author: Jaxon
 
+### ✨ 新增 GSD 下一步引导 Skill（gsd-next-step-guide）
+
+- **需求**：用户在不知道接下来该做什么时，能根据 GSD 最佳实践被自动引导到正确的下一步命令（如 new-project → discuss-phase → plan-phase → execute-phase）。
+- **实现**：
+  - 新增项目级 Skill：`.cursor/skills/gsd-next-step-guide/SKILL.md`。
+  - **触发场景**：用户表示「不知道下一步」「卡住了」「GSD 流程怎么走」或询问「该 discuss 还是 plan」「先 plan 还是先 execute」等。
+  - **逻辑**：根据当前项目状态（有无 .planning/、PROJECT.md、ROADMAP.md、当前阶段、CONTEXT/PLAN/SUMMARY 数量、UAT gaps）判断应执行的下一条 GSD 命令，并给出唯一主建议（new-project / discuss-phase N / plan-phase N / execute-phase N / plan-phase N --gaps / new-milestone / complete-milestone 等）。
+  - **回复**：结论先行 + 明确的一条命令（代码块）+ 简洁引导语气；可选建议先 `/gsd:progress` 查看完整进度与多选项。
+- **与 gsd-new-project-guide 的关系**：后者仅在「想新建项目/初始化 GSD」时引导到 `/gsd:new-project`；本 skill 在「不知道下一步做什么」时根据状态引导到任意合适的下一步。
+
 ### ✨ 项目聊天中通过自然语言或 GSD 引导触发 /gsd:new-project
 
 - **需求**：在项目聊天窗口里通过自然语言或一键入口触发「执行 /gsd:new-project」的引导，而不必记住命令。
