@@ -329,6 +329,14 @@ impl ProcessRegistry {
         Ok(processes.contains_key(run_id))
     }
 
+    /// True if this teammate has any running process: main (run_id == project_agent_id) or any subagent (run_id starts with "task:{project_agent_id}:")
+    pub fn has_teammate_busy(&self, project_agent_id: &str) -> Result<bool, String> {
+        let processes = self.processes.lock().map_err(|e| e.to_string())?;
+        let prefix = format!("task:{}:", project_agent_id);
+        Ok(processes.contains_key(project_agent_id)
+            || processes.keys().any(|k| k.starts_with(&prefix)))
+    }
+
     /// Register a new running agent process
     pub fn register_process(
         &self,
@@ -1004,6 +1012,86 @@ impl ProcessRegistry {
 impl Default for ProcessRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// has_teammate_busy: empty registry → false
+    #[test]
+    fn has_teammate_busy_empty() {
+        let registry = ProcessRegistry::new();
+        assert!(!registry.has_teammate_busy("pa-1").unwrap());
+    }
+
+    /// has_teammate_busy: main process (run_id = project_agent_id) registered → true
+    #[test]
+    fn has_teammate_busy_main_process() {
+        let registry = ProcessRegistry::new();
+        registry
+            .register_sidecar_process(
+                "pa-1".to_string(),
+                "agent-1".to_string(),
+                "Alice".to_string(),
+                1000,
+                "/tmp".to_string(),
+                "".to_string(),
+                "sonnet".to_string(),
+            )
+            .unwrap();
+        assert!(registry.has_teammate_busy("pa-1").unwrap());
+        assert!(!registry.has_teammate_busy("pa-2").unwrap());
+    }
+
+    /// has_teammate_busy: subagent (run_id = task:pa:task_id) registered → true for that project_agent_id
+    #[test]
+    fn has_teammate_busy_subagent() {
+        let registry = ProcessRegistry::new();
+        registry
+            .register_sidecar_process(
+                "task:pa-1:task-99".to_string(),
+                "agent-1".to_string(),
+                "Alice".to_string(),
+                1001,
+                "/tmp".to_string(),
+                "".to_string(),
+                "sonnet".to_string(),
+            )
+            .unwrap();
+        assert!(registry.has_teammate_busy("pa-1").unwrap());
+        assert!(!registry.has_teammate_busy("pa-2").unwrap());
+    }
+
+    /// has_teammate_busy: main + subagent for same pa → true; other pa false
+    #[test]
+    fn has_teammate_busy_main_and_subagent() {
+        let registry = ProcessRegistry::new();
+        registry
+            .register_sidecar_process(
+                "pa-1".to_string(),
+                "agent-1".to_string(),
+                "Alice".to_string(),
+                1000,
+                "/tmp".to_string(),
+                "".to_string(),
+                "sonnet".to_string(),
+            )
+            .unwrap();
+        registry
+            .register_sidecar_process(
+                "task:pa-1:task-1".to_string(),
+                "agent-1".to_string(),
+                "Alice".to_string(),
+                1001,
+                "/tmp".to_string(),
+                "".to_string(),
+                "sonnet".to_string(),
+            )
+            .unwrap();
+        assert!(registry.has_teammate_busy("pa-1").unwrap());
+        assert!(!registry.has_teammate_busy("pa-2").unwrap());
     }
 }
 
