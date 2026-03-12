@@ -13,7 +13,7 @@ use commands::agents::{
     get_agent, get_agent_run, get_agent_run_with_real_time_metrics, get_claude_binary_path,
     get_live_session_output, get_session_output, get_session_status, import_agent,
     import_agent_from_file, import_agent_from_github, init_database, kill_agent_session,
-    list_agent_runs, list_agent_runs_with_metrics, list_agents, list_claude_installations, list_teamleads,
+    list_agent_runs, list_agent_runs_with_metrics, list_agents, list_claude_installations, list_teamleads, list_pms,
     list_project_agents, list_running_sessions, load_agent_session_history, set_claude_binary_path,
     stream_session_output, update_agent, add_agent_to_project, is_agent_in_project,
     update_project_agent_session, get_project_agent_session, AgentDb,
@@ -278,6 +278,7 @@ fn main() {
             // Agent Management
             list_agents,
             list_teamleads,
+            list_pms,
             list_project_agents,
             add_agent_to_project,
             is_agent_in_project,

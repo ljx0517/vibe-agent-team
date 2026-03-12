@@ -290,8 +290,13 @@ mod tests {
         assert_eq!(mode, ApprovalMode::Auto);
     }
 
-    #[tokio::test]
-    async fn test_tool_check() {
+    #[test]
+    fn test_tool_check() {
+        // is_tool_auto_approved() uses blocking_read(); must run outside tokio runtime to avoid
+        // "Cannot block the current thread from within a runtime". Populate cache via block_on.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
         let manager = ApprovalManager::new();
         let config = AgentPermissionConfig {
             agent_id: "agent-1".to_string(),
@@ -299,9 +304,10 @@ mod tests {
             denied_tools: vec!["Bash".to_string()],
             ..Default::default()
         };
-
-        let mut cache = manager.config_cache.write().await;
-        cache.insert("agent-1".to_string(), config);
+        rt.block_on(async {
+            let mut cache = manager.config_cache.write().await;
+            cache.insert("agent-1".to_string(), config);
+        });
 
         assert!(manager.is_tool_auto_approved("agent-1", "Read"));
         assert!(manager.is_tool_auto_approved("agent-1", "Glob"));

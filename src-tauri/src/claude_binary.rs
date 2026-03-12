@@ -94,11 +94,10 @@ pub struct ClaudeInstallation {
 pub fn find_claude_binary(app_handle: &tauri::AppHandle) -> Result<String, String> {
     info!("Searching for claude binary...");
 
-    // First check if we have a stored path and preference in the database
-    if let Ok(app_data_dir) = app_handle.path().app_data_dir() {
-        let db_path = app_data_dir.join("VibeAgentTeam.db");
-        if db_path.exists() {
-            if let Ok(conn) = rusqlite::Connection::open(&db_path) {
+    // 测试模式下使用与 agents 一致的测试 DB 路径，不触碰正式数据
+    let db_path = crate::commands::agents::get_database_path(app_handle);
+    if db_path.exists() {
+        if let Ok(conn) = rusqlite::Connection::open(&db_path) {
                 // Check for stored path first
                 if let Ok(stored_path) = conn.query_row(
                     "SELECT value FROM app_settings WHERE key = 'claude_binary_path'",
@@ -124,7 +123,6 @@ pub fn find_claude_binary(app_handle: &tauri::AppHandle) -> Result<String, Strin
                 ).unwrap_or_else(|_| "system".to_string());
 
                 info!("User preference for Claude installation: {}", preference);
-            }
         }
     }
 

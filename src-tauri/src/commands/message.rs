@@ -80,20 +80,51 @@ fn find_teamlead(
     Ok(result)
 }
 
+/// Find the PM agent in a specific project
+fn find_pm(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.name
+             FROM agents a
+             INNER JOIN project_agents pa ON a.id = pa.agent_id
+             WHERE pa.project_id = ?1 AND a.role_type = 'pm'",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let result = stmt
+        .query_row(params![project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok();
+
+    Ok(result)
+}
+
 /// Get project path from project_id
 fn get_project_path(
     conn: &rusqlite::Connection,
     project_id: &str,
 ) -> Result<String, String> {
+    get_project_path_and_bmad(conn, project_id).map(|(path, _)| path)
+}
+
+/// Get project path and bmad_enabled from project_id (BMAD routing only when enabled)
+fn get_project_path_and_bmad(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<(String, bool), String> {
     let mut stmt = conn
-        .prepare("SELECT working_dir FROM projects WHERE id = ?1")
+        .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0) FROM projects WHERE id = ?1")
         .map_err(|e| e.to_string())?;
 
-    let result = stmt
-        .query_row(params![project_id], |row| row.get::<_, String>(0))
+    let (path, bmad_enabled): (String, i32) = stmt
+        .query_row(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)))
         .map_err(|e| format!("Project not found: {}", e))?;
 
-    Ok(result)
+    Ok((path, bmad_enabled != 0))
 }
 
 /// Start a teammate agent if not already running
@@ -174,40 +205,57 @@ pub async fn send_message(
 
     // First, determine target agent and try to start it if not running
     let (target_agent_id, project_path) = {
+        info!("send_message: acquiring db lock for target resolution");
         let conn = db.0.lock().map_err(|e| e.to_string())?;
 
-        // Parse target from content
         let target_username = parse_target_username(&content);
+        let (path, bmad_enabled) = get_project_path_and_bmad(&conn, &project_id)?;
+        info!("send_message: project_path={}, bmad_enabled={}", path, bmad_enabled);
 
-        // Determine target agent
         let agent_id = if let Some(username) = target_username {
-            // Find agent by username in this project
             let result = find_agent_by_name(&conn, &project_id, &username)
                 .map_err(|e| format!("Failed to find agent: {}", e))?
                 .ok_or_else(|| format!("Agent @{} not found in project", username))?;
             result.0
         } else {
-            // No @ mention, find TeamLead
-            let result = find_teamlead(&conn, &project_id)
-                .map_err(|e| format!("Failed to find teamlead: {}", e))?
-                .ok_or_else(|| "No TeamLead found in project".to_string())?;
-            result.0
+            // No @: when BMAD enabled and BMAD incomplete route to PM, else Team Lead
+            let bmad_incomplete = bmad_enabled && crate::commands::message_middleware::is_bmad_incomplete(&path);
+            info!("send_message: no @, bmad_enabled={}, bmad_incomplete={}, resolving default target", bmad_enabled, bmad_incomplete);
+            if bmad_incomplete {
+                match find_pm(&conn, &project_id).map_err(|e| format!("Failed to find PM: {}", e))? {
+                    Some((id, _)) => id,
+                    None => {
+                        info!("send_message: no PM in project, falling back to Team Lead");
+                        let result = find_teamlead(&conn, &project_id)
+                            .map_err(|e| format!("Failed to find teamlead: {}", e))?
+                            .ok_or_else(|| "No TeamLead found in project".to_string())?;
+                        result.0
+                    }
+                }
+            } else {
+                let result = find_teamlead(&conn, &project_id)
+                    .map_err(|e| format!("Failed to find teamlead: {}", e))?
+                    .ok_or_else(|| "No TeamLead found in project".to_string())?;
+                result.0
+            }
         };
 
-        // Get project path
-        let path = get_project_path(&conn, &project_id)?;
-
+        info!("send_message: target_agent_id={}", agent_id);
         (agent_id, path)
     };
 
     // Try to send to running agent, or start new one
-    // First check registry for running agent
+    info!("send_message: checking registry for run_id");
     let run_id = match registry
         .0
         .find_teammate_run_id(&project_path, &target_agent_id)
     {
-        Some(rid) => rid,
+        Some(rid) => {
+            info!("send_message: found existing run_id={}", rid);
+            rid
+        }
         None => {
+            info!("send_message: no run_id, checking project_agent_id and maybe starting agent");
             // Not in registry (may be first run after app restart)
             // Check if there's a running Claude process for this session
             // Get project_agent_id from database
@@ -220,12 +268,11 @@ pub async fn send_message(
                     .map_err(|e| format!("Project agent not found: {}", e))?
             };
 
-            // Check if a process with this session_id is actually running
             if registry.0.exists(&project_agent_id).unwrap_or(false) {
-                // Process is running but not in our registry (app restart), use it
+                info!("send_message: process exists for project_agent_id={}, using it", project_agent_id);
                 project_agent_id
             } else {
-                // No running process, start new one
+                info!("send_message: starting teammate agent (project_agent_id={})", project_agent_id);
                 let new_run_id = start_teammate_agent_only(
                     app.clone(),
                     db.clone(),
@@ -234,8 +281,8 @@ pub async fn send_message(
                     target_agent_id.clone(),
                 )
                 .await?;
+                info!("send_message: teammate agent started, run_id={}", new_run_id);
 
-                // Wait a bit for the agent to initialize
                 tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
                 new_run_id
@@ -243,7 +290,7 @@ pub async fn send_message(
         }
     };
 
-    // Now use MessageMiddleware to handle the message
+    info!("send_message: calling handle_incoming");
     let middleware = MessageMiddleware::new(db.0.clone(), registry.0.clone());
     middleware
         .handle_incoming(

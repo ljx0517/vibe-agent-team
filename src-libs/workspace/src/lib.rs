@@ -9,8 +9,9 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // 1. 设置工作空间目录（可选）
-//!     WorktreeManager::set_workspace_dir_override(PathBuf::from("/custom/path"));
+//!     // 1. 设置工作空间目录（可选）：项目 working_dir 为默认根目录，或 override 自定义路径
+//!     WorktreeManager::set_default_working_dir(PathBuf::from("/path/to/project"));
+//!     // WorktreeManager::set_workspace_dir_override(PathBuf::from("/custom/path"));
 //!
 //!     // 2. 创建单仓库 worktree
 //!     WorktreeManager::create_worktree(
@@ -159,8 +160,13 @@ impl From<git2::Error> for WorkspaceError {
 // ============================================================================
 
 static WORKSPACE_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+/// 项目 working_dir，作为 get_worktree_base_dir() 的默认根目录（未设置 override 时）
+static DEFAULT_WORKING_DIR: OnceLock<PathBuf> = OnceLock::new();
 static WORKTREE_CREATION_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 工作空间子目录名（与 .vibe-team-workspace 标记一致）
+const WORKSPACE_SUBDIR: &str = ".vibe-team-workspace";
 
 // ============================================================================
 // 核心实现
@@ -180,25 +186,31 @@ impl WorktreeManager {
         let _ = WORKSPACE_DIR_OVERRIDE.set(path);
     }
 
+    /// 设置项目 working_dir，作为 get_worktree_base_dir() 的默认根目录（未设置 override 时优先使用）
+    pub fn set_default_working_dir(path: PathBuf) {
+        let _ = DEFAULT_WORKING_DIR.set(path);
+    }
+
     /// 获取工作空间基础目录
     ///
-    /// 默认路径：
-    /// - macOS: `/tmp/vibe-kanban/worktrees`
-    /// - Linux: `/var/tmp/vibe-kanban/worktrees`
-    /// - 其他: `/tmp/vibe-kanban/worktrees`
+    /// 优先级：1）override 目录下的 `.vibe-team-workspace`；2）默认 working_dir 下的 `.vibe-team-workspace`；
+    /// 3）系统临时目录（debug 下为 `vibe-team-dev/worktrees`，否则 `vibe-team/worktrees`）。
     pub fn get_worktree_base_dir() -> PathBuf {
         if let Some(override_path) = WORKSPACE_DIR_OVERRIDE.get() {
-            return override_path.join(".vibe-kanban-workspaces");
+            return override_path.join(WORKSPACE_SUBDIR);
+        }
+        if let Some(working_dir) = DEFAULT_WORKING_DIR.get() {
+            return working_dir.join(WORKSPACE_SUBDIR);
         }
         Self::get_default_worktree_base_dir()
     }
 
-    /// 获取默认工作空间基础目录
+    /// 获取默认工作空间基础目录（使用系统临时目录；debug 下目录名为 vibe-team-dev，否则 vibe-team）
     pub fn get_default_worktree_base_dir() -> PathBuf {
         let dir_name = if cfg!(debug_assertions) {
-            "vibe-kanban-dev"
+            "vibe-team-dev"
         } else {
-            "vibe-kanban"
+            "vibe-team"
         };
 
         if cfg!(target_os = "macos") {

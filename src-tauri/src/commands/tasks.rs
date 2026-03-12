@@ -318,9 +318,13 @@ pub async fn interrupt_task(
         (old, assignee, ckpt, pid, sid)
     };
 
-    // Send SIGINT x2
-    if let Some(ref aid) = assignee_id {
-        let _ = registry.0.send_interrupt(aid).await;
+    // Send SIGINT to the process: subagent uses session_id (run_id "task:pa:task_id"), main uses assignee_project_agent_id
+    let kill_target = session_id
+        .as_ref()
+        .filter(|s| s.starts_with(crate::commands::teammate::TASK_SUBAGENT_RUN_ID_PREFIX))
+        .or(assignee_id.as_ref());
+    if let Some(ref id) = kill_target {
+        let _ = registry.0.send_interrupt(id).await;
     }
 
     // Roll back checkpoint only for in_progress (not testing)
