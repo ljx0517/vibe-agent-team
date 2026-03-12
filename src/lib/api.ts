@@ -167,6 +167,42 @@ export interface TaskChangedPayload {
   old_status: string;
 }
 
+// ── GSD (Get Shit Done) plan types ───────────────────────────────────────────
+
+/** Plan info read from .planning/phases (no assignment yet). */
+export interface GsdPlanInfo {
+  plan_id: string;
+  phase_dir: string;
+  phase_number: string;
+  wave: number;
+  objective: string;
+  files_modified: string[];
+  has_summary: boolean;
+}
+
+/** One GSD plan with its assignment status (for list_gsd_plans response). Backend uses flatten so all fields at top level. */
+export interface GsdPlanWithAssignment extends GsdPlanInfo {
+  status: string;
+  assignee_project_agent_id?: string;
+  assignee_agent_name?: string;
+  session_id?: string;
+}
+
+/** Result of gsd_execute_phase. */
+export interface GsdExecutePhaseResult {
+  phase_number: string;
+  enqueued: number;
+  message: string;
+}
+
+/** Payload for gsd-assignment event (plan assigned / completed). */
+export interface GsdAssignmentPayload {
+  plan_id: string;
+  assignee_agent_name?: string;
+  session_id?: string | null;
+  status: string;
+}
+
 // ── End Task Kanban Board Types ──────────────────────────────────────────────
 
 export interface Agent {
@@ -195,6 +231,8 @@ export interface Agent {
   git_repo?: string;
   /** 该成员在此项目中使用的 Git 分支（仅 listProjectAgents 返回时携带） */
   git_branch?: string;
+  /** 该成员专属工作目录（配置了 git_repo 时自动 clone 到此路径，格式 branch@agent_name） */
+  work_dir?: string;
 }
 
 export interface AgentExport {
@@ -2452,6 +2490,18 @@ export const api = {
       messageId: params.messageId,
       messageContent: params.messageContent,
     });
+  },
+
+  // ── GSD (Get Shit Done) ────────────────────────────────────────────────────
+
+  /** List GSD plans for a project (from .planning/phases) merged with gsd_assignments status. */
+  async listGsdPlans(projectId: string): Promise<GsdPlanWithAssignment[]> {
+    return apiCall<GsdPlanWithAssignment[]>("list_gsd_plans", { projectId });
+  },
+
+  /** Enqueue a phase for execution: insert open assignments for wave-1 plans without SUMMARY. */
+  async gsdExecutePhase(projectId: string, phaseNumber: string): Promise<GsdExecutePhaseResult> {
+    return apiCall<GsdExecutePhaseResult>("gsd_execute_phase", { projectId, phaseNumber });
   },
 
 };
