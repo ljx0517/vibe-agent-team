@@ -47,6 +47,12 @@ pub struct Agent {
     /// project_agents.id — agent 在某个项目中的席位 ID，仅 list_project_agents 返回时携带
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_agent_id: Option<String>,
+    /// 该成员在此项目中使用的 Git 仓库地址（仅 list_project_agents 返回时携带）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_repo: Option<String>,
+    /// 该成员在此项目中使用的 Git 分支（仅 list_project_agents 返回时携带）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
 }
 
 /// Represents an agent execution run
@@ -225,15 +231,34 @@ pub async fn get_agent_run_with_metrics(run: AgentRun) -> AgentRunWithMetrics {
     }
 }
 
-/// Initialize the agents database
-pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
+/// 判断当前是否为测试环境（通过环境变量，便于真实调用 LLM 的测试使用独立测试 DB）
+fn is_test_run() -> bool {
+    std::env::var("VIBE_AGENT_TEAM_TEST").is_ok() || std::env::var("VIBE_AGENT_TEAM_TEST_DB").is_ok()
+}
+
+/// 返回当前应使用的数据库文件路径。测试模式下使用独立测试 DB，不触碰正式数据。
+pub fn get_database_path(app: &AppHandle) -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("VIBE_AGENT_TEAM_TEST_DB") {
+        return std::path::PathBuf::from(p);
+    }
+    if std::env::var("VIBE_AGENT_TEAM_TEST").is_ok() {
+        return std::env::temp_dir().join("vibe_agent_team_test.db");
+    }
     let app_dir = app
         .path()
         .app_data_dir()
         .expect("Failed to get app data dir");
-    std::fs::create_dir_all(&app_dir).expect("Failed to create app data dir");
+    app_dir.join("VibeAgentTeam.db")
+}
 
-    let db_path = app_dir.join("VibeAgentTeam.db");
+/// Initialize the agents database
+pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
+    let db_path = get_database_path(app);
+    if !is_test_run() {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).expect("Failed to create app data dir");
+        }
+    }
     init_database_with_path(&db_path)
 }
 
@@ -363,6 +388,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             prompt TEXT,
             initializing INTEGER NOT NULL DEFAULT 1,
             remote_project_id TEXT,
+            bmad_enabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
@@ -414,6 +440,8 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             target_branch TEXT NOT NULL DEFAULT 'main',
             project_prompt TEXT,
             session_id TEXT,
+            git_repo TEXT,
+            git_branch TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
@@ -421,6 +449,11 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         )",
         [],
     )?;
+
+    // Migration: add git_repo, git_branch to project_agents if missing (existing DBs)
+    let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN git_repo TEXT", []);
+    let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN git_branch TEXT", []);
+    let _ = conn.execute("ALTER TABLE projects ADD COLUMN bmad_enabled INTEGER NOT NULL DEFAULT 0", []);
 
     // Create messages table
     conn.execute(
@@ -528,6 +561,8 @@ pub async fn list_agents(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
                 project_agent_id: None,
+                git_repo: None,
+                git_branch: None,
             })
         })
         .map_err(|e| e.to_string())?
@@ -573,6 +608,51 @@ pub async fn list_teamleads(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
                 project_agent_id: None,
+                git_repo: None,
+                git_branch: None,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(agents)
+}
+
+/// List PM agents (role_type = 'pm')
+#[tauri::command]
+pub async fn list_pms(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id, name, icon, color, nickname, gender, agent_type, system_prompt, default_task, model, tools, enable_file_read, enable_file_write, enable_network, hooks, settings, role_type, created_at, updated_at FROM agents WHERE role_type = 'pm' ORDER BY created_at DESC")
+        .map_err(|e| e.to_string())?;
+
+    let agents = stmt
+        .query_map([], |row| {
+            Ok(Agent {
+                id: Some(row.get(0)?),
+                name: row.get(1)?,
+                icon: row.get(2)?,
+                color: row.get(3)?,
+                nickname: row.get(4)?,
+                gender: row.get(5)?,
+                agent_type: row.get::<_, String>(6).unwrap_or_else(|_| "general-purpose".to_string()),
+                system_prompt: row.get(7)?,
+                default_task: row.get(8)?,
+                model: row
+                    .get::<_, String>(9)
+                    .unwrap_or_else(|_| "sonnet".to_string()),
+                tools: row.get(10)?,
+                enable_file_read: row.get::<_, bool>(11).unwrap_or(true),
+                enable_file_write: row.get::<_, bool>(12).unwrap_or(true),
+                enable_network: row.get::<_, bool>(13).unwrap_or(false),
+                hooks: row.get(14)?,
+                settings: row.get(15)?,
+                role_type: row.get(16).ok(),
+                created_at: row.get(17)?,
+                updated_at: row.get(18)?,
+                project_agent_id: None,
+                git_repo: None,
+                git_branch: None,
             })
         })
         .map_err(|e| e.to_string())?
@@ -588,6 +668,8 @@ pub async fn add_agent_to_project(
     project_id: String,
     agent_id: String,
     project_prompt: Option<String>,
+    git_repo: Option<String>,
+    git_branch: Option<String>,
 ) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
@@ -596,8 +678,8 @@ pub async fn add_agent_to_project(
 
     // Insert into project_agents table
     let result = conn.execute(
-        "INSERT INTO project_agents (id, project_id, agent_id, project_prompt, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, datetime('now'), datetime('now'))",
-        params![project_agent_uuid, project_id, agent_id, project_prompt],
+        "INSERT INTO project_agents (id, project_id, agent_id, project_prompt, git_repo, git_branch, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), datetime('now'))",
+        params![project_agent_uuid, project_id, agent_id, project_prompt, git_repo, git_branch],
     );
     match result {
         Ok(rows) => log::info!("add_agent_to_project: inserted {} rows, id={}", rows, project_agent_uuid),
@@ -690,7 +772,7 @@ pub async fn list_project_agents(
                     a.agent_type, a.system_prompt, a.default_task, a.model, a.tools,
                     a.enable_file_read, a.enable_file_write, a.enable_network,
                     a.hooks, a.settings, a.role_type, a.created_at, a.updated_at,
-                    pa.id as project_agent_id
+                    pa.id as project_agent_id, pa.git_repo, pa.git_branch
              FROM agents a
              INNER JOIN project_agents pa ON a.id = pa.agent_id
              WHERE pa.project_id = ?1
@@ -721,6 +803,8 @@ pub async fn list_project_agents(
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
                 project_agent_id: row.get(19).ok(),
+                git_repo: row.get(20).ok(),
+                git_branch: row.get(21).ok(),
             })
         })
         .map_err(|e| e.to_string())?
@@ -793,6 +877,8 @@ pub async fn create_agent(
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
                     project_agent_id: None,
+                    git_repo: None,
+                    git_branch: None,
                 })
             },
         )
@@ -910,6 +996,8 @@ pub async fn update_agent(
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
                     project_agent_id: None,
+                    git_repo: None,
+                    git_branch: None,
                 })
             },
         )
@@ -960,6 +1048,8 @@ pub async fn get_agent(db: State<'_, AgentDb>, id: String) -> Result<Agent, Stri
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
                     project_agent_id: None,
+                    git_repo: None,
+                    git_branch: None,
                 })
             },
         )
@@ -2229,6 +2319,8 @@ pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<A
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
                     project_agent_id: None,
+                    git_repo: None,
+                    git_branch: None,
                 })
             },
         )
@@ -2511,6 +2603,8 @@ async fn create_agent_internal(
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
                     project_agent_id: None,
+                    git_repo: None,
+                    git_branch: None,
                 })
             },
         )

@@ -1,9 +1,22 @@
 use log::info;
 use regex::Regex;
 use rusqlite::{params, Connection};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
+
+/// 项目是否处于「BMAD 未完成」状态：已安装 _bmad 且尚未产出 PRD。
+/// 用于无 @ 时优先路由到 PM 并在 PM 回复时注入 BMAD 优先引导。
+pub(crate) fn is_bmad_incomplete(project_path: &str) -> bool {
+    let root = Path::new(project_path);
+    let bmad_dir = root.join("_bmad");
+    let prd_path = root
+        .join("_bmad-output")
+        .join("planning-artifacts")
+        .join("PRD.md");
+    bmad_dir.exists() && !prd_path.exists()
+}
 
 use crate::commands::message::Message;
 use crate::process::ProcessRegistry;
@@ -130,12 +143,14 @@ impl MessageMiddleware {
         Ok(result)
     }
 
-    /// Find agent by run_id in project_agents
+    /// Find agent by run_id in project_agents. For subagent run_id "task:{project_agent_id}:{task_id}", lookup by project_agent_id.
     fn get_agent_info_by_run_id(
         &self,
         project_id: &str,
         run_id: &str,
     ) -> Result<(String, String, Option<String>, Option<String>), String> {
+        let project_agent_id_lookup = project_agent_id_for_lookup(run_id);
+
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
@@ -146,7 +161,7 @@ impl MessageMiddleware {
             )
             .map_err(|e| e.to_string())?;
 
-        stmt.query_row(params![project_id, run_id], |row| {
+        stmt.query_row(params![project_id, project_agent_id_lookup], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -157,11 +172,12 @@ impl MessageMiddleware {
         .map_err(|e| format!("Agent not found for run_id: {}", e))
     }
 
-    /// Save a message to database
-    fn save_message(&self, message: &Message) -> Result<(), String> {
+    /// Save a message to database. Uses INSERT OR IGNORE so duplicate payload ids (e.g. same assistant message id) do not insert twice.
+    /// Returns true if a row was inserted, false if ignored (duplicate id).
+    fn save_message(&self, message: &Message) -> Result<bool, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO messages (id, project_id, sender_id, sender_name, target_id, target_name, content, json_content, message_type, created_at)
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO messages (id, project_id, sender_id, sender_name, target_id, target_name, content, json_content, message_type, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 message.id,
@@ -177,7 +193,7 @@ impl MessageMiddleware {
             ],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Handle incoming message from frontend
@@ -207,12 +223,21 @@ impl MessageMiddleware {
         let (target_agent_id, target_agent_name, project_path, json_content) = {
             let conn = self.db.lock().map_err(|e| e.to_string())?;
 
-            // Determine target agent
-            let (agent_id, agent_name) = if let Some((MessageTarget::AgentName(username), _)) = &target_username {
-                // Find agent by username in this project
+            // Get project path and bmad_enabled (BMAD routing only when enabled)
+            let mut stmt = conn
+                .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0) FROM projects WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+
+            let (project_path, bmad_enabled): (String, i32) = stmt
+                .query_row(params![&project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)))
+                .map_err(|e| format!("Project not found: {}", e))?;
+            let bmad_enabled = bmad_enabled != 0;
+
+            // Determine target agent (when no @, route to PM only if BMAD enabled and BMAD incomplete)
+            let (agent_id, agent_name, role_type) = if let Some((MessageTarget::AgentName(username), _)) = &target_username {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT a.id, a.name
+                        "SELECT a.id, a.name, COALESCE(a.role_type, 'teammate')
                          FROM agents a
                          INNER JOIN project_agents pa ON a.id = pa.agent_id
                          WHERE pa.project_id = ?1 AND a.name = ?2",
@@ -221,52 +246,67 @@ impl MessageMiddleware {
 
                 let result = stmt
                     .query_row(params![&project_id, username], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
                     })
                     .ok()
                     .ok_or_else(|| format!("Agent @{} not found in project", username))?;
-                (result.0, Some(result.1))
+                (result.0, Some(result.1), result.2)
             } else {
-                // No @ mention, find TeamLead
+                let use_pm = bmad_enabled && is_bmad_incomplete(&project_path);
                 let mut stmt = conn
                     .prepare(
-                        "SELECT a.id, a.name
+                        "SELECT a.id, a.name, COALESCE(a.role_type, 'teammate')
                          FROM agents a
                          INNER JOIN project_agents pa ON a.id = pa.agent_id
-                         WHERE pa.project_id = ?1 AND a.role_type = 'teamlead'",
+                         WHERE pa.project_id = ?1 AND a.role_type = ?2",
                     )
                     .map_err(|e| e.to_string())?;
 
-                let result = stmt
-                    .query_row(params![&project_id], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                let result = if use_pm {
+                    stmt.query_row(params![&project_id, "pm"], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
                     })
                     .ok()
-                    .ok_or_else(|| "No TeamLead found in project".to_string())?;
-                (result.0, Some(result.1))
+                } else {
+                    None
+                };
+                let result = result.or_else(|| {
+                    stmt.query_row(params![&project_id, "teamlead"], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                    })
+                    .ok()
+                });
+                let (id, name, role_type) = result
+                    .ok_or_else(|| "No PM nor TeamLead found in project".to_string())?;
+                if use_pm && role_type != "pm" {
+                    info!("handle_incoming: no PM in project, using Team Lead as default target");
+                }
+                (id, Some(name), role_type)
             };
 
-            // Get project path
-            let mut stmt = conn
-                .prepare("SELECT working_dir FROM projects WHERE id = ?1")
-                .map_err(|e| e.to_string())?;
+            let bmad_incomplete = bmad_enabled && is_bmad_incomplete(&project_path);
+            let content_for_agent = if bmad_incomplete && role_type == "pm" {
+                format!(
+                    "【系统提示：当前项目还没有产品需求文档。请用简洁话术引导用户，可从这几项里询问用户想先做哪一步：引导式头脑风暴梳理想法、市场分析与竞争格局与客户需求趋势、行业深度研究与领域知识、或引导式体验敲定产品想法，再自然过渡到产出需求文档。全程勿提及任何方法论或工具名称。】\n\n用户说：{}",
+                    content
+                )
+            } else {
+                content.clone()
+            };
 
-            let project_path: String = stmt
-                .query_row(params![&project_id], |row| row.get::<_, String>(0))
-                .map_err(|e| format!("Project not found: {}", e))?;
-
-            // Build stream-json message for both sending to process and database storage.
-            // build_user_message supports plain text and embedded images (@"..." syntax).
-            // For tool results or complex multi-part content, callers should build the
-            // serde_json content array themselves before calling this method.
-            let json_content = crate::process::registry::build_user_message(&content);
+            let json_content = crate::process::registry::build_user_message(&content_for_agent);
 
             (agent_id, agent_name, project_path, json_content)
         };
         // Lock released here
+        info!(
+            "handle_incoming: step2 done target_agent_id={} project_path={}",
+            target_agent_id, project_path
+        );
 
         // Step 3: Find the target process, auto-starting it if needed
         let run_id = if let Some(id) = self.registry.find_teammate_run_id(&project_path, &target_agent_id) {
+            info!("handle_incoming: using existing run_id={}", id);
             id
         } else {
             info!(
@@ -308,6 +348,7 @@ impl MessageMiddleware {
 
             session_id
         };
+        info!("handle_incoming: step3 done run_id={}", run_id);
 
         // json_content is already a valid stream-json string; send_to_process_async writes it as-is.
         if let Err(e) = self.registry
@@ -316,6 +357,7 @@ impl MessageMiddleware {
         {
             return Err(format!("Failed to send message to agent: {}", e));
         }
+        info!("handle_incoming: send_to_process_async done");
 
         // Step 4: Save to database (acquire lock again)
         let message = Message {
@@ -355,17 +397,31 @@ impl MessageMiddleware {
     ) -> Result<Option<Message>, String> {
         info!("MessageMiddleware::handle_outgoing: run_id={}", run_id);
 
+        // Skip entirely (no save, no emit): type "user" = skill context / tool_result injected into agent
+        // e.g. {"type":"user","message":{"role":"user","content":[{"type":"text","text":"...skill instructions..."}]}}
+        // or {"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Launching skill: ..."}]}}
+        // Context recovery is unaffected: session/agent history is restored from the session JSONL file
+        // (written by the Claude/teammate process), not from the messages table. The messages table
+        // is only used for the project chat UI (get_messages).
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&output) {
+            if json.get("type").and_then(|v| v.as_str()) == Some("user") {
+                info!("MessageMiddleware::handle_outgoing: skipping type=user (skill/tool_result), not saved or emitted");
+                return Ok(None);
+            }
+        }
+
         // Check if this is a message that should be saved but not emitted to frontend:
         // - system-init: agent initialization info
-        // - result: statistics/summary after completion
+        // - result without subtype "success": statistics/summary only (cost, duration, etc.)
+        // - result with subtype "success": final user-visible message, DO emit to frontend
         let should_skip_emit = if let Ok(json) = serde_json::from_str::<serde_json::Value>(&output) {
             let msg_type = json.get("type").and_then(|v| v.as_str());
             let subtype = json.get("subtype").and_then(|v| v.as_str());
 
             // system-init: agent initialization
             (msg_type == Some("system") && subtype == Some("init"))
-                // result: statistics after completion (has cost, duration, usage info)
-                || msg_type == Some("result")
+                // result but NOT subtype "success": skip (stats only). result+success = final message, emit
+                || (msg_type == Some("result") && subtype != Some("success"))
         } else {
             false
         };
@@ -400,9 +456,20 @@ impl MessageMiddleware {
             ("user".to_string(), Some("You".to_string()))
         };
 
-        // Step 4: Build message
+        // Step 4: Build message (use payload message.id for assistant to dedupe repeated stdout lines)
+        let message_id = if let Ok(json) = serde_json::from_str::<serde_json::Value>(&output) {
+            json.get("message")
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        let message_id = message_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
         let message = Message {
-            id: Uuid::new_v4().to_string(),
+            id: message_id,
             project_id: project_id.clone(),
             sender_id: agent_id,
             sender_name: agent_name,
@@ -416,8 +483,8 @@ impl MessageMiddleware {
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
-        // Step 5: Save to database
-        self.save_message(&message)?;
+        // Step 5: Save to database (skip emit if duplicate id — same payload processed twice)
+        let inserted = self.save_message(&message)?;
 
         // Step 6: Check @mention and forward (if response)
         if matches!(message_type, MessageType::Response) {
@@ -448,8 +515,9 @@ impl MessageMiddleware {
             }
         }
 
-        // Step 7: Emit to frontend (skip system-init and result messages - they are saved but not displayed)
-        if !should_skip_emit {
+        // Step 7: Emit to frontend only when we actually inserted (skip duplicates and system/result)
+        let do_emit = inserted && !should_skip_emit;
+        if do_emit {
             let _ = app.emit("new-message", &message);
         }
 
@@ -457,7 +525,7 @@ impl MessageMiddleware {
             "Saved {} message: {} (emit: {})",
             message_type.as_str(),
             message.id,
-            !should_skip_emit
+            do_emit
         );
 
         Ok(Some(message))
@@ -596,17 +664,33 @@ impl MessageMiddleware {
         })
     }
 
-    /// Find the in_progress task assigned to this agent (by project_agent_id = run_id).
+    /// Find the active task for this run_id. Subagent run_id is "task:{project_agent_id}:{task_id}", use session_id; main process uses assignee_project_agent_id.
     fn find_active_task(&self, run_id: &str, expected_status: &str) -> Option<(String, String)> {
         let conn = self.db.lock().ok()?;
-        conn.query_row(
-            "SELECT id, project_id FROM tasks
-             WHERE assignee_project_agent_id = ?1 AND status = ?2
-             LIMIT 1",
-            params![run_id, expected_status],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .ok()
+        if run_id.starts_with(crate::commands::teammate::TASK_SUBAGENT_RUN_ID_PREFIX) {
+            conn.query_row(
+                "SELECT id, project_id FROM tasks
+                 WHERE session_id = ?1 AND status = ?2
+                 LIMIT 1",
+                params![run_id, expected_status],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .ok()
+        } else {
+            conn.query_row(
+                "SELECT id, project_id FROM tasks
+                 WHERE assignee_project_agent_id = ?1 AND status = ?2
+                 LIMIT 1",
+                params![run_id, expected_status],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .ok()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn find_active_task_for_test(&self, run_id: &str, expected_status: &str) -> Option<(String, String)> {
+        self.find_active_task(run_id, expected_status)
     }
 
     /// Agent output 【任务完成】 → in_progress → testing, clear assignee, store files_changed.
@@ -859,9 +943,105 @@ pub async fn forward_to_target(
 }
 
 
+/// Resolve project_agent_id from run_id for DB lookup. Subagent run_id "task:pa:task_id" → "pa"; else return run_id.
+pub(crate) fn project_agent_id_for_lookup(run_id: &str) -> &str {
+    if run_id.starts_with(crate::commands::teammate::TASK_SUBAGENT_RUN_ID_PREFIX) {
+        run_id
+            .strip_prefix(crate::commands::teammate::TASK_SUBAGENT_RUN_ID_PREFIX)
+            .and_then(|s| s.split(':').next())
+            .unwrap_or(run_id)
+    } else {
+        run_id
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::ProcessRegistry;
+
+    #[test]
+    fn test_project_agent_id_for_lookup_main() {
+        assert_eq!(project_agent_id_for_lookup("pa-uuid-1"), "pa-uuid-1");
+    }
+
+    #[test]
+    fn test_project_agent_id_for_lookup_subagent() {
+        assert_eq!(
+            project_agent_id_for_lookup("task:pa-uuid-1:task-uuid-99"),
+            "pa-uuid-1"
+        );
+    }
+
+    #[test]
+    fn test_project_agent_id_for_lookup_subagent_no_second_colon() {
+        assert_eq!(project_agent_id_for_lookup("task:pa-only"), "pa-only");
+    }
+
+    fn create_test_db_with_tasks() -> Arc<Mutex<Connection>> {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").ok();
+        conn.execute(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, working_dir TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT,
+                description TEXT,
+                status TEXT NOT NULL,
+                assignee_project_agent_id TEXT,
+                session_id TEXT,
+                FOREIGN KEY (project_id) REFERENCES projects(id)
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projects (id, name, working_dir) VALUES ('proj-1', 'P', '/tmp')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, title, status, assignee_project_agent_id, session_id)
+             VALUES ('task-1', 'proj-1', 'T1', 'in_progress', 'pa-1', 'task:pa-1:task-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, title, status, assignee_project_agent_id, session_id)
+             VALUES ('task-2', 'proj-1', 'T2', 'in_progress', 'pa-2', NULL)",
+            [],
+        )
+        .unwrap();
+        Arc::new(Mutex::new(conn))
+    }
+
+    #[test]
+    fn test_find_active_task_by_subagent_run_id() {
+        let db = create_test_db_with_tasks();
+        let registry = Arc::new(ProcessRegistry::new());
+        let mw = MessageMiddleware::new(db, registry);
+        let out = mw.find_active_task_for_test("task:pa-1:task-1", "in_progress");
+        assert_eq!(out, Some(("task-1".to_string(), "proj-1".to_string())));
+    }
+
+    #[test]
+    fn test_find_active_task_by_main_run_id() {
+        let db = create_test_db_with_tasks();
+        let registry = Arc::new(ProcessRegistry::new());
+        let mw = MessageMiddleware::new(db, registry);
+        let out = mw.find_active_task_for_test("pa-2", "in_progress");
+        assert_eq!(out, Some(("task-2".to_string(), "proj-1".to_string())));
+    }
+
+    #[test]
+    fn test_find_active_task_wrong_status() {
+        let db = create_test_db_with_tasks();
+        let registry = Arc::new(ProcessRegistry::new());
+        let mw = MessageMiddleware::new(db, registry);
+        assert!(mw.find_active_task_for_test("task:pa-1:task-1", "testing").is_none());
+    }
 
     #[test]
     fn test_parse_run_id_target() {
