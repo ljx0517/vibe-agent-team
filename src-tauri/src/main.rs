@@ -58,6 +58,7 @@ use commands::tasks::{
     confirm_task, interrupt_task, move_task, complete_testing, trigger_parse_tasks,
     batch_confirm_tasks, assign_task,
 };
+use commands::gsd::{list_gsd_plans, gsd_execute_phase};
 use process::ProcessRegistryState;
 use std::sync::Mutex;
 use tauri::{Manager, Listener};
@@ -374,6 +375,8 @@ fn main() {
             trigger_parse_tasks,
             batch_confirm_tasks,
             assign_task,
+            list_gsd_plans,
+            gsd_execute_phase,
             // Name Generator
             commands::name_generator::cmd_random_english_name,
             commands::name_generator::cmd_get_random_color,

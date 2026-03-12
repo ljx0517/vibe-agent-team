@@ -1,8 +1,54 @@
 # CHANGELOG
 
-## [Unreleased] - 2026-03-09
+## [Unreleased] - 2026-03-12
 
 ### Author: Jaxon
+
+### ✨ 项目聊天中通过自然语言或 GSD 引导触发 /gsd:new-project
+
+- **需求**：在项目聊天窗口里通过自然语言或一键入口触发「执行 /gsd:new-project」的引导，而不必记住命令。
+- **实现**：
+  - **后端 message_middleware**：新增 `is_gsd_incomplete(project_path)`（.planning 存在但缺 PROJECT.md 或 ROADMAP.md）；新增 `wants_gsd_new_project(content)`，识别显式 `/gsd:new-project` 或自然语言（如「新建项目」「初始化新项目」「gsd 流程」「想用 gsd 立项」等）。当项目 `gsd_enabled` 且（GSD 未完成或用户表达想跑 new-project）时，向发往 PM/Team Lead 的消息注入系统提示：建议用户在 Cursor 的 Composer/Chat 中执行 `/gsd:new-project`。
+  - **路由**：无 @ 时，若 GSD 未完成（与 BMAD 对称）优先路由到 PM，由 PM 给出 /gsd:new-project 建议。`message.rs` 的 `send_message` 与 `message_middleware` 均读取 `gsd_enabled` 并据此做 PM 路由与提示注入。
+  - **前端 ProjectChatView**：在「BMAD 引导」旁新增「GSD 引导」按钮（Sparkles 图标、琥珀色），点击发送「请按 GSD 流程帮我初始化新项目，下一步该执行什么命令？」，走上述路由与提示，PM/Team Lead 会回复建议执行 `/gsd:new-project`。
+  - **Skill 实现（更易维护）**：新增 **gsd-new-project-guide** skill 模板（`templates/gsd-new-project-guide/SKILL.md`），创建项目且勾选「启用 GSD 流程」时自动安装到 `项目/.claude/skills/gsd-new-project-guide/`。中间件注入的提示改为「请参考并遵循已安装的 skill gsd-new-project-guide 回复」，PM/Team Lead 按 skill 内说明统一给出「在 Cursor 中执行 /gsd:new-project」的引导；话术与示例集中在 skill 文件中，后续只需改 skill 即可，无需改 Rust。
+- **使用方式**：① 点击「GSD 引导」；② 或输入「我想新建项目」「帮我初始化 GSD」「/gsd:new-project」等，系统会引导到 PM 并给出在 Cursor 中执行该命令的说明。
+
+### ✨ Teammate 配置仓库与分支时自动 clone 代码
+
+- **需求**：为项目配置 teammate（agent）时支持填写仓库地址与分支；若多个成员使用同一仓库，clone 到项目 working_dir 下需保证目录名唯一。
+- **实现**：
+  - **project_agents 表**：新增 `work_dir` 字段（TEXT，可选）；配置了 git_repo + git_branch 时自动 clone 到 `working_dir / "{branch}@{agent_name}"` 并写入 `work_dir`。
+  - **agents.rs**：`sanitize_for_dir_name`、`compute_agent_work_dir_name(branch, agent_name)` 生成合法目录名（替换 `/`、空格等）；`clone_repo_for_agent(url, branch, dest_path)` 调用 `git clone -b branch url path`（目录已存在且为 git 仓库则跳过）；`get_project_path_for_project_agent(conn, project_id, project_agent_id)` 返回 `COALESCE(pa.work_dir, p.working_dir)`。
+  - **add_agent_to_project**：插入 project_agents 后，若 git_repo 与 git_branch 均非空，则取项目 working_dir、计算子目录名、执行 clone、更新 `work_dir`；克隆失败则返回错误。
+  - **路径解析**：启动 teammate 或分配任务时使用「该成员的工作目录」：`message.rs`、`message_middleware.rs` 中获取 target 的 project_agent_id 后调用 `get_project_path_for_project_agent`；`task_scheduler.rs`、`gsd.rs` 在分配任务时按 assignee 的 project_agent_id 解析 project_path。
+  - **list_project_agents**：返回的 Agent 增加 `work_dir` 字段，便于前端展示成员专属代码目录。
+- **说明**：同一仓库多分支或多成员时，目录名为 `branch@agent_name` 形式，保证唯一且可读。
+
+### ✨ 项目内成员人名唯一性保证
+
+- **需求**：同一项目内成员名称（agent name）不可重复，保证 @提及 路由唯一、避免歧义。
+- **实现**：
+  - **agents.rs**：新增 `is_agent_name_unique_in_project(conn, project_id, agent_name, exclude_agent_id)`，按 `project_agents` + `agents` 查询项目内是否已有同名成员（可选排除某 agent_id，用于改名场景）。
+  - **add_agent_to_project**：添加成员前校验该成员名字在项目内唯一，否则返回错误文案「项目内已存在名为「xxx」的成员，请使用其他名字或先修改已有成员名称。」
+  - **update_agent**：修改 agent 名称时，对该 agent 所属的每个项目做唯一性校验（排除自身），若某项目内已有同名成员则返回错误。
+  - **创建项目保存成员**（storage.rs）：保存每个成员前校验项目内无重名，重名则跳过并打 log；链接已有 teamlead/PM 时同样校验，重名则跳过并打 warn。
+- **说明**：未在数据库层加 UNIQUE 约束（name 在 agents 表，项目维度在 project_agents，需应用层或冗余字段）；当前以应用层校验保证唯一。
+
+### ✨ 创建项目时可勾选「启用 GSD 流程」并自动安装 GSD
+
+- **后端**：`projects` 表新增 `gsd_enabled` 字段（与 `bmad_enabled` 并列）；`CreateProjectInput` 增加 `gsd_enabled: Option<bool>`，默认 `false`。创建项目后台任务中，在 BMAD 安装步骤之后若 `gsd_enabled == true`，在 workspace 下执行 `npx get-shit-done-cc@latest --claude --local` 自动安装 GSD；安装失败不阻塞项目创建，仅打日志并向前端 progress 提示可稍后手动安装。
+- **前端**：创建项目弹窗中与「启用 BMAD 流程」并列增加「启用 GSD 流程」勾选项；进度条增加 `installing_gsd` 步骤展示。
+
+### ✨ GSD 集成实现（任务源为 GSD 文件 + 最小运行时分配表）
+
+- **数据库**：`agents.rs` 新增表 `gsd_assignments`（project_id, plan_id, phase_dir, wave, status, assignee_*, session_id, touches_files），用于 GSD 计划的分配与执行状态；迁移：若表已存在则 ALTER 增加 `touches_files`。
+- **GSD 模块**：新增 `commands/gsd.rs`：从项目 `.planning/phases` 扫描 `*-PLAN.md`、解析 frontmatter（wave、files_modified）与 `<objective>`，判断是否有 `*-SUMMARY.md`；提供 `read_plans_from_project`、`build_gsd_plan_task_message`、`has_file_conflict_gsd`、`try_assign_one_gsd_plan`。
+- **Tauri 命令**：`list_gsd_plans(project_id)` 返回 GSD 计划列表并与 `gsd_assignments` 合并状态；`gsd_execute_phase(project_id, phase_number)` 将指定阶段中未完成（无 SUMMARY）的 wave 1 计划插入为 `open`，供调度器分配。
+- **调度器**：`task_scheduler::try_auto_assign_tasks` 在原有 tasks 分配后，调用 `gsd::try_assign_one_gsd_plan`：从 `gsd_assignments` 取一条 `open`，按 `files_modified` 推断 role_type、检查文件冲突，选空闲 teammate，`start_task_subagent` 并发送 GSD 执行说明，更新为 `in_progress` 并写入 `touches_files`。
+- **Teammate 退出**：`teammate.rs` 进程退出监控中，若 `session_id` 包含 `:gsd:`，则按 `gsd_assignments.session_id` 更新该条为 `testing`（正常退出）或 `open`（异常），清空 assignee/session_id，并 emit `gsd-assignment:{project_id}`。
+- **main.rs**：注册 `list_gsd_plans`、`gsd_execute_phase` 到 invoke_handler。
+- **前端**：`src/lib/api.ts` 新增类型 `GsdPlanInfo`、`GsdPlanWithAssignment`、`GsdExecutePhaseResult`、`GsdAssignmentPayload`，以及方法 `listGsdPlans(projectId)`、`gsdExecutePhase(projectId, phaseNumber)`；新增文档 **docs/gsd-frontend-usage.md**，说明前端调用方式与监听 `gsd-assignment:{projectId}` 的示例及在 TaskBoard/项目视图中的集成建议。
 
 ### 📋 tasks 表与 GSD plan 互通性分析
 
