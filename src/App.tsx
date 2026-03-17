@@ -29,6 +29,7 @@ import { TabContent } from "@/components/TabContent";
 import { useTabState } from "@/hooks/useTabState";
 import { useAppLifecycle, useTrackEvent } from "@/hooks";
 import { StartupIntro } from "@/components/StartupIntro";
+import { useGsdSessionResume } from "@/components/GsdSessionResumeDialog";
 
 type View =
   | "welcome"
@@ -71,6 +72,26 @@ function AppContent() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [dbProjects, setDbProjects] = useState<DbProject[]>([]);
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+
+  // GSD 会话恢复
+  const {
+    ResumeDialog: GsdResumeDialog,
+  } = useGsdSessionResume((session) => {
+    // 恢复 GSD 会话：切换到对应项目
+    console.log('[GSD Resume] Restoring session:', session);
+    // 找到对应的项目并选中
+    const project = dbProjects.find(p => p.project_id === session.project_id);
+    if (project) {
+      // 构造兼容的类型
+      const projectForSelection: Project = {
+        id: project.project_id,
+        path: project.workspace_path,
+        sessions: [],
+        created_at: Date.now(),
+      };
+      setSelectedProject(projectForSelection);
+    }
+  });
   const [sessions, setSessions] = useState<Session[]>([]);
   const [editingClaudeFile, setEditingClaudeFile] = useState<ClaudeMdFile | null>(null);
   const [loading, setLoading] = useState(true);
@@ -583,6 +604,9 @@ function AppContent() {
       
       {/* NFO Credits Modal */}
       {showNFO && <NFOCredits onClose={() => setShowNFO(false)} />}
+
+      {/* GSD 会话恢复对话框 */}
+      <GsdResumeDialog />
       
       
       {/* Claude Binary Dialog */}

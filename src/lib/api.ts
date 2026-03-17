@@ -149,6 +149,7 @@ export interface Task {
   assigned_at?: string;
   started_execution_at?: string;
   completed_at?: string;
+  wave?: number;
   sort_order: number;
   created_at: string;
   updated_at: string;
@@ -201,6 +202,19 @@ export interface GsdAssignmentPayload {
   assignee_agent_name?: string;
   session_id?: string | null;
   status: string;
+}
+
+/** 未完成的 GSD 会话信息（用于 App 启动时恢复） */
+export interface UnfinishedGsdSession {
+  project_id: string;
+  project_name: string;
+  project_path: string;
+  plan_id: string;
+  phase_dir: string;
+  status: string;  // in_progress, testing
+  session_id?: string;
+  assignee_agent_name?: string;
+  objective: string;
 }
 
 // ── End Task Kanban Board Types ──────────────────────────────────────────────
@@ -569,8 +583,127 @@ export interface Message {
   target_name?: string;
   content: string;
   json_content?: string; // raw json from Claude
-  message_type: string; // "user", "thinking", "response"
+  message_type: string; // "user", "thinking", "response", "synthesis"
   created_at: string;
+}
+
+// ── Claude Content Blocks Types ─────────────────────────────────────────────
+
+/** Claude API 返回的 content block 类型 */
+export type ClaudeContentBlockType = 'text' | 'tool_use' | 'tool_result' | 'thinking' | 'image_url';
+
+/** Claude text content block */
+export interface ClaudeTextBlock {
+  type: 'text';
+  text: string;
+}
+
+/** Claude tool_use content block (function call request) */
+export interface ClaudeToolUseBlock {
+  type: 'tool_use';
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** Claude tool_result content block (function call result) */
+export interface ClaudeToolResultBlock {
+  type: 'tool_result';
+  tool_use_id: string;
+  content?: string;
+  is_error?: boolean;
+}
+
+/** Claude thinking content block (reasoning) */
+export interface ClaudeThinkingBlock {
+  type: 'thinking';
+  thinking: string;
+}
+
+/** Claude image_url content block */
+export interface ClaudeImageUrlBlock {
+  type: 'image_url';
+  image_url: {
+    url: string;
+  };
+}
+
+/** Union of all Claude content block types */
+export type ClaudeContentBlock =
+  | ClaudeTextBlock
+  | ClaudeToolUseBlock
+  | ClaudeToolResultBlock
+  | ClaudeThinkingBlock
+  | ClaudeImageUrlBlock;
+
+/** 解析 json_content 为 content blocks 数组 */
+export function parseClaudeContent(jsonContent: string | undefined): ClaudeContentBlock[] {
+  if (!jsonContent) return [];
+
+  try {
+    const parsed = JSON.parse(jsonContent);
+
+    // Skip request types: user messages sent to agent, system hooks, etc.
+    // These are not agent responses and should use fallbackContent instead
+    const msgType = parsed.type;
+    if (msgType === 'user' || msgType === 'system') {
+      return [];
+    }
+
+    // Handle result type: extract the "result" field as text content
+    // This is the final response after agent completes a task
+    if (msgType === 'result' && parsed.result) {
+      return [{ type: 'text', text: parsed.result }];
+    }
+
+    // Handle array of blocks (standard Claude API response)
+    if (Array.isArray(parsed)) {
+      return parsed as ClaudeContentBlock[];
+    }
+
+    // Handle Claude API response format: { message: { content: [...] } }
+    if (parsed.message && parsed.message.content && Array.isArray(parsed.message.content)) {
+      return parsed.message.content as ClaudeContentBlock[];
+    }
+
+    // Handle wrapped format { "content": [...] }
+    if (parsed.content && Array.isArray(parsed.content)) {
+      return parsed.content as ClaudeContentBlock[];
+    }
+
+    // Handle single text block (fallback)
+    if (typeof parsed === 'string') {
+      return [{ type: 'text', text: parsed }];
+    }
+
+    // Handle object with type field (but skip non-response types)
+    if (parsed.type) {
+      return [parsed as ClaudeContentBlock];
+    }
+
+    return [];
+  } catch {
+    // If parsing fails, return empty array so fallbackContent is used
+    return [];
+  }
+}
+
+/** 从 content blocks 中提取纯文本 */
+export function extractTextFromBlocks(blocks: ClaudeContentBlock[]): string {
+  return blocks
+    .filter((b): b is ClaudeTextBlock => b.type === 'text')
+    .map(b => b.text)
+    .join('\n');
+}
+
+/** 检查 blocks 是否包含工具调用 */
+export function hasToolUse(blocks: ClaudeContentBlock[]): boolean {
+  return blocks.some(b => b.type === 'tool_use');
+}
+
+/** 获取所有工具调用 */
+export function getToolUses(blocks: ClaudeContentBlock[]): ClaudeToolUseBlock[] {
+  return blocks.filter((b): b is ClaudeToolUseBlock => b.type === 'tool_use');
 }
 
 /**
@@ -2502,6 +2635,16 @@ export const api = {
   /** Enqueue a phase for execution: insert open assignments for wave-1 plans without SUMMARY. */
   async gsdExecutePhase(projectId: string, phaseNumber: string): Promise<GsdExecutePhaseResult> {
     return apiCall<GsdExecutePhaseResult>("gsd_execute_phase", { projectId, phaseNumber });
+  },
+
+  /** 获取所有未完成的 GSD 会话（用于 App 启动时恢复） */
+  async getUnfinishedGsdSessions(): Promise<UnfinishedGsdSession[]> {
+    return apiCall<UnfinishedGsdSession[]>("get_unfinished_gsd_sessions", {});
+  },
+
+  /** 清除 GSD 任务状态（用于恢复时重置） */
+  async clearGsdSession(projectId: string, planId: string): Promise<void> {
+    return apiCall<void>("clear_gsd_session", { projectId, planId });
   },
 
 };
