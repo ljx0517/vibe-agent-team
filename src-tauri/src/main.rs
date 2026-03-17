@@ -58,7 +58,22 @@ use commands::tasks::{
     confirm_task, interrupt_task, move_task, complete_testing, trigger_parse_tasks,
     batch_confirm_tasks, assign_task,
 };
-use commands::gsd::{list_gsd_plans, gsd_execute_phase};
+use commands::gsd::{list_gsd_plans, gsd_execute_phase, get_unfinished_gsd_sessions, clear_gsd_session};
+use commands::gsd_evaluation::{
+    start_gsd_evaluation, get_gsd_evaluation, get_latest_gsd_evaluation,
+    add_gsd_evaluation_review, get_gsd_evaluation_reviews,
+    finalize_gsd_evaluation, generate_gsd_evaluation_broadcast,
+    generate_teamlead_evaluation_request, has_pending_gsd_evaluation,
+    get_gsd_evaluation_summary, start_gsd_discussion,
+    generate_gsd_discussion_broadcast,
+};
+use commands::requirements::{
+    create_requirement_state, get_requirement_state, update_requirement_state,
+    trigger_gsd_for_requirement, add_requirement_review, get_requirement_reviews,
+    start_requirement_review, get_current_review_round,
+    generate_review_broadcast_content, finalize_requirements, trigger_gsd_after_finalized,
+    check_gsd_ready,
+};
 use process::ProcessRegistryState;
 use std::sync::Mutex;
 use tauri::{Manager, Listener};
@@ -377,6 +392,34 @@ fn main() {
             assign_task,
             list_gsd_plans,
             gsd_execute_phase,
+            get_unfinished_gsd_sessions,
+            clear_gsd_session,
+            // GSD Evaluation
+            start_gsd_evaluation,
+            get_gsd_evaluation,
+            get_latest_gsd_evaluation,
+            add_gsd_evaluation_review,
+            get_gsd_evaluation_reviews,
+            finalize_gsd_evaluation,
+            generate_gsd_evaluation_broadcast,
+            generate_teamlead_evaluation_request,
+            has_pending_gsd_evaluation,
+            get_gsd_evaluation_summary,
+            start_gsd_discussion,
+            generate_gsd_discussion_broadcast,
+            // Requirements Management
+            create_requirement_state,
+            get_requirement_state,
+            update_requirement_state,
+            trigger_gsd_for_requirement,
+            add_requirement_review,
+            get_requirement_reviews,
+            start_requirement_review,
+            get_current_review_round,
+            generate_review_broadcast_content,
+            finalize_requirements,
+            trigger_gsd_after_finalized,
+            check_gsd_ready,
             // Name Generator
             commands::name_generator::cmd_random_english_name,
             commands::name_generator::cmd_get_random_color,
