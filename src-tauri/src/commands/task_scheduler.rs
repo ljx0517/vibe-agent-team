@@ -18,6 +18,7 @@ struct TaskRow {
     assignee_project_agent_id: Option<String>,
     qa_fail_count: i32,
     qa_notes: Option<String>,
+    wave: Option<i32>,
 }
 
 struct AgentRow {
@@ -184,8 +185,26 @@ pub(crate) async fn try_auto_assign_tasks(
     };
 
     // -----------------------------------------------------------------------
-    // Phase 1: open tasks → matching-role dev agents
+    // Phase 1: open tasks → matching-role dev agents (wave-aware)
     // -----------------------------------------------------------------------
+
+    // Wave scheduling: only assign tasks from the lowest incomplete wave.
+    // Tasks without a wave (NULL) are always eligible.
+    let current_wave: Option<i32> = {
+        let conn = match db.lock() {
+            Ok(c) => c,
+            Err(e) => {
+                error!("task_scheduler: db lock error (wave check): {}", e);
+                return;
+            }
+        };
+        conn.query_row(
+            "SELECT MIN(wave) FROM tasks
+             WHERE project_id = ?1 AND status IN ('open', 'in_progress') AND wave IS NOT NULL",
+            params![&project_id],
+            |row| row.get::<_, Option<i32>>(0),
+        ).unwrap_or(None)
+    };
 
     let open_tasks: Vec<TaskRow> = {
         let conn = match db.lock() {
@@ -195,12 +214,19 @@ pub(crate) async fn try_auto_assign_tasks(
                 return;
             }
         };
-        let mut stmt = match conn.prepare(
-            "SELECT id, title, description, role_type, assignee_project_agent_id, qa_fail_count, qa_notes
-             FROM tasks
-             WHERE project_id = ?1 AND status = 'open'
-             ORDER BY sort_order ASC, created_at DESC",
-        ) {
+        // Only select tasks that are either wave-less (NULL) or belong to the current wave
+        let sql = match current_wave {
+            Some(w) => format!(
+                "SELECT id, title, description, role_type, assignee_project_agent_id, qa_fail_count, qa_notes, wave
+                 FROM tasks
+                 WHERE project_id = ?1 AND status = 'open' AND (wave IS NULL OR wave = {})
+                 ORDER BY wave ASC NULLS FIRST, sort_order ASC, created_at DESC", w),
+            None => "SELECT id, title, description, role_type, assignee_project_agent_id, qa_fail_count, qa_notes, wave
+                 FROM tasks
+                 WHERE project_id = ?1 AND status = 'open'
+                 ORDER BY wave ASC NULLS FIRST, sort_order ASC, created_at DESC".to_string(),
+        };
+        let mut stmt = match conn.prepare(&sql) {
             Ok(s) => s,
             Err(e) => {
                 error!("task_scheduler: prepare error (open tasks): {}", e);
@@ -216,6 +242,7 @@ pub(crate) async fn try_auto_assign_tasks(
                 assignee_project_agent_id: row.get(4)?,
                 qa_fail_count: row.get(5)?,
                 qa_notes: row.get(6)?,
+                wave: row.get(7)?,
             })
         }) {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
@@ -451,7 +478,7 @@ pub(crate) async fn try_auto_assign_tasks(
             }
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, title, description, role_type, assignee_project_agent_id, qa_fail_count, qa_notes
+            "SELECT id, title, description, role_type, assignee_project_agent_id, qa_fail_count, qa_notes, wave
              FROM tasks
              WHERE project_id = ?1
                AND status = 'testing'
@@ -473,6 +500,7 @@ pub(crate) async fn try_auto_assign_tasks(
                 assignee_project_agent_id: row.get(4)?,
                 qa_fail_count: row.get(5)?,
                 qa_notes: row.get(6)?,
+                wave: row.get(7)?,
             })
         }) {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),

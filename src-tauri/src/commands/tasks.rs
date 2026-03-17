@@ -13,7 +13,7 @@ const TASK_SELECT_COLS: &str =
      assignee_agent_icon, session_id, last_checkpoint_id, parent_task_id,
      source_message_id, crash_count, qa_crash_count, qa_fail_count, qa_notes,
      touches_files,
-     assigned_at, started_execution_at, completed_at, sort_order,
+     assigned_at, started_execution_at, completed_at, wave, sort_order,
      created_at, updated_at";
 
 fn task_from_row(row: &rusqlite::Row) -> rusqlite::Result<Task> {
@@ -41,9 +41,10 @@ fn task_from_row(row: &rusqlite::Row) -> rusqlite::Result<Task> {
         assigned_at: row.get(20)?,
         started_execution_at: row.get(21)?,
         completed_at: row.get(22)?,
-        sort_order: row.get(23)?,
-        created_at: row.get(24)?,
-        updated_at: row.get(25)?,
+        wave: row.get(23)?,
+        sort_order: row.get(24)?,
+        created_at: row.get(25)?,
+        updated_at: row.get(26)?,
     })
 }
 
@@ -145,6 +146,7 @@ pub async fn create_task(
     role_type: Option<String>,
     task_type: Option<String>,
     parent_task_id: Option<String>,
+    wave: Option<i32>,
     db: State<'_, AgentDb>,
     app: AppHandle,
 ) -> Result<Task, String> {
@@ -154,9 +156,9 @@ pub async fn create_task(
     let task = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO tasks (id, project_id, title, description, status, task_type, role_type, parent_task_id)
-             VALUES (?1, ?2, ?3, ?4, 'draft', ?5, ?6, ?7)",
-            params![&id, &project_id, &title, &description, &task_type_val, &role_type, &parent_task_id],
+            "INSERT INTO tasks (id, project_id, title, description, status, task_type, role_type, parent_task_id, wave)
+             VALUES (?1, ?2, ?3, ?4, 'draft', ?5, ?6, ?7, ?8)",
+            params![&id, &project_id, &title, &description, &task_type_val, &role_type, &parent_task_id, &wave],
         )
         .map_err(|e| e.to_string())?;
         read_task(&conn, &id)?

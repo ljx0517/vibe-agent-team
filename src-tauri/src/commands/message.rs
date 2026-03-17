@@ -26,11 +26,58 @@ pub struct Message {
     pub created_at: String,
 }
 
-/// Parse @username from content and return the username if found
+/// Parse all @[project_agent_id] from content; supports multiple @mentions like "@[uuid1] @[uuid2]".
+fn parse_all_target_project_agent_ids(content: &str) -> Vec<String> {
+    let re = Regex::new(r"@\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\](?:[^\s@]*)?");
+    match re {
+        Ok(re) => re.captures_iter(content)
+            .filter_map(|caps| caps.get(1))
+            .map(|m| m.as_str().to_string())
+            .collect(),
+        Err(_) => vec![],
+    }
+}
+
+/// Parse single @[project_agent_id] from content (for backward compatibility).
+fn parse_target_project_agent_id(content: &str) -> Option<String> {
+    parse_all_target_project_agent_ids(content).into_iter().next()
+}
+
+/// Parse all @username from content (supports multiple @mentions like "@A @B").
+fn parse_all_target_usernames(content: &str) -> Vec<String> {
+    // If there are @[project_agent_id] patterns, don't parse plain usernames
+    if !parse_all_target_project_agent_ids(content).is_empty() {
+        return vec![];
+    }
+    let re = Regex::new(r"@(\w+)");
+    match re {
+        Ok(re) => re.captures_iter(content)
+            .filter_map(|caps| caps.get(1))
+            .map(|m| m.as_str().to_string())
+            .collect(),
+        Err(_) => vec![],
+    }
+}
+
+/// Parse single @username from content (for backward compatibility).
 fn parse_target_username(content: &str) -> Option<String> {
-    // Match @username pattern (alphanumeric and underscore)
-    let re = Regex::new(r"@(\w+)").ok()?;
-    re.captures(content).map(|caps| caps.get(1).unwrap().as_str().to_string())
+    parse_all_target_usernames(content).into_iter().next()
+}
+
+/// Resolve agent_id from project_agents by project_agent_id
+fn get_agent_id_by_project_agent_id(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    project_agent_id: &str,
+) -> Result<String, String> {
+    let agent_id: String = conn
+        .query_row(
+            "SELECT agent_id FROM project_agents WHERE id = ?1 AND project_id = ?2",
+            params![project_agent_id, project_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Project agent {} not found: {}", project_agent_id, e))?;
+    Ok(agent_id)
 }
 
 /// Find agent by name in a specific project
@@ -211,47 +258,104 @@ pub async fn send_message(
         project_id, sender, content
     );
 
-    // First, determine target agent and try to start it if not running
-    let (target_agent_id, project_path) = {
+    // Determine target: single agent, multiple agents, or broadcast to all
+    // Priority: 1) Multiple @[project_agent_id] 2) Multiple @username 3) Single @ 4) No @ (broadcast)
+    let (target_agent_id, project_path, is_broadcast, multi_agents) = {
         info!("send_message: acquiring db lock for target resolution");
         let conn = db.0.lock().map_err(|e| e.to_string())?;
 
-        let target_username = parse_target_username(&content);
         let (path, bmad_enabled, gsd_enabled) = get_project_path_bmad_gsd(&conn, &project_id)?;
         info!("send_message: project_path={}, bmad_enabled={}, gsd_enabled={}", path, bmad_enabled, gsd_enabled);
 
-        let agent_id = if let Some(username) = target_username {
-            let result = find_agent_by_name(&conn, &project_id, &username)
-                .map_err(|e| format!("Failed to find agent: {}", e))?
-                .ok_or_else(|| format!("Agent @{} not found in project", username))?;
-            result.0
+        // Check for multiple @[project_agent_id] mentions first
+        let project_agent_ids = parse_all_target_project_agent_ids(&content);
+        if !project_agent_ids.is_empty() {
+            // Multiple @[project_agent_id] mentions
+            info!("send_message: routing to {} agents by project_agent_id", project_agent_ids.len());
+            let mut agents = Vec::new();
+            for project_agent_id in &project_agent_ids {
+                match get_agent_id_by_project_agent_id(&conn, &project_id, project_agent_id) {
+                    Ok(agent_id) => {
+                        info!("send_message: target_agent_id={}", agent_id);
+                        agents.push((agent_id, project_agent_id.clone()));
+                    }
+                    Err(e) => {
+                        info!("send_message: skip invalid project_agent_id {}: {}", project_agent_id, e);
+                    }
+                }
+            }
+            if agents.is_empty() {
+                return Err("No valid agents found for the specified @mentions".to_string());
+            }
+            let first_agent_id = agents[0].0.clone();
+            (first_agent_id, path, false, Some(agents))
         } else {
-            // No @: when BMAD incomplete or GSD incomplete route to PM, else Team Lead
-            let bmad_incomplete = bmad_enabled && crate::commands::message_middleware::is_bmad_incomplete(&path);
-            let gsd_incomplete = gsd_enabled && crate::commands::message_middleware::is_gsd_incomplete(&path);
-            let use_pm = bmad_incomplete || gsd_incomplete;
-            info!("send_message: no @, bmad_incomplete={}, gsd_incomplete={}, use_pm={}", bmad_incomplete, gsd_incomplete, use_pm);
-            if use_pm {
-                match find_pm(&conn, &project_id).map_err(|e| format!("Failed to find PM: {}", e))? {
-                    Some((id, _)) => id,
-                    None => {
-                        info!("send_message: no PM in project, falling back to Team Lead");
+            let usernames = parse_all_target_usernames(&content);
+            if usernames.len() > 1 {
+                // Multiple @username mentions
+                info!("send_message: routing to {} agents by username", usernames.len());
+                let mut agents = Vec::new();
+                for username in &usernames {
+                    match find_agent_by_name(&conn, &project_id, username) {
+                        Ok(Some((agent_id, _))) => {
+                            info!("send_message: target_agent_id={} for @{}", agent_id, username);
+                            agents.push((agent_id, username.clone()));
+                        }
+                        Ok(None) => {
+                            info!("send_message: skip unknown username @{}", username);
+                        }
+                        Err(e) => {
+                            info!("send_message: skip username @{}: {}", username, e);
+                        }
+                    }
+                }
+                if agents.is_empty() {
+                    return Err("No valid agents found for the specified @mentions".to_string());
+                }
+                let first_agent_id = agents[0].0.clone();
+                (first_agent_id, path, false, Some(agents))
+            } else if let Some(username) = parse_target_username(&content) {
+                // Single @username
+                let result = find_agent_by_name(&conn, &project_id, &username)
+                    .map_err(|e| format!("Failed to find agent: {}", e))?
+                    .ok_or_else(|| format!("Agent @{} not found in project", username))?;
+                info!("send_message: target_agent_id={}", result.0);
+                (result.0, path, false, None)
+            } else {
+                // No @: broadcast to all members
+                let teammates = list_project_members_for_broadcast(&conn, &project_id)?;
+                if !teammates.is_empty() {
+                    info!("send_message: no @, broadcasting to {} member(s)", teammates.len());
+                    let first_agent_id = teammates[0].0.clone();
+                    (first_agent_id, path, true, Some(teammates))
+                } else {
+                    // Fall back to PM or Team Lead
+                    let bmad_incomplete = bmad_enabled && crate::commands::message_middleware::is_bmad_incomplete(&path);
+                    let gsd_incomplete = gsd_enabled && crate::commands::message_middleware::is_gsd_incomplete(&path);
+                    let use_pm = bmad_incomplete || gsd_incomplete;
+                    info!("send_message: no @, no teammates, bmad_incomplete={}, gsd_incomplete={}, use_pm={}", bmad_incomplete, gsd_incomplete, use_pm);
+                    let agent_id = if use_pm {
+                        match find_pm(&conn, &project_id).map_err(|e| format!("Failed to find PM: {}", e))? {
+                            Some((id, _)) => id,
+                            None => {
+                                info!("send_message: no PM in project, falling back to Team Lead");
+                                let result = find_teamlead(&conn, &project_id)
+                                    .map_err(|e| format!("Failed to find teamlead: {}", e))?
+                                    .ok_or_else(|| "No TeamLead found in project".to_string())?;
+                                result.0
+                            }
+                        }
+                    } else {
                         let result = find_teamlead(&conn, &project_id)
                             .map_err(|e| format!("Failed to find teamlead: {}", e))?
                             .ok_or_else(|| "No TeamLead found in project".to_string())?;
                         result.0
-                    }
+                    };
+                    info!("send_message: target_agent_id={}", agent_id);
+                    (agent_id, path, false, None)
                 }
-            } else {
-                let result = find_teamlead(&conn, &project_id)
-                    .map_err(|e| format!("Failed to find teamlead: {}", e))?
-                    .ok_or_else(|| "No TeamLead found in project".to_string())?;
-                result.0
             }
-        };
-
-        info!("send_message: target_agent_id={}", agent_id);
-        (agent_id, path)
+        }
     };
 
     // Try to send to running agent, or start new one
@@ -311,6 +415,79 @@ pub async fn send_message(
             sender_name,
         )
         .await
+}
+
+/// List all project members (Team Lead + teammates) for broadcast.
+/// Returns Vec<(agent_id, project_agent_id)>.
+pub(crate) fn list_project_members_for_broadcast(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT pa.agent_id, pa.id
+             FROM project_agents pa
+             INNER JOIN agents a ON pa.agent_id = a.id
+             WHERE pa.project_id = ?1 AND a.role_type IN ('teamlead', 'teammate')
+             ORDER BY CASE a.role_type WHEN 'teamlead' THEN 0 ELSE 1 END",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let members = stmt
+        .query_map(params![project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    Ok(members)
+}
+
+/// Fetch response messages after a given timestamp (for synthesis after broadcast).
+pub(crate) fn get_responses_after(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    after_created_at: &str,
+    limit: i64,
+) -> Result<Vec<Message>, String> {
+    let common_cols = "m.id, m.project_id, m.sender_id, m.sender_name, m.target_id, m.target_name,
+                       m.content, m.message_type, m.created_at,
+                       COALESCE(a.icon, NULL) as sender_icon,
+                       COALESCE(a.color, NULL) as sender_color,
+                       m.json_content";
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {common_cols}
+             FROM messages m
+             LEFT JOIN agents a ON m.sender_id = a.id
+             WHERE m.project_id = ?1 AND m.created_at > ?2 AND m.message_type = 'response'
+             ORDER BY m.created_at ASC LIMIT ?3"
+        ))
+        .map_err(|e| e.to_string())?;
+
+    let messages = stmt
+        .query_map(params![project_id, after_created_at, limit], |row| {
+            Ok(Message {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                sender_id: row.get(2)?,
+                sender_name: row.get(3)?,
+                target_id: row.get(4)?,
+                target_name: row.get(5)?,
+                content: row.get(6)?,
+                message_type: row.get(7)?,
+                created_at: row.get(8)?,
+                sender_avatar: row.get(9)?,
+                sender_color: row.get(10)?,
+                json_content: row.get(11)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    Ok(messages)
 }
 
 /// 分页加载消息的返回结构（游标分页，用 oldest_created_at 做下一页游标）

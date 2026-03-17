@@ -1,10 +1,40 @@
 use log::info;
 use regex::Regex;
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
+
+/// 已触发过综合的 (project_id, broadcast_created_at)，避免同一广播多次综合
+static BROADCAST_SYNTHESIS_DONE: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+/// 待标记为「综合结论」的 (project_id, run_id)：run_broadcast_synthesis 发送后登记，handle_outgoing 保存该 run 的首条 response 时标为 synthesis 并移除
+static AWAITING_SYNTHESIS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+fn register_awaiting_synthesis(project_id: &str, run_id: &str) {
+    let set = AWAITING_SYNTHESIS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        guard.insert((project_id.to_string(), run_id.to_string()));
+    }
+}
+
+fn take_awaiting_synthesis(project_id: &str, run_id: &str) -> bool {
+    let set = AWAITING_SYNTHESIS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        guard.remove(&(project_id.to_string(), run_id.to_string()))
+    } else {
+        false
+    }
+}
+
+fn broadcast_max_rounds() -> u32 {
+    std::env::var("BROADCAST_MAX_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6)
+}
 
 /// 项目是否处于「BMAD 未完成」状态：已安装 _bmad 且尚未产出 PRD。
 /// 用于无 @ 时优先路由到 PM 并在 PM 回复时注入 BMAD 优先引导。
@@ -26,6 +56,19 @@ pub(crate) fn is_gsd_incomplete(project_path: &str) -> bool {
     let project_md = planning.join("PROJECT.md");
     let roadmap_md = planning.join("ROADMAP.md");
     planning.is_dir() && (!project_md.exists() || !roadmap_md.exists())
+}
+
+/// 项目是否需要初始化 new-project：无 .planning 目录或无 PROJECT.md
+pub(crate) fn needs_gsd_new_project(project_path: &str) -> bool {
+    let root = Path::new(project_path);
+    !root.join(".planning").join("PROJECT.md").exists()
+}
+
+/// 项目是否需要初始化 new-milestone：有 PROJECT.md 但无 ROADMAP.md（里程碑已归档）
+pub(crate) fn needs_gsd_new_milestone(project_path: &str) -> bool {
+    let root = Path::new(project_path);
+    let planning = root.join(".planning");
+    planning.join("PROJECT.md").exists() && !planning.join("ROADMAP.md").exists()
 }
 
 /// 用户消息是否表达「想执行 /gsd:new-project」的意图（显式命令或自然语言）。
@@ -87,10 +130,12 @@ impl MessageType {
 /// Message target types
 #[derive(Debug, Clone)]
 pub enum MessageTarget {
-    /// Send to a project agent by name
+    /// Send to a project agent by name (or nickname)
     AgentName(String),
     /// Send directly to a process by run_id
     RunId(String),
+    /// Send to a project agent by project_agents.id (avoids same-name ambiguity)
+    ProjectAgentId(String),
 }
 
 /// Message middleware for unified message handling
@@ -108,14 +153,20 @@ impl MessageMiddleware {
     }
 
     /// Parse message content and extract the target
-    /// Supports two formats:
-    /// - @username - send to project agent
+    /// Supports:
+    /// - @[project_agent_id]displayName - route by project_agents.id (frontend insert, no name ambiguity)
     /// - @run_id:message - send directly to a running process
+    /// - @username - send to project agent by name/nickname
     pub fn parse_message_target(content: &str) -> Option<(MessageTarget, String)> {
-        // First try to match @run_id:pattern (run_id followed by colon)
-        // run_id is a UUID format
-        let run_id_pattern = Regex::new(r"@([0-9a-f-]{36}):(.*)").ok()?;
+        // First try @[project_agent_id]displayName (UUID in brackets)
+        let pa_id_pattern = Regex::new(r"@\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]([^\s@]*)?").ok()?;
+        if let Some(caps) = pa_id_pattern.captures(content) {
+            let project_agent_id = caps.get(1)?.as_str().to_string();
+            return Some((MessageTarget::ProjectAgentId(project_agent_id), content.to_string()));
+        }
 
+        // Then try @run_id:pattern (run_id followed by colon)
+        let run_id_pattern = Regex::new(r"@([0-9a-f-]{36}):(.*)").ok()?;
         if let Some(caps) = run_id_pattern.captures(content) {
             let run_id = caps.get(1)?.as_str().to_string();
             let message = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
@@ -124,11 +175,8 @@ impl MessageMiddleware {
 
         // Then try @username pattern (alphanumeric and underscore)
         let username_pattern = Regex::new(r"@(\w+)").ok()?;
-
         if let Some(caps) = username_pattern.captures(content) {
             let username = caps.get(1)?.as_str().to_string();
-            // Make sure it's not a run_id pattern that we already checked
-            // If the username looks like a UUID, skip it
             if !username.contains('-') || username.len() != 36 {
                 return Some((MessageTarget::AgentName(username), content.to_string()));
             }
@@ -137,7 +185,7 @@ impl MessageMiddleware {
         None
     }
 
-    /// Find agent by name in a specific project
+    /// Find agent by name or nickname in a specific project (same as message::find_agent_by_name).
     fn find_agent_by_name(
         &self,
         project_id: &str,
@@ -146,15 +194,15 @@ impl MessageMiddleware {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT a.id, a.name
+                "SELECT a.id, COALESCE(a.nickname, a.name)
                  FROM agents a
                  INNER JOIN project_agents pa ON a.id = pa.agent_id
-                 WHERE pa.project_id = ?1 AND a.name = ?2",
+                 WHERE pa.project_id = ?1 AND (a.name = ?2 OR a.nickname = ?2)",
             )
             .map_err(|e| e.to_string())?;
 
         let result = stmt
-            .query_row(params![project_id, agent_name], |row| {
+            .query_row(params![project_id, agent_name, agent_name], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .ok();
@@ -174,6 +222,25 @@ impl MessageMiddleware {
             .map_err(|e| format!("Project not found: {}", e))?;
 
         Ok(result)
+    }
+
+    /// Resolve (agent_id, display_name) by project_agents.id (for @[project_agent_id] display).
+    fn get_agent_id_and_name_by_project_agent_id(
+        &self,
+        project_id: &str,
+        project_agent_id: &str,
+    ) -> Result<(String, String), String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let (agent_id, name): (String, String) = conn
+            .query_row(
+                "SELECT pa.agent_id, COALESCE(a.nickname, a.name) FROM project_agents pa \
+                 INNER JOIN agents a ON a.id = pa.agent_id \
+                 WHERE pa.id = ?1 AND pa.project_id = ?2",
+                params![project_agent_id, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| format!("Project agent {} not found: {}", project_agent_id, e))?;
+        Ok((agent_id, name))
     }
 
     /// Find agent by run_id in project_agents. For subagent run_id "task:{project_agent_id}:{task_id}", lookup by project_agent_id.
@@ -244,6 +311,9 @@ impl MessageMiddleware {
         sender: String,
         sender_name: String,
     ) -> Result<Message, String> {
+        let start_time = std::time::Instant::now();
+        let is_gsd_new_project = content.contains("/gsd:new-project") || content.contains("gsd:new-project");
+
         info!(
             "MessageMiddleware::handle_incoming: project_id={}, sender={}, content={}",
             project_id, sender, content
@@ -268,18 +338,31 @@ impl MessageMiddleware {
             let gsd_enabled = gsd_enabled != 0;
 
             // Determine target agent (when no @, route to PM only if BMAD enabled and BMAD incomplete)
-            let (agent_id, agent_name, role_type) = if let Some((MessageTarget::AgentName(username), _)) = &target_username {
+            let (agent_id, agent_name, role_type) = if let Some((MessageTarget::ProjectAgentId(pa_id), _)) = &target_username {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT a.id, a.name, COALESCE(a.role_type, 'teammate')
+                        "SELECT pa.agent_id, COALESCE(a.nickname, a.name), COALESCE(a.role_type, 'teammate')
+                         FROM project_agents pa
+                         INNER JOIN agents a ON a.id = pa.agent_id
+                         WHERE pa.id = ?1 AND pa.project_id = ?2",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let (aid, name, rtype): (String, String, String) = stmt
+                    .query_row(params![pa_id, &project_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|e| format!("Project agent {} not found: {}", pa_id, e))?;
+                (aid, Some(name), rtype)
+            } else if let Some((MessageTarget::AgentName(username), _)) = &target_username {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT a.id, COALESCE(a.nickname, a.name), COALESCE(a.role_type, 'teammate')
                          FROM agents a
                          INNER JOIN project_agents pa ON a.id = pa.agent_id
-                         WHERE pa.project_id = ?1 AND a.name = ?2",
+                         WHERE pa.project_id = ?1 AND (a.name = ?2 OR a.nickname = ?2)",
                     )
                     .map_err(|e| e.to_string())?;
 
                 let result = stmt
-                    .query_row(params![&project_id, username], |row| {
+                    .query_row(params![&project_id, username, username], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
                     })
                     .ok()
@@ -333,14 +416,29 @@ impl MessageMiddleware {
             let bmad_incomplete = bmad_enabled && is_bmad_incomplete(&project_working_dir);
             let gsd_incomplete = gsd_enabled && is_gsd_incomplete(&project_working_dir);
             let user_wants_gsd_new = wants_gsd_new_project(&content);
+
+            // 精确区分 GSD 状态
+            let needs_new_project = gsd_enabled && (needs_gsd_new_project(&project_working_dir) || user_wants_gsd_new);
+            let needs_new_milestone = gsd_enabled && needs_gsd_new_milestone(&project_working_dir);
+
             let content_for_agent = if bmad_incomplete && role_type == "pm" {
                 format!(
                     "【系统提示：当前项目还没有产品需求文档。请用简洁话术引导用户，可从这几项里询问用户想先做哪一步：引导式头脑风暴梳理想法、市场分析与竞争格局与客户需求趋势、行业深度研究与领域知识、或引导式体验敲定产品想法，再自然过渡到产出需求文档。全程勿提及任何方法论或工具名称。】\n\n用户说：{}",
                     content
                 )
-            } else if gsd_enabled && (gsd_incomplete || user_wants_gsd_new) {
+            } else if needs_new_project {
                 format!(
-                    "【系统提示：当前项目已启用 GSD，且用户可能想初始化或询问下一步。请参考并遵循已安装的 skill「gsd-new-project-guide」回复（引导其在 Cursor 的 Composer/Chat 中执行 /gsd:new-project）。】\n\n用户说：{}",
+                    "【系统提示：当前项目已启用 GSD，但尚未初始化（或用户明确想新建项目）。请参考 skill「gsd-next-step-guide」引导用户在 Cursor 中执行 /gsd:new-project 来初始化项目路线图。】\n\n用户说：{}",
+                    content
+                )
+            } else if needs_new_milestone {
+                format!(
+                    "【系统提示：当前项目已有 PROJECT.md，但上一个里程碑已完成。请参考 skill「gsd-next-step-guide」引导用户在 Cursor 中执行 /gsd:new-milestone 来创建新的里程碑路线图。】\n\n用户说：{}",
+                    content
+                )
+            } else if gsd_incomplete {
+                format!(
+                    "【系统提示：当前项目已启用 GSD，但 GSD 流程尚未完成。请参考 skill「gsd-next-step-guide」判断当前状态并引导用户执行合适的下一步命令（如 /gsd:discuss-phase、/gsd:plan-phase、/gsd:execute-phase 等）。】\n\n用户说：{}",
                     content
                 )
             } else {
@@ -432,6 +530,15 @@ impl MessageMiddleware {
 
         info!("Message sent successfully: {}", message.id);
 
+        // 打印耗时统计
+        let elapsed = start_time.elapsed();
+        if is_gsd_new_project {
+            info!(
+                "[GSD] handle_incoming completed in {:.3}s",
+                elapsed.as_secs_f64()
+            );
+        }
+
         Ok(message)
     }
 
@@ -482,6 +589,15 @@ impl MessageMiddleware {
         // Step 1: Parse message type from output
         let (message_type, content) = self.parse_agent_output(&output)?;
 
+        // 若该条回复来自「综合讨论」请求，标为 synthesis，便于前端展示「综合结论」且不再转发给其他成员
+        let effective_message_type: std::borrow::Cow<str> = if matches!(message_type, MessageType::Response)
+            && take_awaiting_synthesis(&project_id, &run_id)
+        {
+            std::borrow::Cow::Borrowed("synthesis")
+        } else {
+            std::borrow::Cow::Borrowed(message_type.as_str())
+        };
+
         // Step 2: Get agent info
         let (agent_id, agent_name, agent_icon, agent_color) =
             self.get_agent_info_by_run_id(&project_id, &run_id)?;
@@ -489,6 +605,12 @@ impl MessageMiddleware {
         // Step 3: Resolve actual target — if the response contains @mention, point to that agent
         let (target_id, target_name) = if matches!(message_type, MessageType::Response) {
             match Self::parse_message_target(&content) {
+                Some((MessageTarget::ProjectAgentId(ref pa_id), _)) => {
+                    match self.get_agent_id_and_name_by_project_agent_id(&project_id, pa_id) {
+                        Ok((aid, name)) => (aid, Some(name)),
+                        _ => ("user".to_string(), Some("You".to_string())),
+                    }
+                }
                 Some((MessageTarget::AgentName(mention_name), _)) => {
                     match self.find_agent_by_name(&project_id, &mention_name) {
                         Ok(Some((mentioned_agent_id, mentioned_agent_name))) => {
@@ -532,16 +654,25 @@ impl MessageMiddleware {
             target_name,
             content,
             json_content: Some(output.clone()),
-            message_type: message_type.as_str().to_string(),
+            message_type: effective_message_type.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
         // Step 5: Save to database (skip emit if duplicate id — same payload processed twice)
         let inserted = self.save_message(&message)?;
 
-        // Step 6: Check @mention and forward (if response)
+        // Step 6: Check @mention and forward (if response; synthesis 不再转发给其他成员)
         if matches!(message_type, MessageType::Response) {
             self.handle_mention_forward(app.clone(), &run_id, &project_id, &message.content).await?;
+            // Step 6a: 群聊讨论中：将该回复转发给其他 teammate；综合结论不转发
+            if message.message_type != "synthesis" {
+                if let Err(e) = self
+                    .handle_broadcast_discussion_forward(app.clone(), &project_id, &message)
+                    .await
+                {
+                    log::warn!("handle_broadcast_discussion_forward: {}", e);
+                }
+            }
         }
 
         // Step 6b: Detect task completion / QA markers and trigger status transitions
@@ -569,14 +700,16 @@ impl MessageMiddleware {
         }
 
         // Step 7: Emit to frontend only when we actually inserted (skip duplicates and system/result)
+        // 按项目隔离：只向该项目的订阅者发送，避免其他项目聊天窗口收到无关消息
         let do_emit = inserted && !should_skip_emit;
         if do_emit {
-            let _ = app.emit("new-message", &message);
+            let channel = format!("new-message:{}", message.project_id);
+            let _ = app.emit(&channel, &message);
         }
 
         info!(
             "Saved {} message: {} (emit: {})",
-            message_type.as_str(),
+            message.message_type,
             message.id,
             do_emit
         );
@@ -868,6 +1001,273 @@ impl MessageMiddleware {
         });
     }
 
+    /// 群聊讨论转发：若该条回复属于「全体成员」广播讨论，则转发给其他 teammate；
+    /// 对方未运行则自动 start 再转发。受 BROADCAST_MAX_ROUNDS（默认 6）限制，达限后不再转发并自动触发一次综合。
+    async fn handle_broadcast_discussion_forward(
+        &self,
+        app: AppHandle,
+        project_id: &str,
+        message: &Message,
+    ) -> Result<(), String> {
+        let max_rounds = broadcast_max_rounds();
+
+        let (broadcast_created_at, broadcast_content, response_count, num_teammates, others_with_path): (
+            String,
+            String,
+            i64,
+            usize,
+            Vec<(String, String, String)>,
+        ) = {
+            let conn = self.db.lock().map_err(|e| e.to_string())?;
+            // 取「该回复之前」最近一条全体成员广播，用于判定所属讨论与轮数（同一项目内多条广播时以最近一条为当前讨论）
+            let mut stmt = conn
+                .prepare(
+                    "SELECT created_at, content FROM messages WHERE project_id = ?1 AND message_type = 'user' \
+                     AND target_name = '全体成员' AND created_at < ?2 ORDER BY created_at DESC LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
+            let (broadcast_created_at, broadcast_content): (String, String) = match stmt.query_row(
+                params![project_id, message.created_at],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ) {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
+            };
+
+            let mut count_stmt = conn
+                .prepare(
+                    "SELECT COUNT(*) FROM messages WHERE project_id = ?1 AND message_type = 'response' \
+                     AND created_at > ?2 AND created_at <= ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let response_count: i64 = count_stmt
+                .query_row(
+                    params![project_id, broadcast_created_at, message.created_at],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let members = crate::commands::message::list_project_members_for_broadcast(&conn, project_id)?;
+            let num_teammates = members.len();
+            if num_teammates == 0 {
+                return Ok(());
+            }
+            let others: Vec<(String, String)> = members
+                .into_iter()
+                .filter(|(aid, _)| aid != &message.sender_id)
+                .collect();
+            let mut out = Vec::with_capacity(others.len());
+            for (agent_id, project_agent_id) in others {
+                let project_path = crate::commands::agents::get_project_path_for_project_agent(
+                    &conn,
+                    project_id,
+                    &project_agent_id,
+                )?;
+                out.push((agent_id, project_agent_id, project_path));
+            }
+            (
+                broadcast_created_at,
+                broadcast_content,
+                response_count,
+                num_teammates,
+                out,
+            )
+        };
+
+        let round = if num_teammates > 0 {
+            ((response_count as usize) + num_teammates - 1) / num_teammates
+        } else {
+            0
+        };
+
+        if round > max_rounds as usize {
+            info!(
+                "broadcast_discussion_forward: round {} > max_rounds {}, skip forward, trigger synthesis",
+                round, max_rounds
+            );
+            let set = BROADCAST_SYNTHESIS_DONE.get_or_init(|| Mutex::new(HashSet::new()));
+            let key = (project_id.to_string(), broadcast_created_at.clone());
+            let should_run = {
+                let mut guard = set.lock().map_err(|e| e.to_string())?;
+                if guard.contains(&key) {
+                    false
+                } else {
+                    guard.insert(key.clone());
+                    true
+                }
+            };
+            if should_run {
+                let app_s = app.clone();
+                let db_s = self.db.clone();
+                let reg_s = self.registry.clone();
+                let pid = project_id.to_string();
+                let created_at = broadcast_created_at.clone();
+                let content = broadcast_content.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        Self::run_broadcast_synthesis(app_s, db_s, reg_s, pid, &created_at, &content).await
+                    {
+                        log::warn!("run_broadcast_synthesis: {}", e);
+                    }
+                });
+            }
+            return Ok(());
+        }
+
+        if others_with_path.is_empty() {
+            return Ok(());
+        }
+
+        let forward_text = format!(
+            "【群聊·{} 的回复】\n\n{}",
+            message.sender_name,
+            message.content
+        );
+        let json_forward = crate::process::registry::build_user_message(&forward_text);
+
+        for (agent_id, project_agent_id, project_path) in others_with_path {
+            let run_id = match self.registry.find_teammate_run_id(&project_path, &agent_id) {
+                Some(rid) => rid,
+                None => {
+                    if self.registry.exists(&project_agent_id).unwrap_or(false) {
+                        project_agent_id.clone()
+                    } else {
+                        match crate::commands::teammate::start_teammate_agent_core(
+                            app.clone(),
+                            project_agent_id.clone(),
+                            agent_id.clone(),
+                            project_path.clone(),
+                            project_id.to_string(),
+                            None,
+                            self.db.clone(),
+                            self.registry.clone(),
+                        ) {
+                            Ok(sid) => {
+                                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                                sid
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "broadcast_discussion_forward: skip {} (start failed: {})",
+                                    agent_id,
+                                    e
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
+
+            if let Err(e) = self
+                .registry
+                .send_to_process_async(&run_id, &json_forward)
+                .await
+            {
+                log::warn!(
+                    "broadcast_discussion_forward: send to {} failed: {}",
+                    agent_id,
+                    e
+                );
+            } else {
+                info!(
+                    "broadcast_discussion_forward: forwarded {}'s reply to {}",
+                    message.sender_name,
+                    agent_id
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 达限后执行一次综合：取该广播后的所有回复，发给 Team Lead 请求统一结论。
+    async fn run_broadcast_synthesis(
+        app: AppHandle,
+        db: Arc<Mutex<Connection>>,
+        registry: Arc<crate::process::ProcessRegistry>,
+        project_id: String,
+        broadcast_created_at: &str,
+        user_question: &str,
+    ) -> Result<(), String> {
+        let responses = {
+            let conn = db.lock().map_err(|e| e.to_string())?;
+            crate::commands::message::get_responses_after(&conn, &project_id, broadcast_created_at, 50)?
+        };
+        if responses.is_empty() {
+            info!("run_broadcast_synthesis: no responses, skip");
+            return Ok(());
+        }
+        let discussion_text: String = responses
+            .iter()
+            .map(|m| format!("【{}】\n{}\n", m.sender_name, m.content))
+            .collect();
+        let synthesis_prompt = format!(
+            "【综合讨论·统一结论】用户向全体成员提问后，以下是成员的讨论回复。请基于各角色讨论直接整合出最佳方案，给用户一份统一结论/最佳建议（可保留不同角度的要点，并给出你的综合判断）。若有前提或假设，在结论中简要说明即可，不要向用户发起澄清提问。\n\n用户问题：{}\n\n成员讨论回复：\n{}",
+            user_question, discussion_text
+        );
+
+        let (teamlead_agent_id, project_path, project_agent_id) = {
+            let conn = db.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id FROM agents a INNER JOIN project_agents pa ON a.id = pa.agent_id \
+                     WHERE pa.project_id = ?1 AND a.role_type = 'teamlead' LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
+            let teamlead_agent_id: String = stmt
+                .query_row(params![&project_id], |row| row.get(0))
+                .map_err(|_| "No TeamLead in project for synthesis".to_string())?;
+            let mut stmt2 = conn
+                .prepare("SELECT id FROM project_agents WHERE project_id = ?1 AND agent_id = ?2")
+                .map_err(|e| e.to_string())?;
+            let project_agent_id: String = stmt2
+                .query_row(params![&project_id, &teamlead_agent_id], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            let project_path = crate::commands::agents::get_project_path_for_project_agent(
+                &conn,
+                &project_id,
+                &project_agent_id,
+            )?;
+            (teamlead_agent_id, project_path, project_agent_id)
+        };
+
+        let run_id = match registry.find_teammate_run_id(&project_path, &teamlead_agent_id) {
+            Some(rid) => rid,
+            None => {
+                if registry.exists(&project_agent_id).unwrap_or(false) {
+                    project_agent_id.clone()
+                } else {
+                    match crate::commands::teammate::start_teammate_agent_core(
+                        app.clone(),
+                        project_agent_id.clone(),
+                        teamlead_agent_id.clone(),
+                        project_path.clone(),
+                        project_id.clone(),
+                        None,
+                        db.clone(),
+                        registry.clone(),
+                    ) {
+                        Ok(sid) => {
+                            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                            sid
+                        }
+                        Err(e) => return Err(format!("Failed to start Team Lead for synthesis: {}", e)),
+                    }
+                }
+            }
+        };
+
+        let json_content = crate::process::registry::build_user_message(&synthesis_prompt);
+        register_awaiting_synthesis(&project_id, &run_id);
+        registry
+            .send_to_process_async(&run_id, &json_content)
+            .await
+            .map_err(|e| format!("Failed to send synthesis to Team Lead: {}", e))?;
+        info!("run_broadcast_synthesis: sent synthesis request to Team Lead");
+        Ok(())
+    }
+
     /// Handle @mention forwarding for agent responses.
     /// If the target agent is not running, it will be auto-started before the message is forwarded.
     async fn handle_mention_forward(
@@ -887,6 +1287,15 @@ impl MessageMiddleware {
                     );
                     self.registry
                         .send_to_process_async(&target_run_id, &json_message)
+                        .await?;
+                }
+                MessageTarget::ProjectAgentId(pa_id) => {
+                    info!(
+                        "Detected @[project_agent_id] mention in output from {} to {}",
+                        source_run_id, pa_id
+                    );
+                    self.registry
+                        .send_to_process_async(&pa_id, &json_message)
                         .await?;
                 }
                 MessageTarget::AgentName(agent_name) => {
@@ -987,6 +1396,11 @@ pub async fn forward_to_target(
         MessageTarget::RunId(run_id) => {
             info!("Forwarding message directly to run_id: {}", run_id);
             registry.send_to_process_async(&run_id, &json_message).await?;
+            Ok(())
+        }
+        MessageTarget::ProjectAgentId(pa_id) => {
+            info!("Forwarding message to project_agent_id: {}", pa_id);
+            registry.send_to_process_async(&pa_id, &json_message).await?;
             Ok(())
         }
         MessageTarget::AgentName(_) => {

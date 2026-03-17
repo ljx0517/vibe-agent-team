@@ -1258,23 +1258,39 @@ pub async fn execute_project_team_skill(
 
     log::info!("task-execution skill installed at: {:?}", task_exec_skill_dir);
 
-    // 2d. When gsd_enabled: install gsd-new-project-guide skill (PM/Team Lead 用其回复「请执行 /gsd:new-project」)
+    // 2d. When gsd_enabled: install gsd-next-step-guide skill (PM/Team Lead 用其回复下一步或「请执行 /gsd:new-project」)
     if gsd_enabled {
         let gsd_guide_skill_dir = Path::new(&workspace_path)
             .join(".claude")
             .join("skills")
-            .join("gsd-new-project-guide");
+            .join("gsd-next-step-guide");
 
         fs::create_dir_all(&gsd_guide_skill_dir)
-            .map_err(|e| format!("Failed to create gsd-new-project-guide skill directory: {}", e))?;
+            .map_err(|e| format!("Failed to create gsd-next-step-guide skill directory: {}", e))?;
 
         fs::write(
             gsd_guide_skill_dir.join("SKILL.md"),
-            include_str!("templates/gsd-new-project-guide/SKILL.md"),
-        ).map_err(|e| format!("Failed to write gsd-new-project-guide SKILL.md: {}", e))?;
+            include_str!("templates/gsd-next-step-guide/SKILL.md"),
+        ).map_err(|e| format!("Failed to write gsd-next-step-guide SKILL.md: {}", e))?;
 
-        log::info!("gsd-new-project-guide skill installed at: {:?}", gsd_guide_skill_dir);
+        log::info!("gsd-next-step-guide skill installed at: {:?}", gsd_guide_skill_dir);
     }
+
+    // 2e. Install message-humanizer skill into .claude/skills/message-humanizer/
+    let msg_humanizer_skill_dir = Path::new(&workspace_path)
+        .join(".claude")
+        .join("skills")
+        .join("message-humanizer");
+
+    fs::create_dir_all(&msg_humanizer_skill_dir)
+        .map_err(|e| format!("Failed to create message-humanizer skill directory: {}", e))?;
+
+    fs::write(
+        msg_humanizer_skill_dir.join("SKILL.md"),
+        include_str!("templates/message-humanizer/SKILL.md"),
+    ).map_err(|e| format!("Failed to write message-humanizer SKILL.md: {}", e))?;
+
+    log::info!("message-humanizer skill installed at: {:?}", msg_humanizer_skill_dir);
 
     // Emit progress: finding claude
     let _ = app.emit("project-progress", serde_json::json!({

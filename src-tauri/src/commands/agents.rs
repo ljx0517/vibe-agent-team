@@ -509,6 +509,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             assigned_at TEXT,
             started_execution_at TEXT,
             completed_at TEXT,
+            wave INTEGER,
             sort_order INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -520,6 +521,12 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
     // Migration: add touches_files column if it doesn't exist
     let _ = conn.execute(
         "ALTER TABLE tasks ADD COLUMN touches_files TEXT",
+        [],
+    );
+
+    // Migration: add wave column if it doesn't exist
+    let _ = conn.execute(
+        "ALTER TABLE tasks ADD COLUMN wave INTEGER",
         [],
     );
 
@@ -555,6 +562,81 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         [],
     )?;
     let _ = conn.execute("ALTER TABLE gsd_assignments ADD COLUMN touches_files TEXT", []);
+
+    // Requirement states: tracks requirement gathering workflow
+    // States: init -> collecting -> reviewing -> finalized
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS requirement_states (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'init',
+            requirements_doc_path TEXT,
+            gsd_triggered INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )",
+        [],
+    )?;
+
+    // Requirement reviews: stores review comments from each role
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS requirement_reviews (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            round INTEGER NOT NULL DEFAULT 1,
+            agent_role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )",
+        [],
+    )?;
+
+    // GSD evaluations: tracks GSD option evaluation workflow
+    // Status: pending -> evaluating -> completed
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS gsd_evaluations (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            phase_number TEXT,
+            gsd_options TEXT NOT NULL,
+            evaluation_round INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'pending',
+            decision TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )",
+        [],
+    )?;
+
+    // GSD evaluation reviews: stores evaluation comments from each role
+    // review_type: 'discussion' (discuss-phase team input) or 'evaluation' (plan-phase option evaluation)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS gsd_evaluation_reviews (
+            id TEXT PRIMARY KEY,
+            evaluation_id TEXT NOT NULL,
+            agent_role TEXT NOT NULL,
+            review_type TEXT NOT NULL DEFAULT 'discussion',
+            option_index INTEGER NOT NULL,
+            option_title TEXT,
+            pros TEXT,
+            cons TEXT,
+            recommendation INTEGER,
+            feasibility TEXT,
+            risks TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (evaluation_id) REFERENCES gsd_evaluations(id) ON DELETE CASCADE
+        )",
+        [],
+    )?;
+
+    // Add review_type column if not exists (for existing databases)
+    let _ = conn.execute(
+        "ALTER TABLE gsd_evaluation_reviews ADD COLUMN review_type TEXT NOT NULL DEFAULT 'discussion'",
+        [],
+    );
 
     Ok(conn)
 }

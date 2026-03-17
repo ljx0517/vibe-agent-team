@@ -598,3 +598,92 @@ fn infer_role_from_plan(plan: &GsdPlanInfo) -> String {
 }
 
 use rusqlite::OptionalExtension;
+
+/// 未完成的 GSD 会话信息（用于 App 启动时恢复）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnfinishedGsdSession {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub plan_id: String,
+    pub phase_dir: String,
+    pub status: String,  // in_progress, testing
+    pub session_id: Option<String>,  // Claude session_id 用于恢复
+    pub assignee_agent_name: Option<String>,
+    pub objective: String,
+}
+
+/// 检测所有未完成的 GSD 会话
+#[tauri::command]
+pub fn get_unfinished_gsd_sessions(
+    db: tauri::State<'_, crate::commands::agents::AgentDb>,
+) -> Result<Vec<UnfinishedGsdSession>, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+
+    // 查询 in_progress 或 testing 状态的 GSD 任务
+    let mut stmt = conn.prepare(
+        "SELECT ga.project_id, ga.plan_id, ga.phase_dir, ga.status, ga.session_id, ga.assignee_agent_name, p.name, p.working_dir
+         FROM gsd_assignments ga
+         JOIN projects p ON ga.project_id = p.id
+         WHERE ga.status IN ('in_progress', 'testing')
+         ORDER BY ga.updated_at DESC"
+    ).map_err(|e| e.to_string())?;
+
+    let sessions: Vec<UnfinishedGsdSession> = stmt.query_map([], |row| {
+        let project_id: String = row.get(0)?;
+        let plan_id: String = row.get(1)?;
+        let phase_dir: String = row.get(2)?;
+        let status: String = row.get(3)?;
+        let session_id: Option<String> = row.get(4)?;
+        let assignee_agent_name: Option<String> = row.get(5)?;
+        let project_name: String = row.get(6)?;
+        let project_path: String = row.get(7)?;
+
+        // 读取 PLAN 文件获取 objective
+        let plan_path = Path::new(&project_path)
+            .join(".planning")
+            .join("phases")
+            .join(&phase_dir)
+            .join(format!("{}-PLAN.md", plan_id));
+
+        let objective = if plan_path.exists() {
+            std::fs::read_to_string(&plan_path)
+                .ok()
+                .and_then(|content| Some(extract_objective(&content)))
+                .unwrap_or_else(|| "未命名计划".to_string())
+        } else {
+            "未命名计划".to_string()
+        };
+
+        Ok(UnfinishedGsdSession {
+            project_id,
+            project_name,
+            project_path,
+            plan_id,
+            phase_dir,
+            status,
+            session_id,
+            assignee_agent_name,
+            objective,
+        })
+    }).map_err(|e| e.to_string())?
+    .filter_map(|r| r.ok())
+    .collect();
+
+    Ok(sessions)
+}
+
+/// 清除 GSD 任务状态（用于恢复时重置）
+#[tauri::command]
+pub fn clear_gsd_session(
+    project_id: String,
+    plan_id: String,
+    db: tauri::State<'_, crate::commands::agents::AgentDb>,
+) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE gsd_assignments SET status = 'open', session_id = NULL, assignee_project_agent_id = NULL, assignee_agent_id = NULL, assignee_agent_name = NULL, assignee_agent_icon = NULL WHERE project_id = ?1 AND plan_id = ?2",
+        params![&project_id, &plan_id],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}

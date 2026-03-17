@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   Plus, AlertTriangle, Clock, CheckCircle2, XCircle,
-  ChevronDown, Edit2, Trash2, StopCircle, X, Bug, CheckCheck, UserPlus,
+  ChevronDown, Edit2, Trash2, StopCircle, X, Bug, CheckCheck, UserPlus, Layers,
 } from 'lucide-react';
 import { cn, getRoleLabel } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -14,18 +14,65 @@ import {
   type TaskStatus,
   type TaskChangedPayload,
   type TaskCreatedPayload,
+  type GsdPlanWithAssignment,
 } from '@/lib/api';
 
 // ── 列配置 ───────────────────────────────────────────────────────────────────
 
-const COLUMNS: { status: TaskStatus; label: string; color: string; headerBg: string }[] = [
-  { status: 'draft',       label: 'Backlog',  color: 'text-gray-500',  headerBg: 'bg-gray-50'   },
+// 状态子列（主看板不再单独设 PBL 列，草稿仅在「普通任务」列内展示）
+const STATUS_SUB_COLUMNS: { status: TaskStatus; label: string; color: string; headerBg: string }[] = [
   { status: 'open',        label: '待领取',   color: 'text-blue-500',  headerBg: 'bg-blue-50'   },
   { status: 'in_progress', label: '执行中',   color: 'text-orange-500',headerBg: 'bg-orange-50' },
   { status: 'testing',     label: '测试中',   color: 'text-purple-500',headerBg: 'bg-purple-50' },
   { status: 'completed',   label: '已完成',   color: 'text-green-500', headerBg: 'bg-green-50'  },
   { status: 'interrupted', label: '已中断',   color: 'text-red-500',   headerBg: 'bg-red-50'    },
 ];
+const DRAFT_COLUMN = { status: 'draft' as TaskStatus, label: '草稿', color: 'text-gray-500', headerBg: 'bg-gray-50' };
+
+// ── 看板项（任务 | GSD 计划），用于 Wave 分组展示 ─────────────────────────────
+
+export type BoardItem =
+  | { kind: 'task'; data: Task }
+  | { kind: 'gsd'; data: GsdPlanWithAssignment };
+
+function getBoardItemWave(item: BoardItem): number | null {
+  return item.kind === 'gsd' ? item.data.wave : null;
+}
+
+/** 从 GSD 计划中收集 wave 序号并排序，末尾加「普通任务」；无计划时也预先显示空的 Wave 1 列 */
+function buildWaveList(gsdPlans: GsdPlanWithAssignment[]): (number | 'task')[] {
+  const waves = Array.from(new Set(gsdPlans.map(p => p.wave))).sort((a, b) => a - b);
+  if (waves.length === 0) return [1, 'task'];
+  return [...waves, 'task'];
+}
+
+// ── GSD 计划卡片（仅展示，含 Wave 标签）───────────────────────────────────────
+
+interface GsdPlanCardProps {
+  plan: GsdPlanWithAssignment;
+}
+
+const GsdPlanCard: React.FC<GsdPlanCardProps> = ({ plan }) => (
+  <div className="bg-white rounded-lg border border-slate-200 p-3 shadow-sm">
+    <div className="flex items-center gap-1.5 mb-1">
+      <span className="text-xs font-medium text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded flex items-center gap-1">
+        <Layers className="w-3 h-3" />
+        Wave {plan.wave}
+      </span>
+      {plan.phase_dir && (
+        <span className="text-xs text-slate-400 truncate">{plan.phase_dir}/{plan.plan_id}</span>
+      )}
+    </div>
+    <div className="font-medium text-sm text-gray-800 line-clamp-2">
+      {plan.objective || plan.plan_id}
+    </div>
+    {plan.assignee_agent_name && (
+      <div className="mt-1.5 text-xs text-gray-500 truncate">
+        执行: {plan.assignee_agent_name}
+      </div>
+    )}
+  </div>
+);
 
 // ── Props ────────────────────────────────────────────────────────────────────
 
@@ -486,6 +533,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   onSwitchToChat,
 }) => {
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [gsdPlans, setGsdPlans] = useState<GsdPlanWithAssignment[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
@@ -505,14 +553,18 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     return projectMembers.some(m => m.role_type === roleType);
   };
 
-  // ── 初始加载任务 ─────────────────────────────────────────────────────────────
+  // ── 初始加载任务与 GSD 计划 ─────────────────────────────────────────────────
   useEffect(() => {
     const load = async () => {
       try {
         setLoading(true);
-        const result = await api.listTasks(projectId);
-        setTasks(result);
-        totalCompletedRef.current = result.filter(t => t.status === 'completed').length;
+        const [tasksResult, gsdResult] = await Promise.all([
+          api.listTasks(projectId),
+          api.listGsdPlans(projectId).catch(() => [] as GsdPlanWithAssignment[]),
+        ]);
+        setTasks(tasksResult);
+        setGsdPlans(gsdResult);
+        totalCompletedRef.current = tasksResult.filter(t => t.status === 'completed').length;
       } catch (err) {
         console.error('[TaskBoard] Failed to load tasks:', err);
       } finally {
@@ -522,7 +574,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     load();
   }, [projectId]);
 
-  // ── 事件监听（task-changed / task-created） ──────────────────────────────────
+  // ── 事件监听（task-changed / task-created / gsd-assignment） ─────────────────
   useEffect(() => {
     const p1 = listen<TaskChangedPayload>(`task-changed:${projectId}`, ({ payload }) => {
       setTasks(prev => prev.map(t => t.id === payload.task.id ? payload.task : t));
@@ -533,9 +585,13 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     const p2 = listen<TaskCreatedPayload>(`task-created:${projectId}`, ({ payload }) => {
       setTasks(prev => [...prev, payload.task]);
     });
+    const p3 = listen(`gsd-assignment:${projectId}`, () => {
+      api.listGsdPlans(projectId).then(setGsdPlans).catch(() => {});
+    });
     return () => {
       p1.then(f => f());
       p2.then(f => f());
+      p3.then(f => f());
     };
   }, [projectId]);
 
@@ -640,8 +696,21 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     }
   };
 
-  // ── 按状态获取任务 ───────────────────────────────────────────────────────────
-  const getTasksByStatus = (status: TaskStatus) => tasks.filter(t => t.status === status);
+  // ── Wave 主列 + 状态子列：按 wave 与 status 取看板项 ─────────────────────────
+  const waveList = buildWaveList(gsdPlans);
+  const GSD_STATUSES = ['open', 'in_progress', 'testing', 'completed'] as const;
+
+  const getBoardItemsByWaveAndStatus = (wave: number | 'task', status: TaskStatus): BoardItem[] => {
+    if (wave === 'task') {
+      return tasks
+        .filter(t => t.status === status)
+        .map(t => ({ kind: 'task' as const, data: t }));
+    }
+    const planItems = gsdPlans
+      .filter(p => p.wave === wave && GSD_STATUSES.includes(p.status as typeof GSD_STATUSES[number]) && p.status === status)
+      .map(p => ({ kind: 'gsd' as const, data: p }));
+    return planItems;
+  };
 
   const handleBatchConfirm = async () => {
     try {
@@ -717,60 +786,75 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
         <div className="flex-1" />
         <span className="text-xs text-gray-400">
           共 {tasks.length} 个任务
+          {gsdPlans.length > 0 && `、${gsdPlans.length} 个 GSD 计划`}
         </span>
       </div>
 
-      {/* 看板主体 */}
-      <div className="flex-1 flex overflow-x-auto overflow-y-hidden p-4 gap-4">
-        {COLUMNS.map(({ status, label, color, headerBg }) => {
-          const columnTasks = getTasksByStatus(status);
-
+      {/* 看板主体：主列按 Wave（Wave 1 | Wave 2 | … | 普通任务），每列内为状态子列；已移除 PBL 列，草稿仅在普通任务列内 */}
+      <div className="flex-1 flex overflow-x-auto overflow-y-auto p-4 gap-4">
+        {waveList.map((wave) => {
+          const waveLabel = wave === 'task' ? '普通任务' : `Wave ${wave}`;
+          const statusCols = wave === 'task' ? [DRAFT_COLUMN, ...STATUS_SUB_COLUMNS] : STATUS_SUB_COLUMNS;
           return (
             <div
-              key={status}
-              className="flex-shrink-0 w-64 flex flex-col bg-white rounded-xl border shadow-sm"
+              key={wave === 'task' ? 'task' : `wave-${wave}`}
+              className="flex-shrink-0 flex flex-col bg-white rounded-xl border shadow-sm min-w-[320px]"
             >
-              {/* 列头 */}
-              <div className={cn('px-3 py-2.5 rounded-t-xl border-b', headerBg)}>
-                <div className="flex items-center justify-between">
-                  <span className={cn('font-semibold text-sm', color)}>{label}</span>
-                  <span className="text-xs text-gray-400 bg-white px-1.5 py-0.5 rounded-full">
-                    {columnTasks.length}
-                  </span>
-                </div>
+              {/* Wave 列头 */}
+              <div className="px-3 py-2.5 rounded-t-xl border-b bg-slate-100 flex items-center gap-1.5">
+                <Layers className="w-4 h-4 text-slate-600" />
+                <span className="font-semibold text-sm text-slate-800">{waveLabel}</span>
               </div>
 
-              {/* 卡片列表 */}
-              <ScrollArea className="flex-1 p-2 space-y-2">
-                <div className="space-y-2">
-                  {columnTasks.map(task => (
-                    <TaskCardWrapper
-                      key={task.id}
-                      task={task}
-                      hasMatchingAgent={hasMatchingAgent}
-                      projectMembers={projectMembers}
-                      onConfirm={handleConfirmTask}
-                      onDelete={handleDeleteTask}
-                      onInterrupt={handleInterruptTask}
-                      onPassTest={handlePassTest}
-                      onFailTest={t => setFailingTask(t)}
-                      onEdit={t => setEditingTask(t)}
-                      onAssign={handleAssignTask}
-                      onOpenDetail={t => setSelectedTask(t)}
-                    />
-                  ))}
-                </div>
-
-                {/* 已完成列底部"查看全部"按钮 */}
-                {status === 'completed' && !showAllCompleted && totalCompletedRef.current > 10 && (
-                  <button
-                    onClick={handleLoadAllCompleted}
-                    className="w-full mt-2 text-xs text-gray-400 hover:text-gray-600 py-2 border border-dashed rounded-lg hover:border-gray-400 transition-colors"
-                  >
-                    查看全部 {totalCompletedRef.current} 条已完成任务
-                  </button>
-                )}
-              </ScrollArea>
+              {/* 状态子列：横向排列 */}
+              <div className="flex flex-1 overflow-x-auto overflow-y-hidden min-h-0">
+                {statusCols.map(({ status, label, color, headerBg }) => {
+                  const items = getBoardItemsByWaveAndStatus(wave, status);
+                  return (
+                    <div
+                      key={status}
+                      className="flex-shrink-0 w-52 flex flex-col border-l first:border-l-0 rounded-b-xl"
+                    >
+                      <div className={cn('px-2 py-1.5 border-b', headerBg)}>
+                        <span className={cn('text-xs font-semibold', color)}>{label}</span>
+                        <span className="ml-1 text-xs text-gray-400">({items.length})</span>
+                      </div>
+                      <ScrollArea className="flex-1 p-2 min-h-[120px]">
+                        <div className="space-y-2">
+                          {items.map(item =>
+                            item.kind === 'task' ? (
+                              <TaskCardWrapper
+                                key={`task-${item.data.id}`}
+                                task={item.data}
+                                hasMatchingAgent={hasMatchingAgent}
+                                projectMembers={projectMembers}
+                                onConfirm={handleConfirmTask}
+                                onDelete={handleDeleteTask}
+                                onInterrupt={handleInterruptTask}
+                                onPassTest={handlePassTest}
+                                onFailTest={t => setFailingTask(t)}
+                                onEdit={t => setEditingTask(t)}
+                                onAssign={handleAssignTask}
+                                onOpenDetail={t => setSelectedTask(t)}
+                              />
+                            ) : (
+                              <GsdPlanCard key={`gsd-${item.data.plan_id}`} plan={item.data} />
+                            ),
+                          )}
+                        </div>
+                        {wave === 'task' && status === 'completed' && !showAllCompleted && totalCompletedRef.current > 10 && (
+                          <button
+                            onClick={handleLoadAllCompleted}
+                            className="w-full mt-2 text-xs text-gray-400 hover:text-gray-600 py-2 border border-dashed rounded-lg hover:border-gray-400 transition-colors"
+                          >
+                            查看全部 {totalCompletedRef.current} 条
+                          </button>
+                        )}
+                      </ScrollArea>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           );
         })}

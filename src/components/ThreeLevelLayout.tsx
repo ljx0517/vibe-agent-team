@@ -10,7 +10,7 @@ import { cn, getRoleLabel } from '@/lib/utils';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Input } from '@/components/ui/input';
 import { Loader2 } from 'lucide-react';
-import { ICON_MAP } from './IconPicker';
+import { Avatar } from './Avatar';
 import {
   Dialog,
   DialogContent,
@@ -149,6 +149,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
         projectAgentId: agent.project_agent_id || undefined,
         name: agent.nickname || agent.name,
         avatar: agent.icon || undefined,
+        color: agent.color ?? undefined,
         role_type: agent.role_type,
         git_repo: agent.git_repo ?? undefined,
         git_branch: agent.git_branch ?? undefined,
@@ -194,6 +195,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
             projectAgentId: agent.project_agent_id || undefined,
             name: agent.nickname || agent.name,
             avatar: agent.icon || undefined,
+            color: agent.color ?? undefined,
             role_type: agent.role_type,
             git_repo: agent.git_repo ?? undefined,
             git_branch: agent.git_branch ?? undefined,
@@ -521,14 +523,8 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
               return 0;
             })).map((member) => (
               <div key={member.id} className="flex items-center gap-3 p-2 rounded-lg hover:bg-white/50 cursor-pointer">
-                {/* 头像：显示 icon 图标或名字首字母 */}
-                <div className="w-8 h-8 bg-gradient-to-br from-green-300 to-blue-300 rounded-full flex items-center justify-center text-white">
-                  {member.avatar && ICON_MAP[member.avatar] ? (
-                    React.createElement(ICON_MAP[member.avatar], { className: "w-5 h-5" })
-                  ) : (
-                    <span className="text-sm">{member.name.charAt(0)}</span>
-                  )}
-                </div>
+                {/* 头像：统一使用 Avatar 组件 */}
+                <Avatar avatar={member.avatar} name={member.name} variant="agent" backgroundColor={member.color} />
                 <span className="text-sm flex-1">{member.name}</span>
                 {/* 进程状态指示点 */}
                 <div

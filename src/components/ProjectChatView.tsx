@@ -3,18 +3,234 @@ import { motion } from 'framer-motion';
 import { listen } from '@tauri-apps/api/event';
 import {
   MessageSquare, Smile, Scissors, Image, FileVideo,
-  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, ListChecks, Sparkles,
+  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, ListChecks, Sparkles, Info,
+  AlertCircle,
 } from 'lucide-react';
 import { Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { ICON_MAP } from './IconPicker';
+import { Avatar } from './Avatar';
 import { FloatingPromptInput } from './FloatingPromptInput';
 import { ThinkingWidget } from './ToolWidgets';
-import { api, type Message } from '@/lib/api';
+import {
+  api,
+  type Message,
+  type ClaudeContentBlock,
+  type ClaudeToolUseBlock,
+  parseClaudeContent,
+} from '@/lib/api';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { getClaudeSyntaxTheme } from '@/lib/claudeSyntaxTheme';
+import { useTheme } from '@/hooks';
+import { Badge } from '@/components/ui/badge';
 
-/** 用于列表展示的消息，可带前端仅有的「发送中」状态 */
-type DisplayMessage = Message & { _sending?: boolean };
+/** 用于列表展示的消息，可带前端仅有的「发送中」「发送失败」状态 */
+type DisplayMessage = Message & { _sending?: boolean; _error?: string };
+
+/** 展示时把 @[project_agent_id]displayName 换成 @displayName，只显示人名 */
+function displayMentionContent(content: string): string {
+  return content.replace(/@\[[^\]]+\]([^\s@]*)/g, '@$1');
+}
+
+
+// ── Claude Content Blocks 渲染组件 ───────────────────────────────────────────
+
+interface ToolUseCardProps {
+  tool: ClaudeToolUseBlock;
+  onExecute?: (toolId: string, name: string, input: Record<string, unknown>) => void;
+  onReject?: (toolId: string) => void;
+  status?: 'pending' | 'executing' | 'completed' | 'rejected';
+}
+
+const ToolUseCard: React.FC<ToolUseCardProps> = ({ tool, status = 'pending' }) => {
+  const toolIcon = {
+    bash: '💻',
+    read_file: '📄',
+    read_multiple_files: '📁',
+    write: '✍️',
+    create: '🆕',
+    edit: '✏️',
+    search_files: '🔍',
+    glob: '🌐',
+    web_fetch: '🌐',
+    web_search: '🔎',
+    github: '🐙',
+    terminal: '💻',
+  }[tool.name] || '🔧';
+
+  const isExecuting = status === 'executing';
+
+  return (
+    <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 my-2">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <span className="text-lg">{toolIcon}</span>
+          <span className="font-mono text-sm font-medium text-blue-700">{tool.name}</span>
+          <Badge variant="outline" className="text-xs">
+            {status === 'pending' && '待执行'}
+            {status === 'executing' && '执行中'}
+            {status === 'completed' && '已完成'}
+            {status === 'rejected' && '已拒绝'}
+          </Badge>
+        </div>
+        {isExecuting && (
+          <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+        )}
+      </div>
+      <pre className="mt-2 text-xs bg-white p-2 rounded overflow-x-auto border border-blue-100">
+        {JSON.stringify(tool.input, null, 2)}
+      </pre>
+    </div>
+  );
+};
+
+// 渲染单个 content block
+interface ContentBlockRendererProps {
+  block: ClaudeContentBlock;
+}
+
+const ContentBlockRenderer: React.FC<ContentBlockRendererProps> = ({ block }) => {
+  const syntaxTheme = getClaudeSyntaxTheme(useTheme().theme);
+
+  switch (block.type) {
+    case 'text':
+      return block.text ? (
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            p: ({ children, ...props }) => <span {...props}>{children}</span>,
+            code({ node, inline, className, children, ...props }: any) {
+              const match = /language-(\w+)/.exec(className || '');
+              return !inline && match ? (
+                <SyntaxHighlighter
+                  style={syntaxTheme}
+                  language={match[1]}
+                  PreTag="div"
+                  customStyle={{ margin: 0 }}
+                  {...props}
+                >
+                  {String(children).replace(/\n$/, '')}
+                </SyntaxHighlighter>
+              ) : (
+                <code className={className} {...props}>
+                  {children}
+                </code>
+              );
+            },
+          }}
+        >
+          {block.text}
+        </ReactMarkdown>
+      ) : null;
+
+    case 'tool_use':
+      return <ToolUseCard tool={block} />;
+
+    case 'thinking':
+      return block.thinking ? (
+        <ThinkingWidget thinking={displayMentionContent(block.thinking)} />
+      ) : null;
+
+    case 'tool_result':
+      return (
+        <div className={cn(
+          'rounded p-2 my-1 text-xs font-mono',
+          block.is_error ? 'bg-red-50 border border-red-200 text-red-700' : 'bg-gray-50 border border-gray-200'
+        )}>
+          {block.is_error && (
+            <div className="flex items-center gap-1 text-red-600 mb-1">
+              <AlertCircle className="w-3 h-3" />
+              <span>Error</span>
+            </div>
+          )}
+          <pre className="whitespace-pre-wrap">{block.content}</pre>
+        </div>
+      );
+
+    case 'image_url':
+      return block.image_url?.url ? (
+        <img
+          src={block.image_url.url}
+          alt="User provided image"
+          className="max-w-full rounded-lg border border-gray-200"
+        />
+      ) : null;
+
+    default:
+      return null;
+  }
+};
+
+// 渲染完整的 content blocks 数组
+interface ClaudeContentRendererProps {
+  jsonContent?: string;
+  fallbackContent?: string;
+}
+
+const ClaudeContentRenderer: React.FC<ClaudeContentRendererProps> = ({
+  jsonContent,
+  fallbackContent,
+}) => {
+  const blocks = parseClaudeContent(jsonContent);
+
+  // 如果没有 blocks 或只有纯文本，回退到原来的渲染方式
+  if (blocks.length === 0 || (blocks.length === 1 && blocks[0].type === 'text' && !blocks[0].text)) {
+    return fallbackContent ? (
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          p: ({ children, ...props }) => <span {...props}>{children}</span>,
+        }}
+      >
+        {displayMentionContent(fallbackContent)}
+      </ReactMarkdown>
+    ) : null;
+  }
+
+  // 如果只有一个文本 block，使用原来的 Markdown 渲染
+  if (blocks.length === 1 && blocks[0].type === 'text') {
+    return (
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          p: ({ children, ...props }) => <span {...props}>{children}</span>,
+          code({ node, inline, className, children, ...props }: any) {
+            const syntaxTheme = getClaudeSyntaxTheme(useTheme().theme);
+            const match = /language-(\w+)/.exec(className || '');
+            return !inline && match ? (
+              <SyntaxHighlighter
+                style={syntaxTheme}
+                language={match[1]}
+                PreTag="div"
+                customStyle={{ margin: 0 }}
+                {...props}
+              >
+                {String(children).replace(/\n$/, '')}
+              </SyntaxHighlighter>
+            ) : (
+              <code className={className} {...props}>
+                {children}
+              </code>
+            );
+          },
+        }}
+      >
+        {displayMentionContent(blocks[0].text)}
+      </ReactMarkdown>
+    );
+  }
+
+  // 多个 blocks 或包含非文本内容，渲染每个 block
+  return (
+    <div className="space-y-1">
+      {blocks.map((block, index) => (
+        <ContentBlockRenderer key={block.type === 'tool_use' ? (block as ClaudeToolUseBlock).id : index} block={block} />
+      ))}
+    </div>
+  );
+};
 
 // ── 共享类型（ThreeLevelLayout 会从此处导入） ──────────────────────────────
 
@@ -32,6 +248,8 @@ export interface Member {
   projectAgentId?: string;
   name: string;
   avatar?: string;
+  /** 成员/Agent 的主题色，用作头像背景，不参与首字母计算 */
+  color?: string;
   role_type?: string;
   status?: 'pending' | 'running' | 'completed' | 'stopped' | 'error';
   /** 该成员在此项目中使用的 Git 仓库地址 */
@@ -58,6 +276,8 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   selectedProject,
 }) => {
   const PAGE_SIZE = 20;
+  const { theme } = useTheme();
+  const syntaxTheme = getClaudeSyntaxTheme(theme);
 
   // ── 消息状态 ──────────────────────────────────────────────────────────────
   const [messages, setMessages] = useState<DisplayMessage[]>([]);
@@ -85,17 +305,26 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   const [dividerPosition, setDividerPosition] = useState(70);
   const [isDragging, setIsDragging] = useState(false);
 
-  // ── 发送消息（乐观更新：先显示「发送中」，成功后再替换为后端返回的消息）──
+  // 从内容中解析第一个 @ 提及的展示名：@[project_agent_id]displayName → displayName，@name → name
+  const parseTargetNameFromContent = (content: string): string | undefined => {
+    const bracketed = content.trim().match(/@\[[^\]]+\]([^\s@]*)/);
+    if (bracketed?.[1]) return bracketed[1];
+    const plain = content.trim().match(/@(\S+)/);
+    return plain ? plain[1] : undefined;
+  };
+
+  // ── 发送消息（乐观更新：先显示「发送中」，成功后再替换为后端返回的消息；失败时保留消息并标为失败）──
   const handleSendMessage = async (text: string, _model: 'sonnet' | 'opus') => {
     if (!text.trim()) return;
     const optimisticId = `opt-${Date.now()}`;
+    const targetNameFromContent = parseTargetNameFromContent(text);
     const optimisticMsg: DisplayMessage = {
       id: optimisticId,
       project_id: projectId,
       sender_id: 'user',
       sender_name: 'You',
       target_id: '',
-      target_name: undefined,
+      target_name: targetNameFromContent,
       content: text.trim(),
       message_type: 'user',
       created_at: new Date().toISOString(),
@@ -112,7 +341,14 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
       shouldAutoScrollRef.current = true;
     } catch (error) {
       console.error('Failed to send message:', error);
-      setMessages(prev => prev.filter(m => m.id !== optimisticId));
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setMessages(prev =>
+        prev.map(m =>
+          m.id === optimisticId
+            ? { ...m, _sending: false, _error: errMsg }
+            : m
+        )
+      );
     } finally {
       setIsSending(false);
     }
@@ -221,8 +457,8 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
 
     let unlisten: (() => void) | undefined;
     const setupListener = async () => {
-      unlisten = await listen<Message>('new-message', (event) => {
-        if (event.payload.project_id !== projectId) return;
+      // 按项目隔离：只订阅本项目的 new-message 通道，后端只向 new-message:{projectId} 发送
+      unlisten = await listen<Message>(`new-message:${projectId}`, (event) => {
         // Dedupe by id so the same message is not shown twice (e.g. duplicate emit or same payload processed twice)
         setMessages(prev =>
           prev.some((m) => m.id === event.payload.id) ? prev : [...prev, event.payload]
@@ -333,22 +569,12 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                     )}
                   >
                     {/* 头像 */}
-                    <div className="flex-shrink-0">
-                      <div className={cn(
-                        'w-8 h-8 rounded-full flex items-center justify-center text-white',
-                        msg.sender_id === 'user'
-                          ? 'bg-blue-500'
-                          : isAgentToAgent
-                            ? 'bg-gradient-to-br from-purple-400 to-orange-400'
-                            : 'bg-gradient-to-br from-green-300 to-blue-300',
-                      )}>
-                        {msg.sender_avatar && ICON_MAP[msg.sender_avatar] ? (
-                          React.createElement(ICON_MAP[msg.sender_avatar], { className: 'w-5 h-5' })
-                        ) : (
-                          <span className="text-sm">{msg.sender_name?.charAt(0) || '?'}</span>
-                        )}
-                      </div>
-                    </div>
+                    <Avatar
+                      avatar={msg.sender_avatar}
+                      name={msg.sender_name ?? ''}
+                      variant={msg.sender_id === 'user' ? 'user' : isAgentToAgent ? 'agent-to-agent' : 'agent'}
+                      backgroundColor={msg.sender_color}
+                    />
 
                     {/* 消息内容 */}
                     <div className={cn(
@@ -356,7 +582,12 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                       msg.sender_id === 'user' ? 'items-end' : 'items-start',
                     )}>
                       <div className="flex items-center gap-2 mb-1">
-                        {isAgentToAgent && (
+                        {msg.message_type === 'synthesis' && (
+                          <span className="text-xs font-semibold text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                            综合结论
+                          </span>
+                        )}
+                        {isAgentToAgent && msg.message_type !== 'synthesis' && (
                           <span className="text-xs font-semibold text-purple-500 bg-purple-50 px-1.5 py-0.5 rounded">
                             Agent
                           </span>
@@ -376,23 +607,85 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                             发送中
                           </span>
                         )}
+                        {(msg as DisplayMessage)._error && (
+                          <span className="text-xs text-red-500" title={(msg as DisplayMessage)._error}>
+                            发送失败
+                          </span>
+                        )}
                       </div>
+                      {/*消息气泡*/}
                       <div
                         className={cn(
                           'rounded-lg px-4 py-2 w-full',
                           msg.sender_id === 'user'
                             ? 'bg-blue-500 text-white'
-                            : isAgentToAgent
-                              ? 'bg-purple-50 text-purple-900 border border-purple-200'
-                              : msg.message_type === 'thinking'
-                                ? 'bg-yellow-100 text-yellow-800'
-                                : 'bg-gray-100 text-gray-800',
+                            : msg.message_type === 'synthesis'
+                              ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
+                              : isAgentToAgent
+                                ? 'bg-purple-50 text-purple-900 border border-purple-200'
+                                : msg.message_type === 'thinking'
+                                  ? 'bg-yellow-100 text-yellow-800'
+                                  : 'bg-gray-100 text-gray-800',
                         )}
                       >
                         {msg.message_type === 'thinking' ? (
-                          <ThinkingWidget thinking={msg.content} />
+                          <ThinkingWidget thinking={displayMentionContent(msg.content ?? '')} />
                         ) : (
-                          <p className="text-sm whitespace-pre-wrap break-words">{msg.content}</p>
+                          // 如果有有效的 json_content，使用新的渲染器解析结构化内容
+                          msg.json_content && msg.json_content.trim() ? (
+                            <div
+                              className={cn(
+                                'text-sm break-words prose prose-sm max-w-none',
+                                msg.sender_id === 'user'
+                                  ? 'prose-invert prose-p:my-1 prose-ul:my-1 prose-ol:my-1 [&_a]:text-blue-100 [&_a]:underline [&_code]:bg-white/20 [&_code]:px-1 [&_code]:rounded'
+                                  : '',
+                              )}
+                            >
+                              <ClaudeContentRenderer
+                                jsonContent={msg.json_content}
+                                fallbackContent={msg.content}
+                              />
+                            </div>
+                          ) : (
+                            // 没有 json_content，使用原来的 Markdown 渲染
+                            <div
+                              className={cn(
+                                'text-sm break-words prose prose-sm max-w-none',
+                                msg.sender_id === 'user'
+                                  ? 'prose-invert prose-p:my-1 prose-ul:my-1 prose-ol:my-1 [&_a]:text-blue-100 [&_a]:underline [&_code]:bg-white/20 [&_code]:px-1 [&_code]:rounded'
+                                  : '',
+                              )}
+                            >
+                              <ReactMarkdown
+                                remarkPlugins={[remarkGfm]}
+                                components={{
+                                  p: ({children,...props}) => {
+                                    return <span className="" {...props} >{children}</span>;
+                                  },
+                                  code({ node, inline, className, children, ...props }: any) {
+                                    const match = /language-(\w+)/.exec(className || '');
+                                    return !inline && match ? (
+                                      <SyntaxHighlighter
+                                        style={syntaxTheme}
+                                        language={match[1]}
+                                        PreTag="div"
+                                        customStyle={{ margin: 0 }}
+                                        {...props}
+                                      >
+                                        {String(children).replace(/\n$/, '')}
+                                      </SyntaxHighlighter>
+                                    ) : (
+                                      <code className={className} {...props}>
+                                        {children}
+                                      </code>
+                                    );
+                                  },
+                                }}
+                              >
+                                {displayMentionContent(String(msg.content ?? ''))}
+                              </ReactMarkdown>
+                            </div>
+                          )
                         )}
                       </div>
                     </div>
@@ -421,6 +714,13 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
         className="flex-shrink-0 overflow-visible flex flex-1 flex-col"
         style={{ height: `${100 - dividerPosition}%` }}
       >
+        {/* 群聊说明：不 @ 时全员讨论 → Team Lead 整合最佳方案 */}
+        <div className="flex items-center gap-2 px-4 py-1.5 border-t border-gray-100 bg-gray-50/80 text-xs text-gray-500">
+          <Info className="w-3.5 h-3.5 flex-shrink-0 text-gray-400" />
+          <span>
+            不 @ 某人时，全体成员会参与讨论多轮，最后由 Team Lead 整合成一条最佳方案给您。
+          </span>
+        </div>
         {/* 底部输入工具栏 */}
         <div className="h-12 border-t flex items-center px-4 gap-2">
           <div className="flex items-center gap-1">

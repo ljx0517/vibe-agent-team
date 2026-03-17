@@ -29,6 +29,7 @@ pub struct Task {
     pub assigned_at: Option<String>,
     pub started_execution_at: Option<String>,
     pub completed_at: Option<String>,
+    pub wave: Option<i32>,
     pub sort_order: i32,
     pub created_at: String,
     pub updated_at: String,
@@ -46,6 +47,7 @@ struct ParsedTask {
     title: String,
     description: Option<String>,
     role_type: String,
+    wave: Option<i32>,
 }
 
 /// 将 @mention 映射到 role_type 字符串
@@ -96,8 +98,8 @@ pub(crate) fn parse_and_create_tasks_internal(
             tx.execute(
                 "INSERT INTO tasks (
                     id, project_id, title, description, status, task_type,
-                    role_type, source_message_id, sort_order
-                ) VALUES (?1, ?2, ?3, ?4, 'draft', 'task', ?5, ?6, ?7)",
+                    role_type, source_message_id, sort_order, wave
+                ) VALUES (?1, ?2, ?3, ?4, 'draft', 'task', ?5, ?6, ?7, ?8)",
                 params![
                     id,
                     project_id,
@@ -105,7 +107,8 @@ pub(crate) fn parse_and_create_tasks_internal(
                     task.description,
                     task.role_type,
                     message_id,
-                    sort_order
+                    sort_order,
+                    task.wave
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -141,6 +144,7 @@ pub(crate) fn parse_and_create_tasks_internal(
             assigned_at: None,
             started_execution_at: None,
             completed_at: None,
+            wave: task.wave,
             sort_order: idx as i32,
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -216,12 +220,13 @@ fn parse_task_line(line: &str) -> Option<ParsedTask> {
         return None;
     }
 
-    let description = dep_info.map(|dep| format!("\n\n依赖：{}", dep.trim()));
+    let (wave, description) = extract_wave_and_description(dep_info);
 
     Some(ParsedTask {
         title,
         description,
         role_type,
+        wave,
     })
 }
 
@@ -237,6 +242,41 @@ fn split_title_and_dependency(text: &str) -> (&str, Option<&str>) {
         }
     }
     (text, None)
+}
+
+/// Extract wave number from dependency text (e.g. "wave:2, 任务 1 完成") and build description.
+fn extract_wave_and_description(dep_info: Option<&str>) -> (Option<i32>, Option<String>) {
+    let dep = match dep_info {
+        Some(d) if !d.trim().is_empty() => d.trim(),
+        _ => return (None, None),
+    };
+
+    // Look for wave:N or Wave:N pattern
+    let mut wave: Option<i32> = None;
+    let mut remaining_dep = dep.to_string();
+
+    for prefix in &["wave:", "Wave:", "WAVE:"] {
+        if let Some(pos) = dep.find(prefix) {
+            let after = &dep[pos + prefix.len()..];
+            let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(w) = num_str.parse::<i32>() {
+                wave = Some(w);
+                // Remove the wave:N part from dep text
+                let wave_end = pos + prefix.len() + num_str.len();
+                remaining_dep = format!("{}{}", &dep[..pos], &dep[wave_end..]);
+                remaining_dep = remaining_dep.trim_matches([',', '，', ' ', '、'].as_ref()).trim().to_string();
+                break;
+            }
+        }
+    }
+
+    let description = if remaining_dep.is_empty() {
+        None
+    } else {
+        Some(format!("\n\n依赖：{}", remaining_dep))
+    };
+
+    (wave, description)
 }
 
 #[cfg(test)]

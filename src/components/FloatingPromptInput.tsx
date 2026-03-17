@@ -25,6 +25,209 @@ import { AgentPicker } from "./AgentPicker";
 import { ImagePreview } from "./ImagePreview";
 import { type FileEntry, type SlashCommand, type Agent } from "@/lib/api";
 
+// ── ContentEditable @mention 解析/序列化（主输入区用，避免 textarea+镜像 导致名称后长空白）────────────────
+const MENTION_DATA_ID = "data-project-agent-id";
+const MENTION_DATA_ATTR = "data-mention";
+
+type Segment = { type: "text"; value: string } | { type: "mention"; id: string; displayName: string };
+
+function parsePromptToSegments(prompt: string): Segment[] {
+  const segments: Segment[] = [];
+  const re = /@\[([^\]]+)\]([^\s@]*)/g;
+  let lastEnd = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(prompt)) !== null) {
+    if (m.index > lastEnd) segments.push({ type: "text", value: prompt.slice(lastEnd, m.index) });
+    segments.push({ type: "mention", id: m[1], displayName: m[2] });
+    lastEnd = m.index + m[0].length;
+  }
+  if (lastEnd < prompt.length) segments.push({ type: "text", value: prompt.slice(lastEnd) });
+  return segments.length ? segments : [{ type: "text", value: prompt }];
+}
+
+/** 把 @ 后的序列化片段转为仅显示名，供 Agent Picker 搜索框展示（避免出现 [uuid]名字） */
+function mentionSliceToSearchQuery(slice: string): string {
+  const m = slice.match(/^\[[^\]]+\](.*)$/);
+  return m ? m[1] : slice;
+}
+
+function setEditableContentFromPrompt(container: HTMLElement, prompt: string): void {
+  container.innerHTML = "";
+  if (!prompt.trim()) return;
+  const segments = parsePromptToSegments(prompt);
+  const frag = document.createDocumentFragment();
+  for (const seg of segments) {
+    if (seg.type === "text") {
+      frag.appendChild(document.createTextNode(seg.value));
+    } else {
+      const span = document.createElement("span");
+      span.setAttribute(MENTION_DATA_ATTR, "true");
+      span.setAttribute(MENTION_DATA_ID, seg.id);
+      span.setAttribute("contenteditable", "false");
+      span.className = "mention-inline bg-primary/10 text-primary rounded px-0.5 mx-0.5";
+      span.textContent = `@${seg.displayName}`;
+      frag.appendChild(span);
+    }
+  }
+  container.appendChild(frag);
+}
+
+function serializeContentEditable(container: HTMLElement): string {
+  const parts: string[] = [];
+  function walk(node: Node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parts.push(node.textContent ?? "");
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.getAttribute(MENTION_DATA_ATTR) === "true") {
+      const id = el.getAttribute(MENTION_DATA_ID) ?? "";
+      const name = (el.textContent ?? "").replace(/^@/, "");
+      parts.push(`@[${id}]${name}`);
+      return;
+    }
+    for (let i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]);
+  }
+  walk(container);
+  return parts.join("");
+}
+
+/** 获取 contenteditable 内光标在「序列化字符串」中的偏移 */
+function getCursorOffsetInSerialized(container: HTMLElement): number {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return 0;
+  const range = sel.getRangeAt(0);
+  if (range.startContainer === container) {
+    const nodeLen = (n: Node): number => {
+      if (n.nodeType === Node.TEXT_NODE) return (n.textContent ?? "").length;
+      if (n.nodeType !== Node.ELEMENT_NODE) return 0;
+      const e = n as HTMLElement;
+      if (e.getAttribute(MENTION_DATA_ATTR) === "true") {
+        const id = e.getAttribute(MENTION_DATA_ID) ?? "";
+        const name = (e.textContent ?? "").replace(/^@/, "");
+        return `@[${id}]${name}`.length;
+      }
+      let s = 0;
+      e.childNodes.forEach((c) => { s += nodeLen(c); });
+      return s;
+    };
+    let off = 0;
+    for (let i = 0; i < range.startOffset && i < container.childNodes.length; i++) {
+      off += nodeLen(container.childNodes[i]);
+    }
+    return off;
+  }
+  let offset = 0;
+  function walk(node: Node): boolean {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = (node.textContent ?? "").length;
+      if (node === range.startContainer) {
+        offset += range.startOffset;
+        return true;
+      }
+      offset += len;
+      return false;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const el = node as HTMLElement;
+    if (el.getAttribute(MENTION_DATA_ATTR) === "true") {
+      const id = el.getAttribute(MENTION_DATA_ID) ?? "";
+      const name = (el.textContent ?? "").replace(/^@/, "");
+      const len = `@[${id}]${name}`.length;
+      if (node === range.startContainer) {
+        offset += Math.min(range.startOffset, len);
+        return true;
+      }
+      offset += len;
+      return false;
+    }
+    for (let i = 0; i < node.childNodes.length; i++) if (walk(node.childNodes[i])) return true;
+    return false;
+  }
+  for (let i = 0; i < container.childNodes.length; i++) if (walk(container.childNodes[i])) break;
+  return offset;
+}
+
+/** 根据序列化字符串的 [startOffset, endOffset) 在 container 内创建 Range，用于替换「@」+ 查询为 mention */
+function getRangeForSerializedOffsets(container: HTMLElement, startOffset: number, endOffset: number): Range | null {
+  const range = document.createRange();
+  let current = 0;
+  let startSet = false;
+  let endSet = false;
+  function walk(node: Node): boolean {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = (node.textContent ?? "").length;
+      if (!startSet && current + len > startOffset) {
+        range.setStart(node, startOffset - current);
+        startSet = true;
+      }
+      if (!endSet && current + len >= endOffset) {
+        range.setEnd(node, endOffset - current);
+        endSet = true;
+        return true;
+      }
+      current += len;
+      return false;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const el = node as HTMLElement;
+    if (el.getAttribute(MENTION_DATA_ATTR) === "true") {
+      const id = el.getAttribute(MENTION_DATA_ID) ?? "";
+      const name = (el.textContent ?? "").replace(/^@/, "");
+      const len = `@[${id}]${name}`.length;
+      if (!startSet && current + len > startOffset) {
+        range.setStart(node, 0);
+        startSet = true;
+      }
+      if (!endSet && current + len >= endOffset) {
+        range.setEnd(node, 1);
+        endSet = true;
+        return true;
+      }
+      current += len;
+      return false;
+    }
+    for (let i = 0; i < node.childNodes.length; i++) if (walk(node.childNodes[i])) return endSet;
+    return endSet;
+  }
+  for (let i = 0; i < container.childNodes.length; i++) if (walk(container.childNodes[i])) break;
+  return startSet && endSet ? range : null;
+}
+
+/** 在 contenteditable 当前选区插入 mention span，并移动光标到其后 */
+function insertMentionSpanAtSelection(_container: HTMLElement, id: string, displayName: string): void {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return;
+  const range = sel.getRangeAt(0);
+  const span = document.createElement("span");
+  span.setAttribute(MENTION_DATA_ATTR, "true");
+  span.setAttribute(MENTION_DATA_ID, id);
+  span.setAttribute("contenteditable", "false");
+  span.className = "mention-inline bg-primary/10 text-primary rounded px-0.5 mx-0.5";
+  span.textContent = `@${displayName}`;
+  range.deleteContents();
+  range.insertNode(span);
+  range.setStartAfter(span);
+  range.collapse(true);
+  const space = document.createTextNode(" ");
+  span.parentNode?.insertBefore(space, span.nextSibling);
+  range.setStartAfter(space);
+  range.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function placeCursorAtEnd(container: HTMLElement): void {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  range.selectNodeContents(container);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
 // Conditional import for Tauri webview window
 let tauriGetCurrentWebviewWindow: any;
 try {
@@ -255,6 +458,13 @@ const FloatingPromptInputInner = (
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const expandedTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const editableRef = useRef<HTMLDivElement>(null);
+  /** 当 prompt 来自 contenteditable 的序列化时跳过 prompt→editable 回写，避免覆盖用户输入 */
+  const lastSerializedFromEditableRef = useRef<string | null>(null);
+  /** 打开 @ 选择器时保存的选区，选择队友后先恢复再插入，否则选区在 Picker 上会插错位置 */
+  const savedSelectionRangeRef = useRef<Range | null>(null);
+  /** 程序化插入 mention 后 setPrompt 尚未提交时，跳过一次 prompt→editable 同步，避免用旧 prompt 覆盖 */
+  const skipNextSyncRef = useRef(false);
   const unlistenDragDropRef = useRef<(() => void) | null>(null);
   const [textareaHeight, setTextareaHeight] = useState<number>(48);
   const isIMEComposingRef = useRef(false);
@@ -274,11 +484,14 @@ const FloatingPromptInputInner = (
           const mention = imagePath.includes(' ') ? `@"${imagePath}"` : `@${imagePath}`;
           const newPrompt = currentPrompt + (currentPrompt.endsWith(' ') || currentPrompt === '' ? '' : ' ') + mention + ' ';
 
-          // Focus the textarea
           setTimeout(() => {
-            const target = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-            target?.focus();
-            target?.setSelectionRange(newPrompt.length, newPrompt.length);
+            if (isExpanded) {
+              const t = expandedTextareaRef.current;
+              t?.focus();
+              t?.setSelectionRange(newPrompt.length, newPrompt.length);
+            } else {
+              editableRef.current?.focus();
+            }
           }, 0);
 
           return newPrompt;
@@ -419,9 +632,13 @@ const FloatingPromptInputInner = (
               const newPrompt = currentPrompt + (currentPrompt.endsWith(' ') || currentPrompt === '' ? '' : ' ') + mentionsToAdd + ' ';
 
               setTimeout(() => {
-                const target = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-                target?.focus();
-                target?.setSelectionRange(newPrompt.length, newPrompt.length);
+                if (isExpanded) {
+                  const t = expandedTextareaRef.current;
+                  t?.focus();
+                  t?.setSelectionRange(newPrompt.length, newPrompt.length);
+                } else {
+                  editableRef.current?.focus();
+                }
               }, 0);
 
               return newPrompt;
@@ -433,7 +650,7 @@ const FloatingPromptInputInner = (
         unlistenEnter = await webview.listen('tauri://drag-enter', handleDragEnterOver);
         unlistenEnter = await webview.listen('tauri://drag-over', handleDragEnterOver);
         unlistenLeave = await webview.listen('tauri://drag-leave', handleDragLeave);
-        unlistenDrop = await webview.listen<{ paths: string[] }>('tauri://drop', handleDrop);
+        unlistenDrop = await webview.listen('tauri://drop', handleDrop);
 
         // Store cleanup function
         unlistenDragDropRef.current = () => {
@@ -458,13 +675,95 @@ const FloatingPromptInputInner = (
   }, []); // Empty dependency array ensures this runs only on mount/unmount.
 
   useEffect(() => {
-    // Focus the appropriate textarea when expanded state changes
+    // Focus the appropriate input when expanded state changes
     if (isExpanded && expandedTextareaRef.current) {
       expandedTextareaRef.current.focus();
-    } else if (!isExpanded && textareaRef.current) {
-      textareaRef.current.focus();
+    } else if (!isExpanded && editableRef.current) {
+      editableRef.current.focus();
     }
   }, [isExpanded]);
+
+  // 当 prompt 由外部更新（展开栏/ addImage 等）时，把内容同步到 contenteditable
+  useEffect(() => {
+    if (isExpanded) return;
+    if (skipNextSyncRef.current) {
+      skipNextSyncRef.current = false;
+      return;
+    }
+    if (lastSerializedFromEditableRef.current === prompt) {
+      lastSerializedFromEditableRef.current = null;
+      return;
+    }
+    const el = editableRef.current;
+    if (!el) return;
+    setEditableContentFromPrompt(el, prompt);
+    placeCursorAtEnd(el);
+    lastSerializedFromEditableRef.current = null;
+  }, [prompt, isExpanded]);
+
+  const handleEditableInput = () => {
+    const el = editableRef.current;
+    if (!el) return;
+    const serialized = serializeContentEditable(el);
+    lastSerializedFromEditableRef.current = serialized;
+    setPrompt(serialized);
+    setCursorPosition(0); // 仅展开栏用；contenteditable 下用 Selection API
+
+    const offset = getCursorOffsetInSerialized(el);
+    const charBefore = offset > 0 ? serialized[offset - 1] : "";
+
+    let slashPos = -1;
+    for (let i = offset - 1; i >= 0; i--) {
+      if (serialized[i] === "/") {
+        slashPos = i;
+        break;
+      }
+      if (/[\s\n]/.test(serialized[i])) break;
+    }
+    let atPos = -1;
+    for (let i = offset - 1; i >= 0; i--) {
+      if (serialized[i] === "@") {
+        atPos = i;
+        break;
+      }
+      if (/[\s\n]/.test(serialized[i])) break;
+    }
+
+    if (charBefore === "/" && (offset === 1 || (offset > 1 && /\s/.test(serialized[offset - 2])))) {
+      setShowSlashCommandPicker(true);
+      setSlashCommandQuery("");
+    } else if (slashPos !== -1) {
+      setShowSlashCommandPicker(true);
+      setSlashCommandQuery(serialized.slice(slashPos + 1, offset));
+    } else {
+      setShowSlashCommandPicker(false);
+    }
+
+    if (charBefore === "@") {
+      if (projectId?.trim()) {
+        const replaceRange = getRangeForSerializedOffsets(el, offset - 1, offset);
+        savedSelectionRangeRef.current = replaceRange ?? window.getSelection()?.getRangeAt(0)?.cloneRange() ?? null;
+        setShowAgentPicker(true);
+        setAgentPickerQuery("");
+      } else if (projectPath?.trim()) {
+        setShowFilePicker(true);
+        setFilePickerQuery("");
+      }
+    } else if (atPos !== -1) {
+      if (projectId?.trim()) {
+        const replaceRange = getRangeForSerializedOffsets(el, atPos, offset);
+        savedSelectionRangeRef.current = replaceRange ?? null;
+        setShowAgentPicker(true);
+        setAgentPickerQuery(mentionSliceToSearchQuery(serialized.slice(atPos + 1, offset)));
+      } else if (projectPath?.trim()) {
+        setShowFilePicker(true);
+        setFilePickerQuery(serialized.slice(atPos + 1, offset));
+      }
+    } else {
+      setShowAgentPicker(false);
+      setShowFilePicker(false);
+    }
+  };
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const newValue = e.target.value;
@@ -543,7 +842,7 @@ const FloatingPromptInputInner = (
 
       if (atPosition !== -1) {
         const query = newValue.substring(atPosition + 1, newCursorPosition);
-        setAgentPickerQuery(query);
+        setAgentPickerQuery(mentionSliceToSearchQuery(query));
       } else {
         // @ was removed or cursor moved away
         setShowAgentPicker(false);
@@ -578,44 +877,55 @@ const FloatingPromptInputInner = (
   };
 
   const handleFileSelect = (entry: FileEntry) => {
+    const relativePath = entry.path.startsWith(projectPath || '')
+      ? entry.path.slice((projectPath || '').length + 1)
+      : entry.path;
+
+    if (!isExpanded && editableRef.current) {
+      const el = editableRef.current;
+      const serialized = serializeContentEditable(el);
+      const offset = getCursorOffsetInSerialized(el);
+      let atPosition = -1;
+      for (let i = offset - 1; i >= 0; i--) {
+        if (serialized[i] === '@') {
+          atPosition = i;
+          break;
+        }
+        if (/[\s\n]/.test(serialized[i])) break;
+      }
+      if (atPosition === -1) {
+        setShowFilePicker(false);
+        return;
+      }
+      const beforeAt = serialized.slice(0, atPosition);
+      const afterCursor = serialized.slice(offset);
+      setPrompt(`${beforeAt}@${relativePath} ${afterCursor}`);
+      setShowFilePicker(false);
+      setFilePickerQuery("");
+      setTimeout(() => editableRef.current?.focus(), 0);
+      return;
+    }
+
     if (textareaRef.current) {
-      // Find the @ position before cursor
       let atPosition = -1;
       for (let i = cursorPosition - 1; i >= 0; i--) {
         if (prompt[i] === '@') {
           atPosition = i;
           break;
         }
-        // Stop if we hit whitespace (new word)
-        if (prompt[i] === ' ' || prompt[i] === '\n') {
-          break;
-        }
+        if (prompt[i] === ' ' || prompt[i] === '\n') break;
       }
-
-      if (atPosition === -1) {
-        // @ not found, this shouldn't happen but handle gracefully
-        console.error('[FloatingPromptInput] @ position not found');
-        return;
-      }
-
-      // Replace the @ and partial query with the selected path (file or directory)
+      if (atPosition === -1) return;
       const textarea = textareaRef.current;
       const beforeAt = prompt.substring(0, atPosition);
       const afterCursor = prompt.substring(cursorPosition);
-      const relativePath = entry.path.startsWith(projectPath || '')
-        ? entry.path.slice((projectPath || '').length + 1)
-        : entry.path;
-
       const newPrompt = `${beforeAt}@${relativePath} ${afterCursor}`;
       setPrompt(newPrompt);
       setShowFilePicker(false);
       setFilePickerQuery("");
-
-      // Focus back on textarea and set cursor position after the inserted path
       setTimeout(() => {
         textarea.focus();
-        const newCursorPos = beforeAt.length + relativePath.length + 2; // +2 for @ and space
-        textarea.setSelectionRange(newCursorPos, newCursorPos);
+        textarea.setSelectionRange(beforeAt.length + relativePath.length + 2, beforeAt.length + relativePath.length + 2);
       }, 0);
     }
   };
@@ -623,125 +933,137 @@ const FloatingPromptInputInner = (
   const handleFilePickerClose = () => {
     setShowFilePicker(false);
     setFilePickerQuery("");
-    // Return focus to textarea
     setTimeout(() => {
-      textareaRef.current?.focus();
+      if (!isExpanded && editableRef.current) editableRef.current.focus();
+      else textareaRef.current?.focus();
     }, 0);
   };
 
   const handleAgentSelect = (agent: Agent) => {
-    const textarea = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-    if (!textarea) return;
+    const displayName = agent.nickname || agent.name;
+    const id = agent.project_agent_id ?? "";
 
-    // Find the @ position before cursor
+    if (!isExpanded && editableRef.current) {
+      const el = editableRef.current;
+      el.focus();
+      const sel = window.getSelection();
+      const saved = savedSelectionRangeRef.current;
+      if (sel && saved && el.contains(saved.startContainer)) {
+        sel.removeAllRanges();
+        sel.addRange(saved);
+        savedSelectionRangeRef.current = null;
+      }
+      insertMentionSpanAtSelection(el, id, displayName);
+      const serialized = serializeContentEditable(el);
+      lastSerializedFromEditableRef.current = serialized;
+      skipNextSyncRef.current = true;
+      setPrompt(serialized);
+      setShowAgentPicker(false);
+      setAgentPickerQuery("");
+      setTimeout(() => el.focus(), 0);
+      return;
+    }
+
+    const textarea = expandedTextareaRef.current;
+    if (!textarea) return;
     let atPosition = -1;
     for (let i = cursorPosition - 1; i >= 0; i--) {
       if (prompt[i] === '@') {
         atPosition = i;
         break;
       }
-      // Stop if we hit whitespace (new word)
-      if (prompt[i] === ' ' || prompt[i] === '\n') {
-        break;
-      }
+      if (prompt[i] === ' ' || prompt[i] === '\n') break;
     }
-
     if (atPosition === -1) {
       console.error('[FloatingPromptInput] @ position not found');
       return;
     }
-
-    // Replace the @ and partial query with the selected agent mention
-    const textareaEl = textarea;
     const beforeAt = prompt.substring(0, atPosition);
     const afterCursor = prompt.substring(cursorPosition);
-
-    // Use nickname or name for display
-    const agentMention = agent.nickname || agent.name;
-    const newPrompt = `${beforeAt}@${agentMention} ${afterCursor}`;
+    const mention =
+      agent.project_agent_id != null
+        ? `@[${agent.project_agent_id}]${displayName}`
+        : `@${displayName}`;
+    const newPrompt = `${beforeAt}${mention} ${afterCursor}`;
     setPrompt(newPrompt);
     setShowAgentPicker(false);
     setAgentPickerQuery("");
-
-    // Focus back on textarea and set cursor position after the agent mention
     setTimeout(() => {
-      textareaEl.focus();
-      const newCursorPos = beforeAt.length + agentMention.length + 2; // +2 for @ and space
-      textareaEl.setSelectionRange(newCursorPos, newCursorPos);
+      textarea.focus();
+      textarea.setSelectionRange(beforeAt.length + mention.length + 1, beforeAt.length + mention.length + 1);
     }, 0);
   };
 
   const handleAgentPickerClose = () => {
     setShowAgentPicker(false);
     setAgentPickerQuery("");
-    // Return focus to textarea
     setTimeout(() => {
-      textareaRef.current?.focus();
+      if (!isExpanded && editableRef.current) editableRef.current.focus();
+      else textareaRef.current?.focus();
     }, 0);
   };
 
   const handleSlashCommandSelect = (command: SlashCommand) => {
-    const textarea = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-    if (!textarea) return;
+    if (!isExpanded && editableRef.current) {
+      const el = editableRef.current;
+      const serialized = serializeContentEditable(el);
+      const offset = getCursorOffsetInSerialized(el);
+      let slashPosition = -1;
+      for (let i = offset - 1; i >= 0; i--) {
+        if (serialized[i] === '/') {
+          slashPosition = i;
+          break;
+        }
+        if (/[\s\n]/.test(serialized[i])) break;
+      }
+      if (slashPosition === -1) {
+        setShowSlashCommandPicker(false);
+        return;
+      }
+      const beforeSlash = serialized.slice(0, slashPosition);
+      const afterCursor = serialized.slice(offset);
+      const newPrompt = command.accepts_arguments
+        ? `${beforeSlash}${command.full_command} `
+        : `${beforeSlash}${command.full_command} ${afterCursor}`;
+      setPrompt(newPrompt);
+      setShowSlashCommandPicker(false);
+      setSlashCommandQuery("");
+      setTimeout(() => editableRef.current?.focus(), 0);
+      return;
+    }
 
-    // Find the / position before cursor
+    const textarea = expandedTextareaRef.current;
+    if (!textarea) return;
     let slashPosition = -1;
     for (let i = cursorPosition - 1; i >= 0; i--) {
       if (prompt[i] === '/') {
         slashPosition = i;
         break;
       }
-      // Stop if we hit whitespace (new word)
-      if (prompt[i] === ' ' || prompt[i] === '\n') {
-        break;
-      }
+      if (prompt[i] === ' ' || prompt[i] === '\n') break;
     }
-
-    if (slashPosition === -1) {
-      console.error('[FloatingPromptInput] / position not found');
-      return;
-    }
-
-    // Simply insert the command syntax
+    if (slashPosition === -1) return;
     const beforeSlash = prompt.substring(0, slashPosition);
     const afterCursor = prompt.substring(cursorPosition);
-    
-    if (command.accepts_arguments) {
-      // Insert command with placeholder for arguments
-      const newPrompt = `${beforeSlash}${command.full_command} `;
-      setPrompt(newPrompt);
-      setShowSlashCommandPicker(false);
-      setSlashCommandQuery("");
-
-      // Focus and position cursor after the command
-      setTimeout(() => {
-        textarea.focus();
-        const newCursorPos = beforeSlash.length + command.full_command.length + 1;
-        textarea.setSelectionRange(newCursorPos, newCursorPos);
-      }, 0);
-    } else {
-      // Insert command and close picker
-      const newPrompt = `${beforeSlash}${command.full_command} ${afterCursor}`;
-      setPrompt(newPrompt);
-      setShowSlashCommandPicker(false);
-      setSlashCommandQuery("");
-
-      // Focus and position cursor after the command
-      setTimeout(() => {
-        textarea.focus();
-        const newCursorPos = beforeSlash.length + command.full_command.length + 1;
-        textarea.setSelectionRange(newCursorPos, newCursorPos);
-      }, 0);
-    }
+    const newPrompt = command.accepts_arguments
+      ? `${beforeSlash}${command.full_command} `
+      : `${beforeSlash}${command.full_command} ${afterCursor}`;
+    setPrompt(newPrompt);
+    setShowSlashCommandPicker(false);
+    setSlashCommandQuery("");
+    const newCursorPos = beforeSlash.length + command.full_command.length + 1;
+    setTimeout(() => {
+      textarea.focus();
+      textarea.setSelectionRange(newCursorPos, newCursorPos);
+    }, 0);
   };
 
   const handleSlashCommandPickerClose = () => {
     setShowSlashCommandPicker(false);
     setSlashCommandQuery("");
-    // Return focus to textarea
     setTimeout(() => {
-      const textarea = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-      textarea?.focus();
+      if (!isExpanded && editableRef.current) editableRef.current.focus();
+      else expandedTextareaRef.current?.focus();
     }, 0);
   };
 
@@ -784,16 +1106,20 @@ const FloatingPromptInputInner = (
     return false;
   };
 
-  // Regex to match @username pattern
-  const AT_MENTION_REGEX = /@(\w+)/;
+  // Match @name or @[project_agent_id]displayName (so onSendToAgent is used when either form is present)
+  const AT_MENTION_REGEX = /@(\w+|\[[^\]]+\][^\s@]*)/;
 
   const handleSend = async () => {
     if (isIMEInteraction()) {
       return;
     }
 
-    if (prompt.trim() && !disabled) {
-      let finalPrompt = prompt.trim();
+    const sourcePrompt =
+      !isExpanded && editableRef.current
+        ? serializeContentEditable(editableRef.current)
+        : prompt;
+    if (sourcePrompt.trim() && !disabled) {
+      let finalPrompt = sourcePrompt.trim();
 
       // Check if prompt contains @ mention and onSendToAgent is provided
       if (onSendToAgent && AT_MENTION_REGEX.test(finalPrompt)) {
@@ -887,15 +1213,21 @@ const FloatingPromptInputInner = (
             
             // Add the base64 data URL directly to the prompt
             setPrompt(currentPrompt => {
-              // Use the data URL directly as the image reference
+              const base =
+                !isExpanded && editableRef.current
+                  ? serializeContentEditable(editableRef.current)
+                  : currentPrompt;
               const mention = `@"${base64Data}"`;
-              const newPrompt = currentPrompt + (currentPrompt.endsWith(' ') || currentPrompt === '' ? '' : ' ') + mention + ' ';
+              const newPrompt = base + (base.endsWith(' ') || base === '' ? '' : ' ') + mention + ' ';
               
-              // Focus the textarea and move cursor to end
               setTimeout(() => {
-                const target = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-                target?.focus();
-                target?.setSelectionRange(newPrompt.length, newPrompt.length);
+                if (isExpanded) {
+                  const t = expandedTextareaRef.current;
+                  t?.focus();
+                  t?.setSelectionRange(newPrompt.length, newPrompt.length);
+                } else {
+                  editableRef.current?.focus();
+                }
               }, 0);
 
               return newPrompt;
@@ -1333,28 +1665,46 @@ const FloatingPromptInputInner = (
 
               </div>
 
-              {/* Prompt Input - Center */}
+              {/* Prompt Input - Center：主输入区用 contenteditable，@ 显示为 span 无长空白；展开栏仍用 Textarea */}
               <div className="flex-1 relative h-full">
-                <Textarea
-                  ref={textareaRef}
-                  value={prompt}
-                  onChange={handleTextChange}
+                {prompt.trim() === "" && (
+                  <div
+                    aria-hidden
+                    className="absolute inset-0 pl-3 py-2.5 pr-20 pointer-events-none text-sm leading-normal text-muted-foreground"
+                  >
+                    {dragActive
+                      ? "Drop images here..."
+                      : projectId
+                        ? "Message Claude (@ for members, / for commands)..."
+                        : "Message Claude (@ for files, / for commands)..."
+                    }
+                  </div>
+                )}
+                <div
+                  ref={editableRef}
+                  contentEditable={!disabled}
+                  suppressContentEditableWarning
+                  onInput={handleEditableInput}
                   onKeyDown={handleKeyDown}
+                  onPaste={handlePaste}
                   onCompositionStart={handleCompositionStart}
                   onCompositionEnd={handleCompositionEnd}
-                  onPaste={handlePaste}
-                  placeholder={
+                  onDragEnter={handleDrag}
+                  onDragLeave={handleDrag}
+                  onDragOver={handleDrag}
+                  onDrop={handleDrop}
+                  className={cn(
+                    "relative z-10 min-h-[2.5rem] pr-20 pl-3 py-2.5 overflow-y-auto whitespace-pre-wrap break-words text-sm leading-normal text-foreground outline-none [&:empty]:before:content-[attr(data-placeholder)] [&:empty]:before:text-muted-foreground",
+                    "transition-all duration-150 h-full border-none rounded-md",
+                    dragActive && "ring-1 ring-primary"
+                  )}
+                  data-placeholder={
                     dragActive
                       ? "Drop images here..."
                       : projectId
                         ? "Message Claude (@ for members, / for commands)..."
                         : "Message Claude (@ for files, / for commands)..."
                   }
-                  disabled={disabled}
-                  className={cn(
-                    "resize-none pr-20 pl-3 py-2.5 transition-all duration-150 h-full bg-white border-none",
-                    dragActive && "border-primary"
-                  )}
                 />
 
                 {/* Action buttons inside input - fixed at bottom right */}

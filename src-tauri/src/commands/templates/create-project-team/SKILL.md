@@ -134,12 +134,24 @@ tauri invoke random_english_name -- '{"gender": "男"}'
 - "My Project 123!" → `my-project-123`
 - "AI Agent 🤖" → `ai-agent`
 
-### 6. 生成随机颜色
+### 6. 创建项目代码目录
+
+在 `$2`（workspace-path）下创建项目代码目录：
+
+```bash
+mkdir -p "$2/{{team-name}}"
+```
+
+例如：`/Users/admin/Workspace/my-project/my-project`
+
+后续所有项目文件都放在这个目录下。
+
+### 7. 生成随机颜色
 
 为 Team Lead 和 PM 各从以下颜色中随机选择一个（两人颜色可相同）：
 - `#FF6B6B`, `#4ECDC4`, `#45B7D1`, `#96CEB4`, `#FFEAA7`, `#DDA0DD`, `#98D8C8`, `#F7DC6F`, `#BB8FCE`, `#85C1E9`
 
-### 7. 创建团队配置文件
+### 8. 创建团队配置文件
 
 获取当前时间戳（毫秒）：
 
@@ -147,12 +159,14 @@ tauri invoke random_english_name -- '{"gender": "男"}'
 date +%s000
 ```
 
-创建目录并写入 config.json：
+创建目录并写入 config.json（放在 ~/.claude/teams/ 下，与项目代码目录分离）：
 
 ```bash
 mkdir -p ~/.claude/teams/{team-name}
 mkdir -p ~/.claude/tasks/{team-name}
 ```
+
+config.json 路径：`~/.claude/teams/{team-name}/config.json`
 
 config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个成员都要显式写 `role_type`）：
 
@@ -177,7 +191,7 @@ config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个
       "prompt": "{{lead_prompt}}",
       "joinedAt": {{current_timestamp}},
       "tmuxPaneId": "",
-      "cwd": "{{workspace_path}}",
+      "cwd": "$2/{{team-name}}",
       "subscriptions": []
     },
     {
@@ -192,7 +206,7 @@ config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个
       "prompt": "{{pm_prompt}}",
       "joinedAt": {{current_timestamp}},
       "tmuxPaneId": "",
-      "cwd": "{{workspace_path}}",
+      "cwd": "$2/{{team-name}}",
       "subscriptions": []
     }
   ]

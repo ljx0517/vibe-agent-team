@@ -10,6 +10,7 @@ import {
   Users
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Avatar } from "./Avatar";
 
 interface AgentPickerProps {
   /**
@@ -151,15 +152,6 @@ export const AgentPicker: React.FC<AgentPickerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [filteredAgents, selectedIndex, onClose, onSelect]);
 
-  // Render agent icon
-  const renderAgentIcon = (agent: Agent) => {
-    // Try to use the agent's icon if available
-    if (agent.icon) {
-      return <span className="text-lg">{agent.icon}</span>;
-    }
-    return <Bot className="h-4 w-4" />;
-  };
-
   // Get display name (prefer nickname over name)
   const getDisplayName = (agent: Agent) => {
     return agent.nickname || agent.name;
@@ -238,9 +230,12 @@ export const AgentPicker: React.FC<AgentPickerProps> = ({
                   : "hover:bg-muted"
               )}
             >
-              <div className="flex-shrink-0 w-8 h-8 flex items-center justify-center rounded-full bg-muted">
-                {renderAgentIcon(agent)}
-              </div>
+              <Avatar
+                avatar={agent.icon}
+                name={getDisplayName(agent)}
+                variant="agent"
+                backgroundColor={agent.color}
+              />
               <div className="flex-1 min-w-0">
                 <div className="font-medium text-sm truncate">
                   {getDisplayName(agent)}
