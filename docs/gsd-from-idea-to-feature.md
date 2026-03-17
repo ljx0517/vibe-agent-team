@@ -24,11 +24,11 @@ npx get-shit-done-cc@latest --claude --local
 
 ### 方式 B：用本仓库自带的 GSD（不依赖 npx）
 
-本仓库已有一份 GSD 参考副本在 `docs/get-shit-done-main/`。在**你的项目根目录**执行：
+本仓库已有一份 GSD 参考副本在 `docs/get-shit-done-team/`。在**你的项目根目录**执行：
 
 ```bash
 cd /path/to/your-project
-node /path/to/vibe-agent-team/main/docs/get-shit-done-main/bin/install.js --claude --local
+node /path/to/vibe-agent-team/main/docs/get-shit-done-team/bin/install.js --claude --local
 ```
 
 （把 `/path/to/vibe-agent-team/main` 换成你本机上的实际路径。）
@@ -110,6 +110,34 @@ node /path/to/vibe-agent-team/main/docs/get-shit-done-main/bin/install.js --clau
 
 ---
 
+### 快捷方式：小任务不想走完整流程？
+
+#### `/gsd:quick` — 快速执行小任务
+
+```
+/gsd:quick 帮我加一个暗黑模式切换按钮
+```
+
+跳过可选的 Agent（如 plan-checker、verifier），直接 plan → execute。适合小改动、bug fix 等无需完整流程的任务。可选 `--discuss`（先讨论）、`--research`（先调研）、`--full`（完整流程含校验）。
+
+#### `/gsd:do` — 自然语言路由
+
+```
+/gsd:do 我想看看项目进度
+```
+
+不用记具体命令名——用自然语言描述你的意图，GSD 会自动路由到合适的命令。
+
+#### `/gsd:autonomous` — 全自动执行
+
+```
+/gsd:autonomous
+```
+
+自动执行剩余所有阶段：discuss → plan → execute，一路到底。可选 `--from N` 从指定阶段开始。
+
+---
+
 ### 第 3 步：随时查看进度——`/gsd:progress`
 
 中途忘了「做到哪了」或「下一步该干啥」，在对话里输入：
@@ -119,6 +147,8 @@ node /path/to/vibe-agent-team/main/docs/get-shit-done-main/bin/install.js --clau
 ```
 
 GSD 会根据 `.planning/` 里的内容告诉你：当前阶段、各阶段完成情况、建议的下一步命令。
+
+也可以用 `/gsd:stats` 查看更详细的项目统计（阶段数、计划数、需求覆盖率、git 提交等）。
 
 ---
 
@@ -144,15 +174,22 @@ GSD 会根据 `.planning/` 里的内容告诉你：当前阶段、各阶段完�
 确认路线图后，对每个 Phase N：
     │
     ├─► /gsd:discuss-phase N   （讨论「这个阶段要做成啥样」）
-    ├─► /gsd:plan-phase N     （出计划并校验）
-    ├─► /gsd:execute-phase N  （自动执行、提交、写 SUMMARY）
-    └─► /gsd:verify-work N    （你验收，有问题就修再验）
+    ├─► /gsd:ui-phase N        （可选：有 UI 的阶段生成 UI-SPEC.md）
+    ├─► /gsd:plan-phase N      （出计划并校验）
+    ├─► /gsd:execute-phase N   （自动执行、提交、写 SUMMARY）
+    ├─► /gsd:verify-work N     （你验收，有问题就修再验）
+    └─► /gsd:ui-review N       （可选：UI 审计）
     │
     ▼
-/gsd:progress      （随时可查「做到哪了、下一步干啥」）
+/gsd:progress | /gsd:stats  （随时可查「做到哪了、下一步干啥」）
     │
     ▼
 /gsd:audit-milestone → /gsd:complete-milestone   （全部阶段做完后收尾）
+
+━━━ 快捷方式 ━━━
+/gsd:quick "小任务"   ← 跳过完整流程，直接 plan → execute
+/gsd:autonomous       ← 全自动执行所有剩余阶段
+/gsd:do "自然语言"    ← 不用记命令名，GSD 自动路由
 ```
 
 ---
@@ -171,6 +208,24 @@ A：若用 `--local`，是「每个项目装一次」：在该项目根执行安
 **Q：已有代码的项目能用吗？**  
 A：能。先在该项目根安装 GSD（`--local`），然后可先跑一次 `/gsd:map-codebase` 让 GSD 分析现有代码库，再跑 `/gsd:new-project`，GSD 会基于现有结构问你「要加什么、改什么」，需求会更有针对性。
 
+**Q：有前端 UI 的阶段怎么办？**  
+A：GSD v1.23+ 新增了 UI 设计工作流。在 plan-phase 之前，可以先跑 `/gsd:ui-phase N` 生成 UI 设计规范（`UI-SPEC.md`），然后 plan-phase 和 execute-phase 会自动参考该规范。执行完后可用 `/gsd:ui-review N` 做 6 维度的视觉审计。
+
+**Q：只想做一个小改动，不想走完整流程？**  
+A：用 `/gsd:quick 你想做的事`，GSD 会跳过可选步骤直接 plan → execute。加 `--full` 走完整流程含校验。
+
+**Q：想记个临时想法或待办？**  
+A：用 `/gsd:note 你的想法`，GSD 会记录下来。之后可以用 `/gsd:note list` 查看所有笔记，`/gsd:note promote N` 把某条笔记升级为正式待办。
+
+**Q：GSD 支持哪些 AI 运行时？**  
+A：Claude Code、OpenCode、Gemini CLI、Codex、Copilot、Antigravity。
+
 ---
 
 按上面步骤：**先安装 GSD（二选一）→ 项目里用 `/gsd:new-project` 把模糊主意变成路线图 → 每个阶段 discuss → plan → execute → verify**，就能在 GSD 的引导下，把一个模糊主意落实成完整功能。
+
+---
+
+## 六、GSD 版本说明
+
+本文档基于 **GSD v1.25.1**（参考源：`docs/get-shit-done-team/`）。GSD 持续迭代，完整命令参考请见 `/gsd:help` 或 `docs/get-shit-done-team/docs/COMMANDS.md`。

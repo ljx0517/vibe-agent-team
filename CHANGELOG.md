@@ -1,8 +1,253 @@
 # CHANGELOG
 
+## [Unreleased] - 2026-03-17
+
+### Author: Jaxon
+
+### 🚀 Task 系统支持 Wave 调度
+
+- **tasks 表新增 `wave` 字段**（`agents.rs`）：可选整数，标记任务所属的执行批次。含自动迁移，兼容已有数据。
+- **Task 结构体**（`task_parser.rs`）：`Task` 和 `ParsedTask` 新增 `wave` 字段。
+- **create_task 命令**（`tasks.rs`）：新增可选参数 `wave`，创建任务时可指定批次。
+- **Wave 感知调度**（`task_scheduler.rs`）：`try_auto_assign_tasks` 只调度当前最小未完成 wave 的任务（wave 为 NULL 的任务始终可调度），同 wave 并行、跨 wave 串行。
+- **【技术拆分】格式支持 wave**（`task_parser.rs`）：解析依赖文本中的 `wave:N` 标记，自动设置任务批次。新增 `extract_wave_and_description` 函数。
+- **前端 Task 类型**（`api.ts`）：`Task` interface 新增可选字段 `wave`。
+
+### 🔧 新增 Skill: plan-to-tasks-bridge
+
+- **`.cursor/skills/plan-to-tasks-bridge/SKILL.md`**：桥接 GSD 规划产出与 Vibe Agent Team 任务系统的核心 Skill。
+  - 将 GSD 的 PLAN.md / ROADMAP.md 转换为系统原生的【技术拆分】格式
+  - 自动生成跨 repo 接口契约（contracts.md）
+  - 按依赖关系分配 Wave 编号（同 wave 并行，跨 wave 串行）
+  - 为每个任务生成包含目标仓库、接口契约引用、完成标准的详细描述
+  - 支持 6 种 role_type 角色映射（backend/frontend/mobile/uiux/qa/teamlead）
+  - 复用已有的 `parse_and_create_tasks_internal` 和 `try_auto_assign_tasks`，无需新增后端代码
+
+### 📄 新增多 Agent 全自动化流水线设计文档
+
+- **docs/multi-agent-auto-pipeline-design.md**：基于多轮讨论，整理了多 Agent 并行全自动完成大型项目的架构设计方案。
+  - 弹性输入设计：支持从一句话模糊想法到完整 PRD 的任意粒度输入
+  - 三阶段流水线：Auto Research/补全 → Auto Execute(多 Agent 并行) → 人工调优
+  - 关键产出物定义：decisions.md(决策记录)、contracts.md(接口契约)、TASK-BRIEF.md(任务简报)
+  - Wave 调度策略：同 wave 并行、跨 wave 串行
+  - **新增**：§八 规划层与执行层的依赖关系分析
+    - 主目录规划唯一依赖：子项目画像(Sub-Project Profile)
+    - Greenfield vs Brownfield 场景区分
+    - map-codebase 定位：服务于子目录执行层，不服务于主目录规划
+    - 完整依赖链设计（文件传递，无运行时耦合）
+  - **新增**：GSD 源码拆分可行性分析及结论（不推荐改造，采用桥接层策略）
+  - GSD 多层级嵌套可行性分析及结论
+  - Vibe Agent Team 已有能力盘点（已完成约 60-70%）
+  - 待构建能力优先级排序(P0-P2)
+
+### 📄 GSD 文档同步更新至 v1.25.1
+
+- **路径统一**：所有文档中 `docs/get-shit-done-main` 引用更新为 `docs/get-shit-done-team`（旧目录已删除，新目录为 GSD v1.25.1 完整克隆）。
+- **docs/gsd-integration-suggestions.md**：新增「§〇 GSD 当前版本与新增能力」章节，覆盖 v1.23-v1.25 新命令（autonomous/do/note/profile-user/ui-phase/ui-review/stats）、新 Agent（ui-researcher/ui-checker/ui-auditor/user-profiler）、Antigravity 运行时、Node repair、canonical_refs、UI Design Contract Gate 等特性。
+- **docs/gsd-from-idea-to-feature.md**：新增「快捷方式」章节（quick/do/autonomous），补充 UI 工作流（ui-phase/ui-review）到流程图，新增 FAQ（UI 阶段、小改动、笔记、运行时支持），新增「§六 GSD 版本说明」。
+- **docs/gsd-frontend-usage.md**：新增「§5 GSD v1.25+ 新增能力」前端集成建议表（autonomous/quick/stats/ui-phase/ui-review/profile-user/note/node repair）。
+- **CHANGELOG.md**：更新 3 处旧路径引用。
+
+## [Unreleased] - 2026-03-16
+
+### Author: Jaxon
+
+### 📄 新增技能 message-humanizer
+
+- **位置**: `.cursor/skills/message-humanizer/SKILL.md`
+- **作用**: 将 GSD 流程中的技术性/系统性消息转换为自然的用户友好语言。
+- **分析基础**: 基于 `docs/get-shit-done-team` 全量 GSD 代码分析（v1.25.1），覆盖 Stage Banners（~25条）、Agent Spawning（~10条）、Checkpoint 提示（~8条）、进度状态（~15条）、CLI 错误（~80条）、健康检查（~15条）、Context 警告等全部消息类型。
+- **内容**: 8 大转换规则表（Stage Banners / Agent Spawning / Checkpoint / 进度状态 / Context 警告 / 错误消息 / 通用术语 / 应移除内容）+ 3 个完整转换示例。
+
+### 🔧 项目初始化自动安装 message-humanizer skill
+
+- **位置**: `src-tauri/src/commands/storage.rs` — `execute_project_team_skill` 函数
+- **内容**: 在初始化项目时（步骤 2e），将 `message-humanizer` skill 自动安装到 `working_dir/.claude/skills/message-humanizer/SKILL.md`，使项目内所有 Agent 均可使用消息自然化能力。
+
 ## [Unreleased] - 2026-03-12
 
 ### Author: Jaxon
+
+### 📝 detect_requirement_intent 注释说明
+
+- **位置**: `src-tauri/src/commands/requirements.rs`
+- **内容**: 为 `detect_requirement_intent` 增加文档注释，标明该 Tauri 命令当前未被前端使用，后续可能移除。
+
+### 📄 新增技能 detect-requirement-intent
+
+- **位置**: `.cursor/skills/detect-requirement-intent/SKILL.md`
+- **作用**: 从用户输入判断是否表达「新建项目/需求」意图，并在是时抽取项目名（`Option<String>`）。
+- **内容**: 意图匹配 pattern（中英文）、抽取规则（pattern 后按空白与「的一个款」切分）、泛用词过滤列表、示例与检查清单；并说明本项目中对应实现为 `requirements.rs` 的 `detect_requirement_intent` Tauri command。
+
+### ✨ 项目聊天「多角色讨论 → 整合最佳方案」完整实现
+
+- **2.1 Prompt 微调**（已有）：首轮广播 + 综合提示已明确「整合最佳方案、不向用户追问」。
+- **2.2 入口说明**：项目聊天输入区上方增加一行说明（Info 图标 + 文案）：「不 @ 某人时，全体成员会参与讨论多轮，最后由 Team Lead 整合成一条最佳方案给您。」
+- **2.3 综合结论 UI 区分**：
+  - **后端**（`message_middleware.rs`）：新增 `AWAITING_SYNTHESIS`；`run_broadcast_synthesis` 发送前登记 `(project_id, run_id)`；`handle_outgoing` 保存该 run 的首条 Response 时写入 `message_type='synthesis'` 并移除登记，综合结论不再转发给其他成员。
+  - **前端**（`ProjectChatView`）：`message_type === 'synthesis'` 时显示标签「综合结论」、气泡样式为翠绿边框/背景。
+- **文档**：`docs/project-chat-integrate-best-plan.md` 已更新为 2.1～2.3 完成状态。
+
+### 📄 2-generate-tasks 对「PRD 根本性不完整」的升级逻辑
+
+- **新增**：`docs/2-generate-tasks-prd-escalation.md` — 说明 2-generate-tasks 如何判断 PRD 根本性不完整并 escalate 到 1-create-prd。
+- **结论**：文档未给出硬性 checklist，判断为**程度裁量**——能通过 1～2 轮 A/B/C/D 澄清则在本 agent 追问（CRITICAL）；否则视为 fundamentally broken 并交给 1-create-prd 重做需求/范围。
+
+### 📄 1-create-prd Agent 分析
+
+- **新增**：`docs/1-create-prd-analysis.md` — 对 liteagents 中 **1-create-prd** Agent 的完整分析（基于 docs/liteagents-main 四套包）。
+- **内容**：定位与用途、在 GSD/工作流中的位置、三阶段流程（Input → Elicitation 最多 2 轮 10 问 → Generate/Review/Present）、PRD 文档结构、CRITICAL RULES、四套包元数据差异、与 vibe-agent-team/GSD 的对照建议。
+
+### 📄 docs/liteagents-main 目录分析
+
+- **新增**：`docs/liteagents-main-directory-analysis.md` — 对 `docs/liteagents-main`（liteagents 项目快照）的目录与模块分析。
+- **内容**：项目定位、顶层结构、installer/packages/tools/docs/scripts 说明、四套工具包（claude/ampcode/opencode/droid）差异、11 Agent 与 22 命令/技能、Hot Memory 流程、与 vibe-agent-team 的对照。
+
+### ✨ 全员广播包含 Team Lead
+
+- **需求**：项目聊天中「全员」应包含 Team Lead，即未 @ 任何人时，Team Lead 与所有 teammate 都会收到消息并启动进程参与群聊讨论。
+- **实现**：
+  - **message.rs**：新增 `list_project_members_for_broadcast(conn, project_id)`，返回该项目下 `role_type IN ('teamlead', 'teammate')` 的 (agent_id, project_agent_id)，按 Team Lead 优先、再按 name 排序。`send_message` 在无 @ 时改用该函数作为广播列表，不再仅用 `list_project_teammates`。
+  - **message_middleware.rs**：群聊讨论转发（`handle_broadcast_discussion_forward`）中改用 `list_project_members_for_broadcast`，使某成员回复时也会转发给 Team Lead 及其他成员，保持全员参与一致。
+
+### ✨ 项目聊天未 @ 某人时改为转发给全体 teammate（群聊讨论）
+
+- **需求**：在项目聊天窗口发送消息时，若没有 @ 某个 teammate，则将该消息转发给项目中**所有** teammate（广播），各成员按角色参与讨论，可多轮进行。
+- **实现**（**src-tauri/src/commands/message.rs**）：
+  - 新增 `list_project_teammates(conn, project_id)`：查询该项目下所有 `role_type = 'teammate'` 的 (agent_id, project_agent_id)。
+  - `send_message` 在无 @ 时先取 teammate 列表；若列表非空则走**广播**分支：对每个 teammate 发送带「群聊讨论」前缀的提示（请从角色出发给出建议、其他成员也会参与），保存一条用户消息，`target_name` 为「全体成员」。
+  - 不设固定延迟自动综合：讨论可多轮进行，由用户根据需要再 @ Team Lead 等请求综合建议。
+  - 若项目下没有 teammate，则保持原逻辑：按 BMAD/GSD 是否未完成路由到 PM 或 Team Lead。
+
+### ✨ 群聊讨论中 agent 回复自动转发给其他成员（未运行则自动 start）
+
+- **需求**：广播讨论里 A 回复 A-s1、B 回复 B-s1、C 回复 C-s1 时，每条回复应转发给**其他** teammate（如 A-s1 发给 B 和 C），以便各自基于「看到别人说了什么」产生第二轮 A-s2、B-s2、C-s2，实现多轮讨论。
+- **实现**（**src-tauri/src/commands/message_middleware.rs**）：
+  - 在 `handle_outgoing` 保存一条 response 后，若该项目下存在「该回复之前」的全体成员广播用户消息，则判定处于群聊讨论，调用 `handle_broadcast_discussion_forward`。
+  - 取 `list_project_teammates` 并排除当前回复的 sender，对每个其他成员：拼「【群聊·{sender_name} 的回复】\n\n{content}」作为用户消息注入其进程；若对方未运行则先 `start_teammate_agent_core` 再转发（采用「未运行也自动 start 再转发」）。
+  - **message.rs**：`list_project_teammates` 改为 `pub(crate)` 供 middleware 使用。
+
+### ✨ 项目聊天消息按项目隔离（事件通道 + 后端过滤）
+
+- **需求**：每个项目聊天窗口只展示、只接收该项目的消息，不在前端混入其他项目消息。
+- **实现**：
+  - **后端**（**message_middleware.rs**）：发送新消息时改为按项目发射事件 `new-message:{project_id}`，不再使用全局 `new-message`，这样只有订阅了该 project_id 的窗口会收到。
+  - **前端**（**ProjectChatView.tsx**）：订阅 `new-message:${projectId}`，只收当前项目的新消息，移除对 payload.project_id 的过滤（通道已隔离）。
+  - **后端**（**message.rs** / **message_middleware.rs**）：所有消息的查询、保存、广播讨论与综合均带 `project_id` 条件，数据层面按项目隔离。
+
+### ✨ 群聊讨论最大轮数 + 达限自动综合（环境变量配置）
+
+- **需求**：限制讨论轮数防止无限转发；达到最大轮数后自动触发一次「统一结论」，由 Team Lead 综合讨论内容给出最佳建议。
+- **实现**：
+  - **最大轮数**：通过环境变量 `BROADCAST_MAX_ROUNDS` 配置，默认 `6`。轮数 = ceil(该广播后的回复条数 / 项目 teammate 数)；当 round > max_rounds 时不再把新回复转发给其他成员。
+  - **达限综合**：首次达到超限的那条回复处理时，仅一次触发综合任务：取该广播之后的所有 response，拼成「用户问题 + 成员讨论回复」，发给该项目 Team Lead，请求「综合以上内容给用户一份统一结论/最佳建议」；用静态 set 记录已综合的 (project_id, broadcast_created_at)，避免同一广播多次综合。
+  - **message.rs**：新增 `pub(crate) fn get_responses_after` 供综合时查询回复列表。
+  - **message_middleware.rs**：`broadcast_max_rounds()` 读 env、`handle_broadcast_discussion_forward` 内算轮数并分支；`run_broadcast_synthesis` 执行综合并发送给 Team Lead。
+
+### 🐛 修复 @某人后按 backspace 弹出 Agent Picker 时搜索框显示 [uuid]人名
+
+- **问题**：输入 @ 并已选择成员（如哈珀）后，再按 backspace 会弹出 Agent Picker，其「Search agents」输入框里错误显示为 `[671c05aa-4a6d-489f-9392-2d06983335dd]哈珀` 等原始序列化格式。
+- **原因**：打开 Picker 时把「@ 到光标」的整段序列化字符串（含 `@[id]displayName`）直接作为 `agentPickerQuery` 传入，未剥离 `[id]` 前缀。
+- **修复**（**FloatingPromptInput.tsx**）：新增 `mentionSliceToSearchQuery(slice)`，将 `[uuid]displayName` 转为仅 `displayName`；在 contenteditable 的 `syncFromContentEditable` 与 textarea 的 `handleTextChange` 中设置 `agentPickerQuery` 时均通过该函数处理，使搜索框只显示人名或用户已输入的查询文本。
+
+### ✨ 项目聊天主输入区改为 contenteditable，根治 @teammate 后长空白
+
+- **问题**：输入框里 @ 选择队友后名称后仍有一大段空白（此前用零宽字符占位效果仍不理想，因 textarea 与镜像层叠加存在布局差异）。
+- **方案**：主输入区（非展开）改为 **contenteditable**：@ 提及以不可编辑的 `<span data-mention>` 渲染为「@displayName」，不包含 UUID 文本，从根源消除长空白；发送时将 DOM 序列化为 `@[uuid]displayName` 传给后端。
+- **实现**（**FloatingPromptInput.tsx**）：
+  - 新增 `parsePromptToSegments` / `setEditableContentFromPrompt` / `serializeContentEditable` / `getCursorOffsetInSerialized` / `insertMentionSpanAtSelection` / `placeCursorAtEnd` 等工具，实现 prompt 字符串与 contenteditable DOM 的双向同步。
+  - 主输入区由「镜像 div + 透明 textarea」改为单一 `contenteditable` div；展开栏仍用 Textarea，逻辑分支按 `isExpanded` 区分。
+  - AgentPicker / FilePicker / SlashCommand 选择后，在非展开时向 contenteditable 插入节点或通过序列化 setPrompt 再由 effect 回写；handleSend 时非展开从 contenteditable 序列化取最新内容。
+  - @ 提及 span 使用 `mention-inline bg-primary/10 text-primary rounded` 样式区分。
+
+### 🐛 修复 @teammate 后输入框不显示人名
+
+- **问题**：选择 @ 的队友后，输入框里没有正确显示所 @ 的人名。
+- **原因**：打开 AgentPicker 后焦点/选区移到下拉，插入 mention 时用的是 Picker 上的选区，插到了错误位置；且 setPrompt 异步导致 sync effect 用旧 prompt 覆盖了 contenteditable。
+- **修复**（**FloatingPromptInput.tsx**）：打开 @ 选择器时保存当前选区到 `savedSelectionRangeRef`；在 handleAgentSelect 中先 focus contenteditable、恢复该选区再执行插入；并增加 `skipNextSyncRef`，程序化插入后跳过下一次 prompt→editable 同步，避免被旧 prompt 覆盖。
+
+### 🐛 修复 @ 后显示「@@人名」双 @
+
+- **问题**：选择 @ 的队友后输入框显示「@@哈珀」等双 @。
+- **原因**：保存的是光标选区（折叠），插入时在已有「@」之后插入 mention span「@哈珀」，未替换原「@」及已输入查询。
+- **修复**：新增 `getRangeForSerializedOffsets(container, start, end)`，按序列化偏移在 contenteditable 内创建 Range。打开 Picker 时用「从 @ 到当前光标」的区间（刚输入 @ 时为 [offset-1, offset]，输入了查询时为 [atPos, offset]）保存为替换范围；选择队友后恢复该 Range 再插入，用 mention span 整体替换「@」+ 查询，只保留一个「@人名」。
+
+### ✨ 统一头像展示逻辑（Avatar 组件）
+
+- **需求**：聊天消息、成员列表、Agent 选择器等处的头像展示逻辑分散，需统一以便样式与行为一致；并兼容 Font 图标、首字母、图片 URL、Emoji 等多种形式；teammate/agent 的 `color` 字段仅作背景色，不误当英文名首字母显示。
+- **实现**：
+  - 新增 **Avatar** 组件（`src/components/Avatar.tsx`）：接收 `avatar`、`name`、`variant`、可选 `backgroundColor`，按优先级渲染：(1) 图片 URL → `<img>`；(2) ICON_MAP key → Lucide Font 图标；(3) `avatar` 为 hex 颜色（`#xxx`）时仅作背景、内容用 `name` 首字母，不把颜色当首字母；(4) 其它非空字符串 → 直接显示（Emoji/文本）；(5) 否则 → `name` 首字母。`backgroundColor`（agent/teammate 的 color）优先作为圆形背景。
+  - **ProjectChatView**：消息头像传 `sender_color` 为 `backgroundColor`；**Member** 类型增加 `color?: string`。
+  - **AgentPicker**：传 `agent.color` 为 `backgroundColor`。
+  - **ThreeLevelLayout**：Agent→Member 映射时写入 `color`，成员头像传 `member.color` 为 `backgroundColor`。
+
+### ✨ @ 选择器按 project_agent_id 插入，展示为人名，避免同名 @ 错人
+
+- **需求**：@ 选择器插入的应是 `project_agent_id`，展示仍为「@人名」，这样同名成员也不会 @ 错人。
+- **实现**：
+  - **前端**（**FloatingPromptInput**）：选择成员时若有 `project_agent_id` 则插入 `@[project_agent_id]displayName`，否则回退为 `@displayName`；输入框用镜像层显示 `@displayName`（不显示 uuid），发送/存储仍为完整格式。
+  - **前端**（**ProjectChatView**）：消息列表展示用 `displayMentionContent()` 将 `@[project_agent_id]displayName` 替换为 `@displayName`；`parseTargetNameFromContent` 支持从两种格式解析展示名用于「You → @某人」。
+  - **后端**（**message.rs**）：`parse_target_project_agent_id` 解析 `@[uuid]`，优先按 `project_agent_id` 查 `project_agents` 得到 `agent_id` 再路由；保留按 name/nickname 的 fallback。
+  - **后端**（**message_middleware.rs**）：`MessageTarget::ProjectAgentId(pa_id)`，`parse_message_target` 优先匹配 `@[uuid]`；`handle_incoming` / `handle_outgoing` / `handle_mention_forward` / `forward_to_target` 均支持按 project_agent_id 解析与转发。
+
+### 🐛 send_message：@ 按昵称匹配项目成员，teammate 进程能正确启动
+
+- **问题**：在项目聊天里 @克洛伊 等使用昵称发消息时，后端只按 `agents.name` 查找，昵称（如「克洛伊」）与 name 不一致时返回「Agent @克洛伊 not found」，teammate Claude 进程不会启动。
+- **修复**（**message.rs**、**message_middleware.rs**）：
+  - `find_agent_by_name` 改为按 `a.name = ? OR a.nickname = ?` 匹配，与前端 @ 选择器插入的「nickname || name」一致；返回展示名用 `COALESCE(a.nickname, a.name)`。
+
+### 🐛 项目聊天：@某人 发消息时消息仍显示，发送失败时保留并标为「发送失败」
+
+- **问题**：在项目聊天里 @某人 发送消息时，若后端报错（如找不到该成员），前端会移除乐观消息，导致聊天窗口看不到用户发出的内容。
+- **修复**（**ProjectChatView.tsx**）：
+  - 发送失败时不再从列表中移除该条消息，改为保留并标记 `_error`，在气泡旁显示「发送失败」，hover 可看具体错误信息。
+  - 乐观消息增加从内容解析的 `target_name`（首个 @ 提及），使「You → @某人」在发送中/失败时也能正确展示。
+
+### ✨ 任务看板：主列按 Wave、移除 PBL 列，支持「当前波执行中、下一波可提前整理」
+
+- **需求**：看板以 Wave 为里程碑（一波内任务全部完成再进入下一波）；teammate 执行当前 wave 时，PM/Team Lead 可继续对话整理下一 wave 任务；移除 PBL 列，每个 wave 单独一列展示。
+- **实现**（**TaskBoard.tsx**）：
+  - **主列改为 Wave**：看板主轴由「状态列」改为 **Wave 1 | Wave 2 | … | 普通任务**，每个 wave 一列；无 GSD 计划时也预先显示空的 **Wave 1** 列，便于 PM/Team Lead 整理第一波任务。
+  - **移除 PBL/Backlog 整列**：不再单独设全幅 Backlog 列；草稿任务仅在「普通任务」列内以「草稿」子列展示。
+  - **列内状态子列**：每列内为 待领取 | 执行中 | 测试中 | 已完成 | 已中断；普通任务列额外增加「草稿」子列。
+  - **数据**：`buildWaveList(gsdPlans)` 得到 wave 序号列表并追加 `'task'`；`getBoardItemsByWaveAndStatus(wave, status)` 按 wave + status 筛任务与 GSD 计划；Wave 列仅展示 GSD 计划，普通任务列仅展示 tasks。
+- **体验**：下一 wave 列始终可见，PM/Team Lead 可在对话中提前整理下一波任务，与「当前波执行中」并行。
+
+### ✨ 任务看板支持 GSD 计划与 Wave 分组（Wave 内并行、Wave 间串行）
+
+- **背景**：GSD 流程中 gsd-planner 按依赖分配 wave；Wave 内可并行执行，Wave 间串行（前一 Wave 完成后才调度下一 Wave）。看板需体现该模型以便用户理解执行顺序。
+- **设计**：新增 **docs/gsd-board-wave-design.md**，说明看板修改目标与实现要点（统一展示任务 + GSD 计划、Wave 可见、事件刷新）。
+- **实现**：
+  - **TaskBoard.tsx**：并行加载 `listTasks` 与 `listGsdPlans`；监听 `gsd-assignment:{projectId}` 以刷新 GSD 列表。
+  - 引入 **BoardItem** 联合类型（`task` | `gsd`），按 status 合并任务与 GSD 计划；列内按 **Wave 分组**（Wave 1 → Wave 2 → … → 普通任务）展示，同一 Wave 内多卡片表示「可并行」。
+  - **GsdPlanCard**：展示 plan 的 objective、Wave 标签、phase_dir/plan_id、执行人；仅展示用，无编辑/删除（生命周期由 GSD 与调度器驱动）。
+  - 顶部统计：有 GSD 计划时显示「共 X 个任务、Y 个 GSD 计划」。
+
+### ✨ 项目聊天气泡支持 Markdown 渲染与代码块语法高亮
+
+- **需求**：项目聊天窗口（ProjectChatView）中消息气泡内容支持 Markdown 渲染，便于展示加粗、列表、链接、代码等格式；代码块需带语言高亮。
+- **实现**：在 `src/components/ProjectChatView.tsx` 中引入 `react-markdown`、`remark-gfm`、`react-syntax-highlighter`（Prism）与 `getClaudeSyntaxTheme`；将原先的纯文本改为 `ReactMarkdown` 渲染，并为 `code` 组件区分行内与块级，块级代码块使用 `SyntaxHighlighter` + 当前主题的 Claude 语法主题；用户气泡（蓝底白字）使用 `prose-invert` 与链接/行内代码浅色样式，Agent 气泡沿用默认 prose；代码块容器增加 `[&_pre]:overflow-x-auto`、`[&_pre]:rounded` 以适配气泡内展示。
+
+### 🔧 gsd-next-step-guide：从「引导执行」改为「自动执行」
+
+- **需求**：用户问「下一步」「GSD 流程怎么走」时，不希望只被引导去执行某条命令，而是由 Agent 根据意图**直接自动执行**对应的 GSD 命令。
+- **实现**：修改 `src-tauri/src/commands/templates/gsd-next-step-guide/SKILL.md`：
+  - 标题与描述改为「GSD 下一步自动执行」；触发场景不变（不知道下一步、卡住、问流程等）。
+  - 状态判断逻辑与决策表保留；将「建议的下一条命令」改为「下一步命令（需自动执行）」。
+  - **执行要点**：结论先行后，**直接执行**该命令——优先通过 `mcp_task` 调用对应 GSD 子流程（gsd-planner、gsd-executor、gsd-roadmapper 等）；若无可用 subagent 则按 GSD workflow 文档在本轮执行相应步骤。不再仅输出「请在 Composer 中执行 /gsd:xxx」。
+  - 示例改为「示例行为（自动执行）」：说明正在执行哪一步并实际调用对应流程。
+- **与本项目关系**：新建/初始化、discuss/plan/execute 等下一步均改为「自动执行」对应流程，无需用户再手动输入 slash 命令。
+
+### ✨ gsd-next-step-guide：有 map-codebase 提示时自动执行 /gsd:map-codebase
+
+- 在「如何判断下一步」中增加优先分支：若存在 **map-codebase 相关提示**（系统提示、注入上下文或流程中建议「先 map codebase」「run map-codebase first」等），则**优先**自动执行 `/gsd:map-codebase`，不继续走后续状态表。
+- 执行要点与示例行为中补充：有 map-codebase 提示时，调用 `gsd-codebase-mapper` 或按 map-codebase workflow 执行。
+
+### 🔧 模板重命名：gsd-new-project-guide → gsd-next-step-guide
+
+- 将 `src-tauri/src/commands/templates/gsd-new-project-guide/` 重命名为 `gsd-next-step-guide`，与 skill 名称及「下一步引导」语义一致。
+- 更新 `storage.rs` 中安装路径与 `include_str!` 路径；更新 `message_middleware.rs` 中注入提示的 skill 名称；更新 `CHANGELOG.md`、`docs/gsd-frontend-usage.md` 中相关描述。
+- 新建项目且启用 GSD 时，安装到 `项目/.claude/skills/gsd-next-step-guide/`。
 
 ### ✨ 新增 GSD 下一步引导 Skill（gsd-next-step-guide）
 
@@ -12,7 +257,7 @@
   - **触发场景**：用户表示「不知道下一步」「卡住了」「GSD 流程怎么走」或询问「该 discuss 还是 plan」「先 plan 还是先 execute」等。
   - **逻辑**：根据当前项目状态（有无 .planning/、PROJECT.md、ROADMAP.md、当前阶段、CONTEXT/PLAN/SUMMARY 数量、UAT gaps）判断应执行的下一条 GSD 命令，并给出唯一主建议（new-project / discuss-phase N / plan-phase N / execute-phase N / plan-phase N --gaps / new-milestone / complete-milestone 等）。
   - **回复**：结论先行 + 明确的一条命令（代码块）+ 简洁引导语气；可选建议先 `/gsd:progress` 查看完整进度与多选项。
-- **与 gsd-new-project-guide 的关系**：后者仅在「想新建项目/初始化 GSD」时引导到 `/gsd:new-project`；本 skill 在「不知道下一步做什么」时根据状态引导到任意合适的下一步。
+- **本 skill（gsd-next-step-guide）**：在「想新建项目/初始化 GSD」时引导到 `/gsd:new-project`，在「不知道下一步做什么」时根据状态引导到任意合适的下一步。
 
 ### ✨ 项目聊天中通过自然语言或 GSD 引导触发 /gsd:new-project
 
@@ -21,7 +266,7 @@
   - **后端 message_middleware**：新增 `is_gsd_incomplete(project_path)`（.planning 存在但缺 PROJECT.md 或 ROADMAP.md）；新增 `wants_gsd_new_project(content)`，识别显式 `/gsd:new-project` 或自然语言（如「新建项目」「初始化新项目」「gsd 流程」「想用 gsd 立项」等）。当项目 `gsd_enabled` 且（GSD 未完成或用户表达想跑 new-project）时，向发往 PM/Team Lead 的消息注入系统提示：建议用户在 Cursor 的 Composer/Chat 中执行 `/gsd:new-project`。
   - **路由**：无 @ 时，若 GSD 未完成（与 BMAD 对称）优先路由到 PM，由 PM 给出 /gsd:new-project 建议。`message.rs` 的 `send_message` 与 `message_middleware` 均读取 `gsd_enabled` 并据此做 PM 路由与提示注入。
   - **前端 ProjectChatView**：在「BMAD 引导」旁新增「GSD 引导」按钮（Sparkles 图标、琥珀色），点击发送「请按 GSD 流程帮我初始化新项目，下一步该执行什么命令？」，走上述路由与提示，PM/Team Lead 会回复建议执行 `/gsd:new-project`。
-  - **Skill 实现（更易维护）**：新增 **gsd-new-project-guide** skill 模板（`templates/gsd-new-project-guide/SKILL.md`），创建项目且勾选「启用 GSD 流程」时自动安装到 `项目/.claude/skills/gsd-new-project-guide/`。中间件注入的提示改为「请参考并遵循已安装的 skill gsd-new-project-guide 回复」，PM/Team Lead 按 skill 内说明统一给出「在 Cursor 中执行 /gsd:new-project」的引导；话术与示例集中在 skill 文件中，后续只需改 skill 即可，无需改 Rust。
+  - **Skill 实现（更易维护）**：新增 **gsd-next-step-guide** skill 模板（`templates/gsd-next-step-guide/SKILL.md`），创建项目且勾选「启用 GSD 流程」时自动安装到 `项目/.claude/skills/gsd-next-step-guide/`。中间件注入的提示改为「请参考并遵循已安装的 skill gsd-next-step-guide 回复」，PM/Team Lead 按 skill 内说明统一给出「在 Cursor 中执行 /gsd:new-project 或其它合适的下一步命令」的引导；话术与示例集中在 skill 文件中，后续只需改 skill 即可，无需改 Rust。
 - **使用方式**：① 点击「GSD 引导」；② 或输入「我想新建项目」「帮我初始化 GSD」「/gsd:new-project」等，系统会引导到 PM 并给出在 Cursor 中执行该命令的说明。
 
 ### ✨ Teammate 配置仓库与分支时自动 clone 代码
@@ -70,7 +315,7 @@
 
 ### 📋 从模糊主意到完整功能：GSD 安装与使用指引
 
-- **文档**：新增 `docs/gsd-from-idea-to-feature.md`，面向「只有一个模糊主意、想用 GSD 引导成完整功能」的场景：安装 GSD（npx 或本仓库 docs/get-shit-done-main）、用 Claude 的注意事项、从 `/gsd:new-project` 到 discuss/plan/execute/verify 的完整流程与常见问题。
+- **文档**：新增 `docs/gsd-from-idea-to-feature.md`，面向「只有一个模糊主意、想用 GSD 引导成完整功能」的场景：安装 GSD（npx 或本仓库 docs/get-shit-done-team）、用 Claude 的注意事项、从 `/gsd:new-project` 到 discuss/plan/execute/verify 的完整流程与常见问题。已更新补充 v1.25.1 新特性（quick/autonomous/do/ui-phase/ui-review/stats/note 等命令）。
 
 ### 📋 GSD 集成到本项目的建议
 
@@ -78,7 +323,7 @@
 
 ### 📋 Get Shit Done (GSD) 项目代码与原理分析
 
-- **文档**：在 `docs/get-shit-done-main/ANALYSIS.md` 新增 GSD 项目分析文档。
+- **文档**：GSD 项目分析文档（原 `docs/get-shit-done-main/ANALYSIS.md`，该目录已移除，完整 GSD 参考源现为 `docs/get-shit-done-team/`）。
 - **内容**：梳理 GSD 定位（元提示 + 上下文工程 + 规格驱动）、五层架构（命令→工作流→工具→Agent）、核心原理（上下文工程、多 Agent 编排、Wave 执行、原子提交、XML Plan）、以及代码结构（install.js、gsd-tools.cjs、lib/*.cjs、workflows、agents、templates）。
 - **用途**：便于在 vibe-agent-team 中借鉴 GSD 的流程与设计，或与 BMAD/消息路由等文档结合使用。
 

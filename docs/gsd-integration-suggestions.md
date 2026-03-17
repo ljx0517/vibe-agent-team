@@ -2,7 +2,27 @@
 
 > 在现有 BMAD + 消息路由 + 项目创建流程基础上，如何把 Get Shit Done (GSD) 集成进本应用。  
 > 作者：Jaxon  
-> 日期：2025-03-10
+> 日期：2025-03-10  
+> 更新：2026-03-17（同步 GSD v1.25.1 新特性，路径引用更新为 `docs/get-shit-done-team`）
+
+---
+
+## 〇、GSD 当前版本与新增能力（v1.25.1）
+
+自本文档初稿以来，GSD 已从 v1.22.x 演进到 **v1.25.1**，主要新增：
+
+| 版本 | 新增命令/能力 | 说明 |
+|------|-------------|------|
+| v1.23 | `/gsd:ui-phase`, `/gsd:ui-review`, `/gsd:stats` | UI 设计契约生成 + 6 维视觉审计 + 项目统计；新增 Copilot 运行时支持 |
+| v1.24 | `/gsd:quick --research`, `inherit` 模型配置 | Quick 模式支持调研；模型配置可继承父级 |
+| v1.25 | `/gsd:autonomous`, `/gsd:do`, `/gsd:note`, `/gsd:profile-user` | 全自动执行剩余阶段；自然语言路由到 GSD 命令；快速记录笔记；开发者行为画像（8 维度） |
+| v1.25 | 新增 Agent | `gsd-ui-researcher`, `gsd-ui-checker`, `gsd-ui-auditor`, `gsd-user-profiler` |
+| v1.25 | Antigravity 运行时 | 新增支持 Antigravity AI agent runtime |
+| v1.25 | Node repair | 任务失败时的 RETRY/DECOMPOSE/PRUNE 自动恢复机制 |
+| v1.25 | canonical_refs | CONTEXT.md 中强制引用规范，避免上下文漂移 |
+| v1.25 | UI Design Contract Gate | plan-phase 中自动检测前端阶段并提示生成 UI-SPEC |
+
+**参考源**：`docs/get-shit-done-team/`（v1.25.1 完整克隆）
 
 ---
 
@@ -27,7 +47,7 @@
 
 - 在「项目设置」或帮助里增加说明：若希望在本项目使用 GSD，请在项目根目录执行：
   - `npx get-shit-done-cc@latest --claude --local`
-- 或把 `docs/get-shit-done-main` 拷到某处，在项目根执行：`node /path/to/get-shit-done-main/bin/install.js --claude --local`
+- 或把 `docs/get-shit-done-team` 拷到某处，在项目根执行：`node /path/to/get-shit-done-team/bin/install.js --claude --local`
 - 不改 DB、不改创建流程、不改 UI。
 
 **优点**：零开发量，立刻可用。  
@@ -46,7 +66,7 @@
 - 在**创建项目后台任务**中，BMAD 安装步骤之后（或并行）增加：
   - 若 `gsd_enabled == true`，在 `workspace_path` 下执行 GSD 安装：
     - **方式 A**：`npx get-shit-done-cc@latest --claude --local`（需在 `workspace_path` 下执行，即 `current_dir(workspace_path)`），无需打包 GSD 源码。
-    - **方式 B**：若希望不依赖 npm、可离线，把 `docs/get-shit-done-main` 打包进应用资源，在安装阶段用 `node <资源路径>/bin/install.js --claude --local`，且 `current_dir(workspace_path)`。
+    - **方式 B**：若希望不依赖 npm、可离线，把 `docs/get-shit-done-team` 打包进应用资源，在安装阶段用 `node <资源路径>/bin/install.js --claude --local`，且 `current_dir(workspace_path)`。
 - 安装失败不阻塞项目创建（与 BMAD 一致），仅打日志或在前端 progress 里提示「GSD 安装失败，可稍后在项目根手动执行 npx get-shit-done-cc --claude --local」。
 
 **2.2 安装命令实现要点（Rust）**
@@ -128,7 +148,7 @@
 ### 3.4 依赖与打包
 
 - 若用 **npx get-shit-done-cc**：需保证运行环境有 Node/npx；与 BMAD 一致。
-- 若用 **bundled install.js**：需把 `docs/get-shit-done-main` 中至少 `bin/install.js`、`commands/`、`get-shit-done/`、`agents/` 等随应用分发（例如 Tauri 的 `resources` 或打包进二进制），并处理好路径（多平台、无 Node 时需回退到 npx 或提示用户安装 Node）。
+- 若用 **bundled install.js**：需把 `docs/get-shit-done-team` 中至少 `bin/install.js`、`commands/`、`get-shit-done/`、`agents/` 等随应用分发（例如 Tauri 的 `resources` 或打包进二进制），并处理好路径（多平台、无 Node 时需回退到 npx 或提示用户安装 Node）。
 
 ---
 
@@ -145,7 +165,7 @@
    - 再补方案 3 的文案与可选的项目状态展示（GSD 已安装/未初始化/已初始化）。
 
 4. **文档**  
-   - 在 `docs/bmad-pm-integration.md` 旁增加 `docs/gsd-integration.md`（或把本建议整理成用户向的「如何启用 GSD」），并链到 `docs/get-shit-done-main/README.md` 与 `ANALYSIS.md`。
+   - 在 `docs/bmad-pm-integration.md` 旁增加 `docs/gsd-integration.md`（或把本建议整理成用户向的「如何启用 GSD」），并链到 `docs/get-shit-done-team/README.md`。
 
 ---
 

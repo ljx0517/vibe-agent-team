@@ -107,7 +107,24 @@ useEffect(() => {
 
 这样即可完整使用 GSD 任务源 + 最小运行时分配表，并与现有任务看板并列或融合展示。
 
-## 5. 在项目聊天中通过自然语言触发 /gsd:new-project
+## 5. GSD v1.25+ 新增能力（前端可关注）
+
+GSD v1.25.1 相比初版新增了以下能力，前端集成时可考虑：
+
+| 新能力 | 前端集成建议 |
+|--------|------------|
+| `/gsd:autonomous` 全自动执行 | 可在看板/项目视图增加「自动执行剩余阶段」按钮 |
+| `/gsd:quick` 快速任务 | 可在聊天输入框旁增加「Quick Task」快捷入口 |
+| `/gsd:stats` 项目统计 | 可在项目概览页展示阶段数、计划数、需求覆盖率等统计 |
+| `/gsd:ui-phase` UI 设计契约 | 前端阶段执行前可提示「是否先生成 UI-SPEC」 |
+| `/gsd:ui-review` UI 审计 | 前端阶段完成后可提示「是否做 UI 审计」 |
+| `/gsd:profile-user` 开发者画像 | 可在设置页展示用户行为画像（8 维度雷达图） |
+| `/gsd:note` 快速笔记 | 可在聊天中识别并展示 note 相关操作结果 |
+| Node repair 自动恢复 | 任务失败时前端可展示 RETRY/DECOMPOSE/PRUNE 恢复状态 |
+
+**参考源**：`docs/get-shit-done-team/`（v1.25.1），详见 `docs/get-shit-done-team/docs/COMMANDS.md` 和 `docs/get-shit-done-team/docs/FEATURES.md`。
+
+## 6. 在项目聊天中通过自然语言触发 /gsd:new-project
 
 项目聊天窗口支持两种方式「触发」执行 `/gsd:new-project` 的引导（实际命令需在 **Cursor 的 Composer/Chat** 中执行）：
 
@@ -128,7 +145,7 @@ useEffect(() => {
 
 ### 用 Skill 统一引导话术（推荐）
 
-当项目创建时勾选「启用 GSD 流程」，系统会在项目下安装 **gsd-new-project-guide** skill（`项目/.claude/skills/gsd-new-project-guide/SKILL.md`）。上述自然语言或按钮触达 PM/Team Lead 时，中间件会注入「请参考 skill gsd-new-project-guide 回复」，Agent 按该 skill 的说明统一给出引导。这样：
+当项目创建时勾选「启用 GSD 流程」，系统会在项目下安装 **gsd-next-step-guide** skill（`项目/.claude/skills/gsd-next-step-guide/SKILL.md`）。上述自然语言或按钮触达 PM/Team Lead 时，中间件会注入「请参考 skill gsd-next-step-guide 回复」，Agent 按该 skill 的说明统一给出引导。这样：
 
 - **话术与示例**集中在一个 skill 文件中，便于维护与迭代；
 - 修改引导内容只需编辑该 SKILL.md，无需改后端代码；
