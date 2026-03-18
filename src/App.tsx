@@ -194,9 +194,24 @@ function AppContent() {
       }));
     });
 
+    const unlistenGsdAutoStart = listen<{project_id: string; description: string; project_name: string}>("gsd-auto-start", async (event) => {
+      const { project_id, description, project_name } = event.payload;
+      console.log("[GSD-AUTO] Received gsd-auto-start:", project_id, project_name);
+      try {
+        const gsdPrompt = description?.trim()
+          ? `请自动开始 GSD 流程。项目名称：${project_name}。用户的 idea 如下：\n\n${description}\n\n请在项目工作目录中执行 /gsd:new-project --auto 命令来初始化项目规划。不需要询问用户任何问题，直接根据上述 idea 进行自动化 research 和规划。`
+          : `请自动开始 GSD 流程。项目名称：${project_name}。请在项目工作目录中执行 /gsd:new-project --auto 命令来初始化项目规划。`;
+        await api.sendMessage(project_id, gsdPrompt, "system", "System");
+        console.log("[GSD-AUTO] Auto-start message sent successfully");
+      } catch (error) {
+        console.error("[GSD-AUTO] Failed to send auto-start message:", error);
+      }
+    });
+
     return () => {
       unlistenInitialized.then(fn => fn());
       unlistenProgress.then(fn => fn());
+      unlistenGsdAutoStart.then(fn => fn());
     };
   }, [view]);
 

@@ -14,7 +14,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -90,8 +89,6 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
   const [selectedTeamlead, setSelectedTeamlead] = useState<string>("new");
   const [pms, setPms] = useState<TeamleadAgent[]>([]);
   const [selectedPm, setSelectedPm] = useState<string>("new");
-  const [bmadEnabled, setBmadEnabled] = useState(false);
-  const [gsdEnabled, setGsdEnabled] = useState(false);
 
   // Load teamleads and PMs when dialog opens
   useEffect(() => {
@@ -204,8 +201,8 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       workDir: workDir.trim(),
       teamlead,
       pm,
-      bmadEnabled,
-      gsdEnabled,
+      bmadEnabled: false,
+      gsdEnabled: true,
     });
     // 重置表单（保持 loading 状态由父组件控制）
     setName("");
@@ -217,8 +214,6 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setWorkDirStatus(null);
     setSelectedTeamlead("new");
     setSelectedPm("new");
-    setBmadEnabled(false);
-    setGsdEnabled(false);
   };
 
   const handleClose = () => {
@@ -231,8 +226,6 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setWorkDirStatus(null);
     setSelectedTeamlead("new");
     setSelectedPm("new");
-    setBmadEnabled(false);
-    setGsdEnabled(false);
     onClose();
   };
 
@@ -316,45 +309,15 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
             </Select>
           </div>
 
-          {/* 启用 BMAD 流程（可选） */}
-          <div className="flex items-center justify-between rounded-lg border p-4">
-            <div className="space-y-0.5">
-              <Label htmlFor="bmad-enabled">启用 BMAD 流程</Label>
-              <p className="text-xs text-muted-foreground">
-                创建时自动安装 BMAD，未写 PRD 时由 PM 引导需求；默认关闭
-              </p>
-            </div>
-            <Switch
-              id="bmad-enabled"
-              checked={bmadEnabled}
-              onCheckedChange={setBmadEnabled}
-            />
-          </div>
-
-          {/* 启用 GSD 流程（可选） */}
-          <div className="flex items-center justify-between rounded-lg border p-4">
-            <div className="space-y-0.5">
-              <Label htmlFor="gsd-enabled">启用 GSD 流程</Label>
-              <p className="text-xs text-muted-foreground">
-                创建时自动安装 Get Shit Done，按 phase 规划与执行任务；默认关闭
-              </p>
-            </div>
-            <Switch
-              id="gsd-enabled"
-              checked={gsdEnabled}
-              onCheckedChange={setGsdEnabled}
-            />
-          </div>
-
-          {/* 项目描述 */}
+          {/* 项目描述 / Idea */}
           <div className="grid gap-2">
-            <Label htmlFor="project-description">项目描述</Label>
+            <Label htmlFor="project-description">项目 Idea</Label>
             <Textarea
               id="project-description"
-              placeholder="请输入项目描述（选填）"
+              placeholder="描述你想做什么，可以是一句话的模糊想法，也可以是详细的需求文档。系统会自动进行调研、分析、规划。"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              rows={3}
+              rows={4}
             />
           </div>
 
