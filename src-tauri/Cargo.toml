@@ -90,6 +90,10 @@ custom-protocol = ["tauri/custom-protocol"]
 name = "integration"
 path = "tests/integration/project_creation_test.rs"
 
+[[test]]
+name = "pipeline"
+path = "tests/integration/pipeline_test.rs"
+
 [profile.release]
 strip = true
 opt-level = "z"
