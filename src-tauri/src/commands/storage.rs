@@ -747,15 +747,13 @@ pub async fn storage_create_project(
     app: AppHandle,
     input: CreateProjectInput,
 ) -> Result<CreateProjectResult, String> {
-    log::info!("========== Starting project creation ==========");
-    log::info!("Project name: {}", input.name);
-    log::info!("Work directory: {}", input.work_dir);
+    log::info!("[PIPELINE] ====== PROJECT CREATION START ======");
+    log::info!("[PIPELINE] project_name={}, work_dir={}", input.name, input.work_dir);
 
     let project_id = Uuid::new_v4().to_string();
     let workspace_id = Uuid::new_v4().to_string();
 
-    log::info!("Generated project_id: {}", project_id);
-    log::info!("Generated workspace_id: {}", workspace_id);
+    log::info!("[PIPELINE] project_id={}, workspace_id={}", project_id, workspace_id);
 
     let bmad_enabled = input.bmad_enabled.unwrap_or(false);
     let gsd_enabled = input.gsd_enabled.unwrap_or(false);
@@ -907,11 +905,11 @@ pub async fn storage_create_project(
                             ) {
                                 log::error!("Failed to create project_agent: {}", e);
                             } else {
-                                log::info!("Created project_agent: {} -> agent: {}", project_agent_uuid, agent_id);
+                                log::info!("[PIPELINE] agent_added: project_agent_id={}, agent_id={}", project_agent_uuid, agent_id);
                             }
 
                             saved_count += 1;
-                            log::info!("Created agent: {} for project {}", member.name, project_id_clone);
+                            log::info!("[PIPELINE] agent_created: name={}, role={}, project={}", member.name, role_type, project_id_clone);
                             // Emit progress for each saved agent
                             let _ = app_clone.emit("project-progress", serde_json::json!({
                                 "project_id": project_id_clone,
@@ -978,9 +976,17 @@ pub async fn storage_create_project(
                 "message": "完成！"
             }));
 
-            // Emit event to frontend to refresh project list
-            log::info!("Emitting project-initialized event for project: {}", project_id_clone);
+            log::info!("[PIPELINE] ====== PROJECT CREATION END ====== project_id={}", project_id_clone);
             let _ = app_clone.emit("project-initialized", &project_id_clone);
+
+            if gsd_enabled {
+                log::info!("[PIPELINE] GSD enabled, emitting gsd-auto-start for project_id={}", project_id_clone);
+                let _ = app_clone.emit("gsd-auto-start", serde_json::json!({
+                    "project_id": project_id_clone,
+                    "description": project_description,
+                    "project_name": project_name,
+                }));
+            }
         }
     }
     Err(e) => {

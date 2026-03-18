@@ -322,38 +322,22 @@ pub async fn send_message(
                 info!("send_message: target_agent_id={}", result.0);
                 (result.0, path, false, None)
             } else {
-                // No @: broadcast to all members
-                let teammates = list_project_members_for_broadcast(&conn, &project_id)?;
-                if !teammates.is_empty() {
-                    info!("send_message: no @, broadcasting to {} member(s)", teammates.len());
-                    let first_agent_id = teammates[0].0.clone();
-                    (first_agent_id, path, true, Some(teammates))
-                } else {
-                    // Fall back to PM or Team Lead
-                    let bmad_incomplete = bmad_enabled && crate::commands::message_middleware::is_bmad_incomplete(&path);
-                    let gsd_incomplete = gsd_enabled && crate::commands::message_middleware::is_gsd_incomplete(&path);
-                    let use_pm = bmad_incomplete || gsd_incomplete;
-                    info!("send_message: no @, no teammates, bmad_incomplete={}, gsd_incomplete={}, use_pm={}", bmad_incomplete, gsd_incomplete, use_pm);
-                    let agent_id = if use_pm {
-                        match find_pm(&conn, &project_id).map_err(|e| format!("Failed to find PM: {}", e))? {
-                            Some((id, _)) => id,
-                            None => {
-                                info!("send_message: no PM in project, falling back to Team Lead");
-                                let result = find_teamlead(&conn, &project_id)
-                                    .map_err(|e| format!("Failed to find teamlead: {}", e))?
-                                    .ok_or_else(|| "No TeamLead found in project".to_string())?;
-                                result.0
-                            }
-                        }
-                    } else {
+                // No @: route to PM (responsible for research, analysis, and GSD coordination)
+                let agent_id = match find_pm(&conn, &project_id).map_err(|e| format!("Failed to find PM: {}", e))? {
+                    Some((id, _)) => {
+                        info!("send_message: no @, routing to PM for research & analysis");
+                        id
+                    }
+                    None => {
+                        info!("send_message: no PM in project, falling back to Team Lead");
                         let result = find_teamlead(&conn, &project_id)
                             .map_err(|e| format!("Failed to find teamlead: {}", e))?
                             .ok_or_else(|| "No TeamLead found in project".to_string())?;
                         result.0
-                    };
-                    info!("send_message: target_agent_id={}", agent_id);
-                    (agent_id, path, false, None)
-                }
+                    }
+                };
+                info!("send_message: target_agent_id={}", agent_id);
+                (agent_id, path, false, None)
             }
         }
     };

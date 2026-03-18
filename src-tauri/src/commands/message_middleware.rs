@@ -369,9 +369,7 @@ impl MessageMiddleware {
                     .ok_or_else(|| format!("Agent @{} not found in project", username))?;
                 (result.0, Some(result.1), result.2)
             } else {
-                let gsd_incomplete_for_routing = gsd_enabled && is_gsd_incomplete(&project_working_dir);
-                let use_pm = (bmad_enabled && is_bmad_incomplete(&project_working_dir))
-                    || gsd_incomplete_for_routing;
+                // No @: route to PM (responsible for research, analysis, and coordination)
                 let mut stmt = conn
                     .prepare(
                         "SELECT a.id, a.name, COALESCE(a.role_type, 'teammate')
@@ -381,14 +379,10 @@ impl MessageMiddleware {
                     )
                     .map_err(|e| e.to_string())?;
 
-                let result = if use_pm {
-                    stmt.query_row(params![&project_id, "pm"], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-                    })
-                    .ok()
-                } else {
-                    None
-                };
+                let result = stmt.query_row(params![&project_id, "pm"], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                })
+                .ok();
                 let result = result.or_else(|| {
                     stmt.query_row(params![&project_id, "teamlead"], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
@@ -397,8 +391,8 @@ impl MessageMiddleware {
                 });
                 let (id, name, role_type) = result
                     .ok_or_else(|| "No PM nor TeamLead found in project".to_string())?;
-                if use_pm && role_type != "pm" {
-                    info!("handle_incoming: no PM in project, using Team Lead as default target");
+                if role_type != "pm" {
+                    info!("handle_incoming: no PM in project, falling back to Team Lead");
                 }
                 (id, Some(name), role_type)
             };
@@ -428,17 +422,17 @@ impl MessageMiddleware {
                 )
             } else if needs_new_project {
                 format!(
-                    "【系统提示：当前项目已启用 GSD，但尚未初始化（或用户明确想新建项目）。请参考 skill「gsd-next-step-guide」引导用户在 Cursor 中执行 /gsd:new-project 来初始化项目路线图。】\n\n用户说：{}",
+                    "【系统提示：GSD 项目尚未初始化。请自动在项目工作目录中执行 /gsd:new-project --auto 命令来初始化项目规划，无需询问用户，直接根据用户消息内容自动完成。】\n\n用户说：{}",
                     content
                 )
             } else if needs_new_milestone {
                 format!(
-                    "【系统提示：当前项目已有 PROJECT.md，但上一个里程碑已完成。请参考 skill「gsd-next-step-guide」引导用户在 Cursor 中执行 /gsd:new-milestone 来创建新的里程碑路线图。】\n\n用户说：{}",
+                    "【系统提示：当前里程碑已完成，需要创建新的里程碑。请自动执行 /gsd:new-milestone 命令来创建新的里程碑路线图，并告知用户进度。】\n\n用户说：{}",
                     content
                 )
             } else if gsd_incomplete {
                 format!(
-                    "【系统提示：当前项目已启用 GSD，但 GSD 流程尚未完成。请参考 skill「gsd-next-step-guide」判断当前状态并引导用户执行合适的下一步命令（如 /gsd:discuss-phase、/gsd:plan-phase、/gsd:execute-phase 等）。】\n\n用户说：{}",
+                    "【系统提示：GSD 流程正在进行中。请读取 .planning 目录下的文件判断当前进度，自动执行合适的下一步（/gsd:discuss-phase、/gsd:plan-phase、/gsd:execute-phase 等），无需等待用户指令。】\n\n用户说：{}",
                     content
                 )
             } else {
@@ -682,6 +676,8 @@ impl MessageMiddleware {
 
         // Step 6c: Auto-parse 【技术拆分】 format and create draft task cards
         if matches!(message_type, MessageType::Response) && message.content.contains("【技术拆分】") {
+            info!("[PIPELINE] middleware: detected 【技术拆分】 in run_id={}, project={}, msg_id={}",
+                run_id, project_id, message.id);
             match crate::commands::task_parser::parse_and_create_tasks_internal(
                 &project_id,
                 &message.id,
@@ -690,11 +686,13 @@ impl MessageMiddleware {
                 &app,
             ) {
                 Ok(count) if count > 0 => {
-                    info!("Auto-parsed {} tasks from 【技术拆分】 message {}", count, message.id);
+                    info!("[PIPELINE] middleware: auto-parsed {} draft tasks from msg_id={}", count, message.id);
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    info!("[PIPELINE] middleware: 【技术拆分】 detected but 0 tasks parsed from msg_id={}", message.id);
+                }
                 Err(e) => {
-                    log::warn!("Failed to auto-parse tasks from message {}: {}", message.id, e);
+                    log::warn!("[PIPELINE] middleware: parse_tasks FAILED for msg_id={}: {}", message.id, e);
                 }
             }
         }
@@ -816,10 +814,13 @@ impl MessageMiddleware {
         content: &str,
     ) {
         if content.contains("【任务完成】") {
+            info!("[PIPELINE] marker_detected: 【任务完成】 run_id={}, project={}", run_id, project_id);
             self.on_task_completed(app, run_id, project_id, content).await;
         } else if content.contains("【QA通过】") {
+            info!("[PIPELINE] marker_detected: 【QA通过】 run_id={}, project={}", run_id, project_id);
             self.on_qa_passed(app, run_id, project_id, content).await;
         } else if content.contains("【QA不通过】") {
+            info!("[PIPELINE] marker_detected: 【QA不通过】 run_id={}, project={}", run_id, project_id);
             self.on_qa_failed(app, run_id, project_id, content).await;
         }
     }
@@ -890,10 +891,12 @@ impl MessageMiddleware {
         let (task_id, task_project_id) = match task_info {
             Some(t) => t,
             None => {
-                info!("handle_task_markers: no in_progress task for run_id={}, skipping", run_id);
+                info!("[PIPELINE] on_task_completed: no in_progress task for run_id={}, skipping", run_id);
                 return;
             }
         };
+
+        info!("[PIPELINE] on_task_completed: task_id={}, files_changed={:?}", task_id, files_changed);
 
         {
             if let Ok(conn) = self.db.lock() {
@@ -908,7 +911,7 @@ impl MessageMiddleware {
             }
         }
 
-        info!("task_marker: task {} → testing (via 【任务完成】)", task_id);
+        info!("[PIPELINE] task_transition: task_id={} in_progress→testing, triggering QA auto-assign", task_id);
         let _ = app.emit(
             &format!("task-changed:{}", task_project_id),
             serde_json::json!({"project_id": &task_project_id, "task_id": &task_id, "old_status": "in_progress", "new_status": "testing"}),
@@ -930,10 +933,12 @@ impl MessageMiddleware {
         let (task_id, task_project_id) = match task_info {
             Some(t) => t,
             None => {
-                info!("handle_task_markers: no testing task for run_id={} (QA通过), skipping", run_id);
+                info!("[PIPELINE] on_qa_passed: no testing task for run_id={}, skipping", run_id);
                 return;
             }
         };
+
+        info!("[PIPELINE] on_qa_passed: task_id={}", task_id);
 
         {
             if let Ok(conn) = self.db.lock() {
@@ -947,7 +952,7 @@ impl MessageMiddleware {
             }
         }
 
-        info!("task_marker: task {} → completed (via 【QA通过】)", task_id);
+        info!("[PIPELINE] task_transition: task_id={} testing→completed ✓", task_id);
         let _ = app.emit(
             &format!("task-changed:{}", task_project_id),
             serde_json::json!({"project_id": &task_project_id, "task_id": &task_id, "old_status": "testing", "new_status": "completed"}),
@@ -966,10 +971,12 @@ impl MessageMiddleware {
         let (task_id, task_project_id) = match task_info {
             Some(t) => t,
             None => {
-                info!("handle_task_markers: no testing task for run_id={} (QA不通过), skipping", run_id);
+                info!("[PIPELINE] on_qa_failed: no testing task for run_id={}, skipping", run_id);
                 return;
             }
         };
+
+        info!("[PIPELINE] on_qa_failed: task_id={}, qa_notes={:?}", task_id, qa_notes);
 
         {
             if let Ok(conn) = self.db.lock() {
@@ -985,7 +992,7 @@ impl MessageMiddleware {
             }
         }
 
-        info!("task_marker: task {} → open (via 【QA不通过】, qa_notes={:?})", task_id, qa_notes);
+        info!("[PIPELINE] task_transition: task_id={} testing→open (QA FAILED), re-triggering assignment", task_id);
         let _ = app.emit(
             &format!("task-changed:{}", task_project_id),
             serde_json::json!({"project_id": &task_project_id, "task_id": &task_id, "old_status": "testing", "new_status": "open"}),
@@ -1547,5 +1554,52 @@ mod tests {
         let content = "Just a regular message";
         let result = MessageMiddleware::parse_message_target(content);
         assert!(result.is_none());
+    }
+
+    // --- extract_marker_json tests ---
+
+    #[test]
+    fn test_extract_marker_json_task_completed() {
+        let content = r#"任务已完成 【任务完成】 {"files_changed": ["src/api.rs", "src/db.rs"]}"#;
+        let json = MessageMiddleware::extract_marker_json(content, "【任务完成】");
+        assert!(json.is_some());
+        let val = json.unwrap();
+        let files = val["files_changed"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].as_str().unwrap(), "src/api.rs");
+    }
+
+    #[test]
+    fn test_extract_marker_json_qa_failed() {
+        let content = r#"测试不通过 【QA不通过】 {"notes": "密码校验逻辑有误，未检查特殊字符"}"#;
+        let json = MessageMiddleware::extract_marker_json(content, "【QA不通过】");
+        assert!(json.is_some());
+        assert!(json.unwrap()["notes"].as_str().unwrap().contains("密码校验"));
+    }
+
+    #[test]
+    fn test_extract_marker_json_no_marker() {
+        let content = "一条普通消息";
+        let json = MessageMiddleware::extract_marker_json(content, "【任务完成】");
+        assert!(json.is_none());
+    }
+
+    #[test]
+    fn test_extract_marker_json_no_json_after_marker() {
+        let content = "完成了 【任务完成】 没有 JSON";
+        let json = MessageMiddleware::extract_marker_json(content, "【任务完成】");
+        assert!(json.is_none());
+    }
+
+    #[test]
+    fn test_extract_marker_json_embedded_in_text() {
+        let content = r#"前面有很多内容
+blah blah
+【QA通过】
+{"result": "pass"}
+后面还有内容"#;
+        let json = MessageMiddleware::extract_marker_json(content, "【QA通过】");
+        assert!(json.is_some());
+        assert_eq!(json.unwrap()["result"].as_str().unwrap(), "pass");
     }
 }
