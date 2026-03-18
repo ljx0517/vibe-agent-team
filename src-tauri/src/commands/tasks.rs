@@ -1,3 +1,4 @@
+use log::info;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -150,6 +151,8 @@ pub async fn create_task(
     db: State<'_, AgentDb>,
     app: AppHandle,
 ) -> Result<Task, String> {
+    info!("[PIPELINE] create_task: title={}, role={:?}, wave={:?}, project={}",
+        title, role_type, wave, project_id);
     let id = Uuid::new_v4().to_string();
     let task_type_val = task_type.unwrap_or_else(|| "task".to_string());
 
@@ -238,10 +241,13 @@ pub async fn confirm_task(
     registry: State<'_, ProcessRegistryState>,
     app: AppHandle,
 ) -> Result<Task, String> {
+    info!("[PIPELINE] confirm_task: task_id={}", task_id);
     let (task, old_status) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let current = read_task(&conn, &task_id)?;
         let old = current.status.clone();
+        info!("[PIPELINE] confirm_task: title={}, old_status={}, wave={:?}, project={}",
+            current.title, old, current.wave, current.project_id);
 
         match old.as_str() {
             "draft" => {
@@ -469,6 +475,7 @@ pub async fn batch_confirm_tasks(
     registry: State<'_, ProcessRegistryState>,
     app: AppHandle,
 ) -> Result<Vec<Task>, String> {
+    info!("[PIPELINE] batch_confirm_tasks: project_id={}", project_id);
     let confirmed: Vec<Task> = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         conn.execute(
@@ -490,7 +497,11 @@ pub async fn batch_confirm_tasks(
             .map_err(|e| e.to_string())?
     };
 
+    info!("[PIPELINE] batch_confirm_tasks: confirmed {} tasks (draft→open), project={}",
+        confirmed.len(), project_id);
     for task in &confirmed {
+        info!("[PIPELINE]   confirmed: id={}, title={}, wave={:?}, role={:?}",
+            task.id, task.title, task.wave, task.role_type);
         emit_task_changed(&app, task, "draft");
     }
 
@@ -498,6 +509,7 @@ pub async fn batch_confirm_tasks(
     let registry_arc = registry.0.clone();
     let app_clone = app.clone();
     let pid = project_id.clone();
+    info!("[PIPELINE] batch_confirm_tasks: triggering auto_assign for project={}", project_id);
     tokio::spawn(async move {
         crate::commands::task_scheduler::try_auto_assign_tasks(
             pid, db_arc, registry_arc, app_clone,

@@ -733,6 +733,8 @@ pub fn start_teammate_agent_core(
         let mut did_restart = false;
 
         if let Some((task_id, task_project_id, crash_count, qa_crash_count, task_status)) = task_opt {
+            info!("[PIPELINE] main_process_exit: task_id={}, status={}, crash_count={}, exit_code={:?}",
+                task_id, task_status, crash_count, exit_code);
             match exit_code {
                 Some(0) => {
                     if task_status == "in_progress" {
@@ -875,8 +877,8 @@ pub fn start_task_subagent(
 ) -> Result<String, String> {
     let run_id = format!("{}{}:{}", TASK_SUBAGENT_RUN_ID_PREFIX, project_agent_id, task_id);
     info!(
-        "Starting task subagent: run_id={} (task_id={}) for project_agent_id={}",
-        run_id, task_id, project_agent_id
+        "[PIPELINE] start_task_subagent: run_id={}, task_id={}, agent_id={}, project_agent_id={}, cwd={}",
+        run_id, task_id, agent_id, project_agent_id, project_path
     );
 
     let agent = {
@@ -1143,9 +1145,9 @@ pub fn start_task_subagent(
     tokio::spawn(async move {
         let _ = stdout_task.await;
         let _ = stderr_task.await;
-        info!("Task subagent {} finished", run_id_monitor);
 
         let exit_code = registry_monitor.try_get_exit_code(&run_id_monitor);
+        info!("[PIPELINE] subagent_exited: run_id={}, exit_code={:?}, agent={}", run_id_monitor, exit_code, project_agent_id_monitor);
 
         let task_opt = db_monitor.lock().ok().and_then(|c| {
             c.query_row(
@@ -1165,6 +1167,8 @@ pub fn start_task_subagent(
         });
 
         if let Some((task_id, task_project_id, crash_count, qa_crash_count, task_status)) = task_opt {
+            info!("[PIPELINE] subagent_exit_handling: task_id={}, status={}, crash_count={}, exit_code={:?}",
+                task_id, task_status, crash_count, exit_code);
             match exit_code {
                 Some(0) => {
                     if task_status == "in_progress" {

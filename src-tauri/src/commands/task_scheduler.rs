@@ -160,7 +160,7 @@ pub(crate) async fn try_auto_assign_tasks(
     registry: std::sync::Arc<crate::process::ProcessRegistry>,
     app: AppHandle,
 ) {
-    info!("try_auto_assign_tasks: project_id={}", project_id);
+    info!("[PIPELINE] ====== try_auto_assign_tasks START ====== project_id={}", project_id);
 
     // Project working_dir (for GSD plan reading; per-agent path resolved when assigning)
     let project_working_dir = {
@@ -205,6 +205,11 @@ pub(crate) async fn try_auto_assign_tasks(
             |row| row.get::<_, Option<i32>>(0),
         ).unwrap_or(None)
     };
+
+    match current_wave {
+        Some(w) => info!("[PIPELINE] wave_schedule: current_wave={}, project={}", w, project_id),
+        None => info!("[PIPELINE] wave_schedule: no wave tasks found, all tasks eligible, project={}", project_id),
+    }
 
     let open_tasks: Vec<TaskRow> = {
         let conn = match db.lock() {
@@ -253,7 +258,10 @@ pub(crate) async fn try_auto_assign_tasks(
         }
     };
 
+    info!("[PIPELINE] open_tasks: count={}, project={}", open_tasks.len(), project_id);
     for task in &open_tasks {
+        info!("[PIPELINE] evaluating task: id={}, title={}, wave={:?}, role={:?}",
+            task.id, task.title, task.wave, task.role_type);
         // --- Hybrid dispatch: 3 modes ---
         // Mode 1: Pre-assigned agent (assignee_project_agent_id is set)
         // Mode 2: Match by role_type
@@ -385,8 +393,8 @@ pub(crate) async fn try_auto_assign_tasks(
         };
 
         info!(
-            "task_scheduler: assigning task {} to agent {} (subagent)",
-            task.id, agent.project_agent_id
+            "[PIPELINE] assign: task_id={}, task_title={}, wave={:?} → agent={} ({}), cwd={}",
+            task.id, task.title, task.wave, agent.agent_name, agent.project_agent_id, project_path
         );
 
         let run_id = match start_task_subagent(
@@ -410,10 +418,14 @@ pub(crate) async fn try_auto_assign_tasks(
             }
         };
 
+        info!("[PIPELINE] subagent_started: run_id={}, task_id={}", run_id, task.id);
+
         let msg = build_task_message(task);
         let json_msg = build_user_message(&msg);
         if let Err(e) = registry.send_to_process_async(&run_id, &json_msg).await {
-            error!("task_scheduler: failed to send task message to subagent: {}", e);
+            error!("[PIPELINE] send_failed: run_id={}, task_id={}, error={}", run_id, task.id, e);
+        } else {
+            info!("[PIPELINE] task_dispatched: run_id={}, task_id={}, msg_len={}", run_id, task.id, msg.len());
         }
 
         {
@@ -511,7 +523,9 @@ pub(crate) async fn try_auto_assign_tasks(
         }
     };
 
+    info!("[PIPELINE] testing_tasks: count={}, project={}", testing_tasks.len(), project_id);
     for task in &testing_tasks {
+        info!("[PIPELINE] qa_evaluate: task_id={}, task_title={}, wave={:?}", task.id, task.title, task.wave);
         // Query all QA agents in the project
         let qa_candidates: Vec<AgentRow> = {
             let conn = match db.lock() {
@@ -677,5 +691,115 @@ pub(crate) async fn try_auto_assign_tasks(
         info!("try_auto_assign_tasks: assigned one GSD plan for project_id={}", project_id);
     }
 
-    info!("try_auto_assign_tasks: done for project_id={}", project_id);
+    info!("[PIPELINE] ====== try_auto_assign_tasks END ====== project_id={}", project_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_task(title: &str, desc: Option<&str>, qa_fail_count: i32, qa_notes: Option<&str>, wave: Option<i32>) -> TaskRow {
+        TaskRow {
+            id: "task-1".to_string(),
+            title: title.to_string(),
+            description: desc.map(|s| s.to_string()),
+            role_type: Some("backend".to_string()),
+            assignee_project_agent_id: None,
+            qa_fail_count,
+            qa_notes: qa_notes.map(|s| s.to_string()),
+            wave,
+        }
+    }
+
+    #[test]
+    fn test_build_task_message_first_attempt() {
+        let task = make_task("实现用户注册 API", Some("POST /api/register"), 0, None, Some(1));
+        let msg = build_task_message(&task);
+        assert!(msg.contains("实现用户注册 API"));
+        assert!(msg.contains("POST /api/register"));
+        assert!(!msg.contains("QA 反馈"));
+    }
+
+    #[test]
+    fn test_build_task_message_after_qa_fail() {
+        let task = make_task("实现登录", Some("POST /api/login"), 2, Some("密码校验逻辑有误"), Some(1));
+        let msg = build_task_message(&task);
+        assert!(msg.contains("实现登录"));
+        assert!(msg.contains("QA 反馈 第2次"));
+        assert!(msg.contains("密码校验逻辑有误"));
+        assert!(msg.contains("请根据以上 QA 反馈修复问题"));
+    }
+
+    #[test]
+    fn test_build_task_message_no_description() {
+        let task = make_task("简单任务", None, 0, None, None);
+        let msg = build_task_message(&task);
+        assert!(msg.contains("简单任务"));
+    }
+
+    #[test]
+    fn test_build_qa_message() {
+        let task = make_task("实现用户注册", Some("包含邮箱验证"), 0, None, Some(1));
+        let msg = build_qa_message(&task);
+        assert!(msg.contains("请对以下任务的实现进行测试验证"));
+        assert!(msg.contains("实现用户注册"));
+        assert!(msg.contains("包含邮箱验证"));
+    }
+
+    #[test]
+    fn test_has_file_conflict_detected() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, working_dir TEXT);
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, project_id TEXT, title TEXT, status TEXT,
+                touches_files TEXT, wave INTEGER
+            );
+            INSERT INTO projects VALUES ('p1', 'Test', '/tmp');
+            INSERT INTO tasks VALUES ('t1', 'p1', 'Task A', 'open',
+                '[\"src/api.rs\", \"src/db.rs\"]', 1);
+            INSERT INTO tasks VALUES ('t2', 'p1', 'Task B', 'in_progress',
+                '[\"src/api.rs\", \"src/auth.rs\"]', 1);
+        ").unwrap();
+
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        assert!(has_file_conflict(&db, "p1", "t1"), "should detect conflict on src/api.rs");
+    }
+
+    #[test]
+    fn test_has_file_conflict_no_overlap() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, working_dir TEXT);
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, project_id TEXT, title TEXT, status TEXT,
+                touches_files TEXT, wave INTEGER
+            );
+            INSERT INTO projects VALUES ('p1', 'Test', '/tmp');
+            INSERT INTO tasks VALUES ('t1', 'p1', 'Task A', 'open',
+                '[\"src/api.rs\"]', 1);
+            INSERT INTO tasks VALUES ('t2', 'p1', 'Task B', 'in_progress',
+                '[\"src/auth.rs\"]', 1);
+        ").unwrap();
+
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        assert!(!has_file_conflict(&db, "p1", "t1"), "no overlap → no conflict");
+    }
+
+    #[test]
+    fn test_has_file_conflict_no_touches_files() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, working_dir TEXT);
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, project_id TEXT, title TEXT, status TEXT,
+                touches_files TEXT, wave INTEGER
+            );
+            INSERT INTO projects VALUES ('p1', 'Test', '/tmp');
+            INSERT INTO tasks VALUES ('t1', 'p1', 'Task A', 'open', NULL, 1);
+        ").unwrap();
+
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        assert!(!has_file_conflict(&db, "p1", "t1"), "NULL touches_files → no conflict");
+    }
 }

@@ -914,7 +914,8 @@ pub async fn add_agent_to_project(
     }
 
     let project_agent_uuid = Uuid::new_v4().to_string();
-    log::info!("add_agent_to_project: project_id={}, agent_id={}, id={}", project_id, agent_id, project_agent_uuid);
+    log::info!("[PIPELINE] add_agent_to_project: project={}, agent_id={}, agent_name={}, project_agent_id={}",
+        project_id, agent_id, agent_name, project_agent_uuid);
 
     // Insert into project_agents table
     let result = conn.execute(

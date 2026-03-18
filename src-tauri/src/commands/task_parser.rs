@@ -1,3 +1,4 @@
+use log::info;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -76,10 +77,18 @@ pub(crate) fn parse_and_create_tasks_internal(
         return Ok(0);
     }
 
+    info!("[PIPELINE] parse_tasks: detected 【技术拆分】 in message_id={}, project={}", message_id, project_id);
+
     let parsed_tasks = parse_tasks_from_content(message_content);
 
     if parsed_tasks.is_empty() {
+        info!("[PIPELINE] parse_tasks: no valid task lines found, message_id={}", message_id);
         return Ok(0);
+    }
+
+    info!("[PIPELINE] parse_tasks: parsed {} tasks from message_id={}", parsed_tasks.len(), message_id);
+    for (i, t) in parsed_tasks.iter().enumerate() {
+        info!("[PIPELINE]   task[{}]: title={}, role={}, wave={:?}", i, t.title, t.role_type, t.wave);
     }
 
     // 准备所有要插入的任务数据（含生成的 id）
@@ -156,6 +165,7 @@ pub(crate) fn parse_and_create_tasks_internal(
         let _ = app.emit(&format!("task-created:{}", project_id), &payload);
     }
 
+    info!("[PIPELINE] parse_tasks: created {} draft tasks for project={}", tasks_to_insert.len(), project_id);
     Ok(tasks_to_insert.len())
 }
 
@@ -343,5 +353,119 @@ mod tests {
         let msg = "这是一条普通消息，没有技术拆分标记。";
         let tasks = parse_tasks_from_content(msg);
         assert!(tasks.is_empty());
+    }
+
+    // --- extract_wave_and_description tests ---
+
+    #[test]
+    fn test_extract_wave_lowercase() {
+        let (wave, desc) = extract_wave_and_description(Some("wave:2, 任务 1 完成"));
+        assert_eq!(wave, Some(2));
+        assert!(desc.unwrap().contains("任务 1 完成"));
+    }
+
+    #[test]
+    fn test_extract_wave_uppercase() {
+        let (wave, desc) = extract_wave_and_description(Some("WAVE:3"));
+        assert_eq!(wave, Some(3));
+        assert!(desc.is_none(), "only wave marker, no remaining dep");
+    }
+
+    #[test]
+    fn test_extract_wave_mixed_case() {
+        let (wave, _) = extract_wave_and_description(Some("Wave:1, 无"));
+        assert_eq!(wave, Some(1));
+    }
+
+    #[test]
+    fn test_extract_wave_none_input() {
+        let (wave, desc) = extract_wave_and_description(None);
+        assert!(wave.is_none());
+        assert!(desc.is_none());
+    }
+
+    #[test]
+    fn test_extract_wave_empty_input() {
+        let (wave, desc) = extract_wave_and_description(Some("   "));
+        assert!(wave.is_none());
+        assert!(desc.is_none());
+    }
+
+    #[test]
+    fn test_extract_wave_no_wave_marker() {
+        let (wave, desc) = extract_wave_and_description(Some("任务 1、2 完成"));
+        assert!(wave.is_none());
+        assert!(desc.unwrap().contains("任务 1、2 完成"));
+    }
+
+    // --- split_title_and_dependency tests ---
+
+    #[test]
+    fn test_split_em_dash() {
+        let (title, dep) = split_title_and_dependency("实现登录 API — 依赖：任务 1");
+        assert_eq!(title, "实现登录 API");
+        assert_eq!(dep.unwrap(), "任务 1");
+    }
+
+    #[test]
+    fn test_split_hyphen() {
+        let (title, dep) = split_title_and_dependency("实现登录 API - 依赖：任务 1");
+        assert_eq!(title, "实现登录 API");
+        assert_eq!(dep.unwrap(), "任务 1");
+    }
+
+    #[test]
+    fn test_split_no_dependency() {
+        let (title, dep) = split_title_and_dependency("实现登录 API");
+        assert_eq!(title, "实现登录 API");
+        assert!(dep.is_none());
+    }
+
+    #[test]
+    fn test_split_colon_variant() {
+        let (title, dep) = split_title_and_dependency("实现注册 — 依赖：wave:1, 无");
+        assert_eq!(title, "实现注册");
+        assert_eq!(dep.unwrap(), "wave:1, 无");
+    }
+
+    // --- Full parse with wave ---
+
+    #[test]
+    fn test_parse_task_with_wave() {
+        let line = "1. [@BackendDev] 实现认证 API — 依赖：wave:1, 无";
+        let task = parse_task_line(line).unwrap();
+        assert_eq!(task.title, "实现认证 API");
+        assert_eq!(task.role_type, "backend");
+        assert_eq!(task.wave, Some(1));
+    }
+
+    #[test]
+    fn test_parse_task_wave2_with_dep() {
+        let line = "2. [@FrontendDev] 登录页面 — 依赖：wave:2, 任务 1 完成";
+        let task = parse_task_line(line).unwrap();
+        assert_eq!(task.title, "登录页面");
+        assert_eq!(task.role_type, "frontend");
+        assert_eq!(task.wave, Some(2));
+        assert!(task.description.as_ref().unwrap().contains("任务 1 完成"));
+    }
+
+    #[test]
+    fn test_parse_full_message_with_waves() {
+        let msg = r#"【技术拆分】
+需求：用户认证功能
+
+子任务：
+1. [@BackendDev] 实现用户认证 API（注册、登录、获取当前用户） — 依赖：wave:1, 无
+2. [@FrontendDev] 实现登录注册页面与认证状态管理 — 依赖：wave:2, 任务 1 完成
+3. [@QAAgent] 用户认证功能集成测试 — 依赖：wave:3, 任务 1、2 完成
+"#;
+        let tasks = parse_tasks_from_content(msg);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].wave, Some(1));
+        assert_eq!(tasks[1].wave, Some(2));
+        assert_eq!(tasks[2].wave, Some(3));
+        assert_eq!(tasks[0].role_type, "backend");
+        assert_eq!(tasks[1].role_type, "frontend");
+        assert_eq!(tasks[2].role_type, "qa");
     }
 }
