@@ -59,6 +59,7 @@ interface SelectedTeamlead {
 interface ThreeLevelLayoutProps {
   className?: string;
   onAddClick?: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean; gsdEnabled?: boolean }) => void;
+  onPresetAddClick?: (preset: { presetId: string; presetName: string; workDir: string }) => void;
   projects?: ProjectInfo[];
   members?: Member[];
   isCreatingProject?: boolean;
@@ -68,6 +69,7 @@ interface ThreeLevelLayoutProps {
 export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
   className,
   onAddClick,
+  onPresetAddClick,
   projects = [],
   members: _members = [], // 使用 _members 避免未使用警告，内部使用 projectMembers
   isCreatingProject = false,
@@ -544,8 +546,21 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                     "未启动"
                   }
                 />
-                {member.role_type === 'teamlead' && (
-                  <span className="text-xs bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded">Lead</span>
+                {member.role_type && member.role_type !== 'teammate' && (
+                  <span className={cn(
+                    "text-xs px-1.5 py-0.5 rounded",
+                    member.role_type === 'teamlead' ? "bg-amber-100 text-amber-700" :
+                    member.role_type === 'pm' ? "bg-blue-100 text-blue-700" :
+                    member.role_type === 'review_lead' ? "bg-purple-100 text-purple-700" :
+                    member.role_type === 'qa' ? "bg-green-100 text-green-700" :
+                    "bg-gray-100 text-gray-700"
+                  )}>
+                    {member.role_type === 'teamlead' ? 'Lead' :
+                     member.role_type === 'pm' ? 'PM' :
+                     member.role_type === 'review_lead' ? 'Review' :
+                     member.role_type === 'qa' ? 'QA' :
+                     member.role_type}
+                  </span>
                 )}
               </div>
             ))}
@@ -727,6 +742,10 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
         isOpen={showCreateDialog}
         onClose={() => setShowCreateDialog(false)}
         onConfirm={handleCreateProject}
+        onPresetConfirm={(preset) => {
+          onPresetAddClick?.(preset);
+          setShowCreateDialog(false);
+        }}
         isLoading={isCreatingProject}
         onLoadingChange={onCreatingProjectChange}
       />
