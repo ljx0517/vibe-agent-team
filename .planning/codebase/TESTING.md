@@ -1,210 +1,104 @@
-# Testing Patterns
+# Testing Practices
 
-**Analysis Date:** 2026-03-17
+## Frontend Testing
 
-## Test Framework
+### Test Framework
+- **Status:** No test framework detected
+- **Test Files:** None in `src/` directory
+- **Coverage:** 0%
 
-**Backend (Rust):**
-- Test framework: Built-in Rust test with `#[test]` and `#[tokio::test]` attributes
-- Config: Cargo.toml test definitions
-- Test command:
-  ```bash
-  # Run integration tests
-  cd src-tauri && cargo test --test integration -- --nocapture
+The frontend currently has **no automated tests**. This is a significant gap.
 
-  # Run with ignored tests (real Claude CLI)
-  cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocapture
+### What Should Exist
+- Unit tests for Zustand stores
+- Component tests for React components
+- Integration tests for API service calls
+- E2E tests for critical user flows
 
-  # Run with coverage
-  cd src-tauri && cargo llvm-cov test --lib --test integration
-  ```
+## Backend Testing (Rust)
 
-**Frontend (TypeScript/React):**
-- No test framework detected
-- No `*.test.ts` or `*.spec.ts` files in `src/`
-- Integration only via Tauri commands
+### Framework
+- **Rust built-in test harness** (`#[test]`, `#[tokio::test]`)
+- **Integration test binaries** in `src-tauri/tests/integration/`
 
-## Test File Organization
+### Integration Tests
 
-**Location:**
-- Backend: `src-tauri/tests/integration/`
-- Test files:
-  - `src-tauri/tests/integration/project_creation_test.rs`
-  - `src-tauri/tests/integration/pipeline_test.rs`
+**Location:** `src-tauri/tests/integration/`
 
-**Naming:**
-- Rust: `*_test.rs` pattern with `#[test]` functions
+**Test Binaries:**
+- `integration_test.rs` — General integration tests
+- `pipeline_test.rs` — Pipeline-specific tests
 
-**Structure:**
-```
-src-tauri/tests/integration/
-├── project_creation_test.rs   # Project creation logic tests
-└── pipeline_test.rs           # Task pipeline/workflow tests
-```
-
-## Test Structure
-
-**Rust Test Patterns:**
-- In-memory SQLite database for isolation
-- Helper functions for setup/teardown
-- Direct database operations for verification
-- Example from `src-tauri/tests/integration/pipeline_test.rs`:
-
-```rust
-// Setup helper
-fn create_pipeline_test_db() -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open_in_memory()
-        .expect("Failed to create in-memory database");
-    conn.execute_batch("PRAGMA foreign_keys = ON;").ok();
-    init_pipeline_tables(&conn).expect("Failed to init tables");
-    conn
-}
-
-// Test function
-#[test]
-fn test_parse_tasks_creates_draft_records() {
-    let conn = create_pipeline_test_db();
-    // Test logic...
-}
-```
-
-**Async Tests:**
-```rust
-#[tokio::test]
-async fn test_real_claude_task_execution() {
-    // Async test logic...
-}
-```
-
-**Ignored Tests:**
-- Heavy integration tests marked with `#[ignore]`
-- Real Claude CLI execution tests
-- Executed manually in CI or local dev
-
-## Mocking
-
-**Framework:**
-- No external mocking framework (mockall, etc.)
-- Manual mocking via in-memory databases
-- Test-specific setup functions
-
-**Patterns:**
-- SQLite in-memory database for database tests
-- Temp directories for file system tests
-- No external HTTP mocking (real reqwest calls when needed)
-
-**Test Fixtures:**
-- Helper functions for common setups:
-  ```rust
-  fn insert_test_project(conn: &rusqlite::Connection, project_id: &str, name: &str, work_dir: &str)
-  fn insert_test_agent(conn: &rusqlite::Connection, agent_id: &str, name: &str, role_type: &str)
-  fn insert_project_agent(conn: &rusqlite::Connection, project_id: &str, agent_id: &str) -> String
-  ```
-
-**Location:**
-- Inline in test files (not separate fixture files)
-
-## Test Types
-
-**Unit Tests:**
-- Not extensively used
-- Focus on database logic verification
-- SQL-based assertions
-
-**Integration Tests:**
-- Primary test type
-- Two-layer approach:
-  1. Fast: DB-only verification (seconds)
-  2. Slow: Real Claude CLI execution (minutes, marked `#[ignore]`)
-
-**Test Categories in pipeline_test.rs:**
-- `test_parse_tasks_creates_draft_records` - Task parsing
-- `test_confirm_and_wave_scheduling_logic` - Wave scheduling
-- `test_task_lifecycle_state_transitions` - State machine
-- `test_qa_fail_reopens_task` - Error handling flow
-- `test_real_claude_task_execution` - E2E with real CLI
-- `test_same_wave_tasks_all_eligible` - Parallel scheduling
-- `test_null_wave_always_eligible` - Edge cases
-
-## Common Patterns
-
-**Async Testing:**
-```rust
-#[tokio::test]
-#[ignore]
-async fn test_real_claude_task_execution() {
-    // Async operations with tokio
-    let output = Command::new("claude")
-        .arg("--print")
-        .arg("--dangerously-skip-permissions")
-        .arg(&task_content)
-        .current_dir(work_dir)
-        .env("ANTHROPIC_API_KEY", api_key.unwrap())
-        .output();
-}
-```
-
-**Error Testing:**
-```rust
-#[test]
-fn test_invalid_work_directory() {
-    // Using catch_unwind for panic detection
-    let result = std::panic::catch_unwind(|| {
-        // Test logic...
-    });
-    assert!(result.is_ok(), "Database layer should accept any path");
-}
-```
-
-**Database State Verification:**
-```rust
-fn assert_project_exists(conn: &rusqlite::Connection, project_id: &str, name: &str) {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM projects WHERE id = ?1 AND name = ?2",
-        rusqlite::params![project_id, name],
-        |row| row.get(0),
-    ).expect("Failed to query project");
-    assert_eq!(count, 1, "Project {} should exist", name);
-}
-```
-
-## Coverage
-
-**Requirements:** None enforced
-
-**View Coverage:**
+**Run Commands:**
 ```bash
-cd src-tauri && cargo llvm-cov test --lib --test integration
+cd src-tauri && cargo test --test integration
+cd src-tauri && cargo test --test pipeline
 ```
 
-**Current State:**
-- No explicit coverage target
-- Tests focus on critical paths (project creation, task pipeline)
-- Database logic well-covered
-- UI/frontend not tested
+### Test Patterns
 
-## Test Database Setup
-
-**Pattern:**
-- In-memory SQLite (`:memory:`)
-- Fresh database per test function
-- Schema initialization via helper functions
-
+**Database Testing:**
 ```rust
-fn init_pipeline_tables(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS agents (...)",
-        [],
-    )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS projects (...)",
-        [],
-    )?;
-    // ... more tables
-    Ok(())
+// In-memory SQLite + tempdir
+let db = Connection::open_in_memory().unwrap();
+// or
+let temp_dir = TempDir::new().unwrap();
+let db = Connection::open(temp_dir.path().join("test.db")).unwrap();
+```
+
+**E2E Tests:**
+```rust
+#[tokio::test]
+#[ignore] // Requires Claude Code binary
+async fn test_end_to_end() {
+    // Graceful skip when dependencies unavailable
 }
 ```
 
----
+**Cleanup Pattern:**
+```rust
+struct TestGuard {
+    // RAII cleanup
+}
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        // cleanup
+    }
+}
+```
 
-*Testing analysis: 2026-03-17*
+### Test Coverage
+
+| Area | Coverage |
+|------|----------|
+| Command Handlers | Mostly untested |
+| Message Middleware | Minimal |
+| Checkpoint System | Minimal |
+| Process Management | Minimal |
+
+**Command:** `cd src-tauri && cargo llvm-cov` (requires `cargo-llvm-cov`)
+
+### Mock Framework
+- **None** — No mock framework in use
+- Tests use real SQLite connections with temp directories
+
+## CI/CD
+
+### Cargo.lock Management
+- `.cargo-lock.vendored` exists suggesting vendored dependencies
+- No GitHub Actions workflow files detected in recent commits
+
+## Testing Gaps
+
+### Critical Missing Coverage
+1. **Frontend:** Zero tests for React components and stores
+2. **Backend:** Most command handlers untested
+3. **Integration:** Only 2 integration test files
+4. **E2E:** Claude Code subprocess interaction untested
+
+### Recommendations
+- Add Vitest for frontend unit tests
+- Add Playwright for frontend E2E tests
+- Increase backend command handler test coverage
+- Add integration tests for message middleware
+- Test checkpoint save/restore cycle

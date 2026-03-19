@@ -1,119 +1,87 @@
 # External Integrations
 
-**Analysis Date:** 2026-03-17
+## PostHog Analytics
 
-## APIs & External Services
+- **Package:** `posthog-js` 1.258.3
+- **Config:** API key hardcoded in `src/lib/analytics/index.ts`
+- **Endpoint:** `https://us.i.posthog.com`
+- **Consent:** Opt-in only, requires user consent before tracking
 
-**Code Intelligence:**
-- Claude Code (claude CLI) - AI coding assistant integration
-  - Binary: `claude` or `claude.exe`
-  - Detection: `which claude` (Unix) / `where claude` (Windows)
-  - Version check: `claude --version`
-  - Spawned via: `std::process::Command`
+## Claude Code Integration
 
-**GitHub API:**
-- GitHub REST API - Custom agent import from GitHub
-  - Endpoint: `https://api.github.com/repos/ljx0517/vibe-agent-team/contents/cc_agents`
-  - Auth: None (public repo)
-  - Client: `reqwest::Client`
-  - Used by: `src-tauri/src/commands/agents.rs`
+- **Method:** Subprocess spawned via tokio
+- **Binaries:** Bundled in `src-tauri/binaries/`
+- **Web Mode:** WebSocket bridge between browser and Claude Code subprocess
+- **Version:** v1.0.41
 
-**Local HTTP:**
-- Internal Tauri dev server - Frontend development
-  - URL: `http://localhost:1420`
-  - Health check: `reqwest::get("http://localhost:1420")`
+## MCP Servers
 
-## Data Storage
+- **Transports:** stdio and SSE
+- **Scopes:** project-level, user-level, and local MCP servers
+- **Implementation:** `commands/mcp.rs`
 
-**Database:**
-- SQLite (bundled via rusqlite 0.32)
-  - Connection: File-based, stored in app data directory
-  - Path: `~/.vibe-agent-team/` (via `dirs` crate)
-  - Tables: Projects, sessions, agents, tasks, requirements, usage metrics
-  - Features: Bundled SQLite with vector search support (sqlite-vec)
+## Database
 
-**File Storage:**
+- **Engine:** SQLite (local, bundled)
+- **Extensions:** `sqlite-vec` for vector search
+- **Bindings:** `rusqlite` 0.32
+- **Used in:** `commands/storage.rs`, `commands/requirements.rs`
+
+## HTTP Client
+
+- **Library:** `reqwest` 0.12
+- **Used in:** `commands/agents.rs` for external API calls
+
+## Web Server
+
+- **Binary:** `VibeAgentTeamWeb`
+- **Framework:** `axum` 0.8 with `tower-http`
+- **Features:** CORS, WebSocket support
+- **Purpose:** Remote browser access to desktop app
+- **Config:** `web_server.rs`, `web_main.rs`
+
+## Tauri Plugins (v2)
+
+| Plugin | Purpose |
+|--------|---------|
+| `shell` | Execute shell commands |
+| `dialog` | Native file/folder dialogs |
+| `fs` | Filesystem access |
+| `process` | Process management |
+| `notification` | System notifications |
+| `clipboard-manager` | Clipboard read/write |
+| `global-shortcut` | Global keyboard shortcuts |
+| `http` | HTTP requests from frontend |
+| `updater` | Auto-update functionality |
+
+## macOS Integration
+
+- **Window Vibrancy:** `window-vibrancy` plugin for translucent windows
+- **Cocoa:** Direct macOS API access via `cocoa` and `objc` crates
+- **Private APIs:** Uses macOS private API for window effects
+
+## Executable Fetching
+
+- **Script:** `scripts/fetch-and-build.js`
+- **Platforms:** Downloads Claude Code binaries for Linux/macOS/Windows
+- **Version:** v1.0.41
+
+## No External Auth Provider
+
+- Session management is custom-built
+- No OAuth, no external identity providers
+
+## No External Database Service
+
+- All data stored locally in SQLite
+- No cloud database integrations
+
+## No External File Storage
+
+- File operations via Tauri fs plugin
 - Local filesystem only
-  - Projects stored in user-specified directories
-  - Checkpoints stored as compressed files (zstd)
-  - Agent configurations stored as YAML/JSON
 
-**Caching:**
-- None (no Redis or memcached)
+## No CDN/Cloud Hosting
 
-## Authentication & Identity
-
-**Auth Provider:**
-- None (local-only application)
-  - No OAuth or external identity providers
-  - User identification for analytics via anonymous UUID
-
-## Monitoring & Observability
-
-**Error Tracking:**
-- None (no Sentry, Rollbar, etc.)
-
-**Analytics:**
-- PostHog - Product analytics
-  - API Key: `phc_6seRe1SJkFckJU2qQWeeIy62kaSoaUbCsdVCm1TQZg8`
-  - API Host: `https://us.i.posthog.com`
-  - SDK: posthog-js
-  - Features:
-    - Manual event tracking (no autocapture)
-    - No session recording (privacy-first)
-    - User consent management
-    - PII sanitization (file paths, error messages)
-  - Frontend: `src/lib/analytics/index.ts`
-  - Events: Screen views, performance metrics, user actions
-
-**Logs:**
-- Rust `log` and `env_logger` crates
-- Console logging in development
-- File logging for production
-
-## CI/CD & Deployment
-
-**Hosting:**
-- None (desktop application)
-  - Distributed as executables (DMG, AppImage, DEB, RPM)
-
-**CI Pipeline:**
-- Not detected in current codebase
-  - Manual build process via `bun run tauri build`
-
-## Environment Configuration
-
-**Required env vars:**
-- `VITE_*` - Frontend environment variables
-- `TAURI_ENV_*` - Tauri build environment
-- `TAURI_DEV_HOST` - Optional, for remote Tauri development
-
-**Secrets location:**
-- PostHog API key: Hardcoded in `src/lib/analytics/index.ts`
-- Other secrets: Not stored (no external API keys required)
-
-## Webhooks & Callbacks
-
-**Incoming:**
-- None (no webhooks received)
-
-**Outgoing:**
-- PostHog events (analytics)
-  - Endpoint: `https://us.i.posthog.com`
-  - HTTPS only
-
-**Web Server Mode (Optional):**
-- Axum-based HTTP server
-- WebSocket support via `ws` feature
-- CORS enabled via tower-http
-- Endpoints:
-  - `/api/projects` - List projects
-  - `/api/projects/{project_id}/sessions` - Get sessions
-  - `/api/agents` - List agents
-  - `/api/agents/teamleads` - Get team leads
-  - `/ws` - WebSocket for real-time updates
-- Activated via: `cargo run --bin VibeAgentTeamWeb`
-
----
-
-*Integration audit: 2026-03-17*
+- Static assets served locally
+- No external CDN dependencies

@@ -4,6 +4,62 @@
 
 ### Author: Jaxon
 
+### 🤖 GSD 自动化：默认启用 + 自动触发
+
+将 GSD 流程从「用户手动勾选 + 手动执行命令」升级为「默认启用 + 自动触发」模式。
+
+**前端变更：**
+- 移除项目创建对话框中的「启用 GSD 流程」和「启用 BMAD 流程」开关，GSD 默认启用，BMAD 默认关闭
+- 「项目描述」字段升级为「项目 Idea」，提示语引导用户输入任意粒度的想法
+- 新增 `gsd-auto-start` 事件监听，项目创建完成后自动发送 GSD 初始化消息
+- `CreateProjectDialog.tsx`：移除 `gsdEnabled` state，`gsdEnabled` 硬编码为 `true`
+- `App.tsx`：新增 `gsd-auto-start` 监听器，自动向 TeamLead 发送 `/gsd:new-project --auto` 指令
+
+**后端变更：**
+- `storage.rs`：项目创建完成后，当 GSD 启用时自动 emit `gsd-auto-start` 事件（含项目描述和名称）
+- `message.rs`：无 `@` 消息统一路由到 PM（负责 research、分析整理），PM 不存在时 fallback 到 TeamLead
+- `message_middleware.rs`：无 `@` 路由同步改为 PM 优先；GSD 引导提示从「请手动执行 /gsd:xxx」改为「请自动执行 /gsd:xxx」指令式提示
+
+**自动化流程：**
+用户创建项目 → 输入 Idea → 系统自动启用 GSD → 项目初始化完成 → 自动发送消息给 PM → PM 执行 `/gsd:new-project --auto` → 自动完成 research → discuss → plan 全流程
+
+### 🧪 Pipeline 全链路测试
+
+新增 30+ 测试，覆盖任务执行 Pipeline 的关键链路。
+
+**纯函数单元测试（`--lib`，秒级完成）：**
+- `task_scheduler.rs`（新增 6 个）：`build_task_message`（首次/QA失败/无描述）、`build_qa_message`、`has_file_conflict`（冲突/无重叠/无文件声明）
+- `task_parser.rs`（新增 13 个）：`extract_wave_and_description`（lowercase/uppercase/mixed/none/empty/无标记）、`split_title_and_dependency`（em-dash/hyphen/无依赖/冒号变体）、完整 wave 解析（单条/多条含 wave 消息）
+- `message_middleware.rs`（新增 5 个）：`extract_marker_json`（任务完成/QA不通过/无标记/标记后无JSON/嵌入文本中）
+
+**Pipeline 集成测试（`--test pipeline`）：**
+- `test_parse_tasks_creates_draft_records`：【技术拆分】→ 任务创建 → DB 验证
+- `test_confirm_and_wave_scheduling_logic`：确认 → Wave 调度 → 最小 wave 选择 → wave 完成后递进
+- `test_task_lifecycle_state_transitions`：draft→open→in_progress→testing→completed 全状态链
+- `test_qa_fail_reopens_task`：QA 不通过 → testing→open + qa_fail_count++
+- `test_same_wave_tasks_all_eligible`：同 wave 多任务并行可调度
+- `test_null_wave_always_eligible`：NULL wave 任务始终可调度
+- `test_real_claude_task_execution`（`--ignored`，需 Claude CLI + API Key）：真实 Claude 端到端执行
+
+**执行方式：**
+```bash
+cd src-tauri && cargo test --lib                                             # 86 单元测试
+cd src-tauri && cargo test --test pipeline                                    # 6 集成测试
+cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocapture  # 真实 Claude
+```
+
+### 📊 全链路 [PIPELINE] 追踪日志
+
+为从"项目创建"到"任务执行完成"的完整链路添加结构化追踪日志，统一使用 `[PIPELINE]` 前缀，方便通过日志观察整个执行流程。
+
+- **storage.rs**：项目创建起止日志（`PROJECT CREATION START/END`）、Agent 创建与关联日志
+- **agents.rs**：Agent 添加到项目的日志（含 agent_name、role_type）
+- **task_parser.rs**：`【技术拆分】` 检测、任务解析数量、逐条任务详情（title/role/wave）
+- **tasks.rs**：`create_task` 创建日志、`confirm_task` 确认日志（含状态转换）、`batch_confirm_tasks` 批量确认日志（含每条任务详情）
+- **message_middleware.rs**：`【技术拆分】` 中间件检测与解析结果、`【任务完成】/【QA通过】/【QA不通过】` 标记检测、任务状态转换日志（`in_progress→testing`、`testing→completed`、`testing→open`）
+- **task_scheduler.rs**：调度起止标记（`START/END`）、当前 Wave 选择、open/testing 任务数量、逐条任务评估详情、Agent 分配结果（含 agent_name 和 cwd）、subagent 启动与消息发送确认
+- **teammate.rs**：subagent 启动参数日志（run_id/task_id/agent_id/cwd）、subagent 退出日志（exit_code）、主进程和 subagent 的退出处理日志（task_id/status/crash_count）
+
 ### 🚀 Task 系统支持 Wave 调度
 
 - **tasks 表新增 `wave` 字段**（`agents.rs`）：可选整数，标记任务所属的执行批次。含自动迁移，兼容已有数据。

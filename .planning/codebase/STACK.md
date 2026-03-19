@@ -1,114 +1,115 @@
 # Technology Stack
 
-**Analysis Date:** 2026-03-17
-
 ## Languages
 
-**Primary:**
-- TypeScript 5.6 - Frontend UI development
-- Rust 2024 edition - Backend/Tauri application
+- **Frontend:** TypeScript 5.6.2
+- **Backend:** Rust (edition 2024)
+- **Styling:** CSS (Tailwind CSS v4)
 
-**Secondary:**
-- Python (referenced in Cargo.toml for build scripts)
+## Runtime & Tooling
 
-## Runtime
+- **Package Manager:** Bun
+- **Frontend Build:** Vite 6.0.3
+- **Desktop Framework:** Tauri 2
+- **Rust Async:** tokio
+- **Desktop Window:** Tauri 2 with window-vibrancy (macOS)
 
-**Environment:**
-- Node.js (for frontend build and dev server)
-- Bun (package manager, script execution)
-- Tauri 2.x (desktop application runtime)
+## Frontend Dependencies
 
-**Package Manager:**
-- Bun (primary)
-- Cargo (Rust dependencies)
-- Lockfile: `bun.lockb` (present)
+### Core Framework
+- `react` 18.3.1
+- `react-dom` 18.3.1
 
-## Frameworks
+### Build & Config
+- `vite` 6.0.3
+- `typescript` 5.6.2
+- `@vitejs/plugin-react` 4.3.4
 
-**Core (Frontend):**
-- React 18.3 - UI framework
-- Vite 6.0 - Build tool and dev server
-- Tailwind CSS 4.1 - Styling framework
-- Zustand 5.0 - State management
+### State & Data
+- `zustand` 5.0.6 (global state)
+- `@tanstack/react-query` 5.60.0
+- `zod` 3.24.1 (validation)
+- `react-hook-form` 7.54.2
 
-**Core (Backend):**
-- Tauri 2.x - Desktop application framework
-- Tokio 1.x - Async runtime for Rust
-- Axum 0.8 - Web framework for optional web server mode
+### UI Components
+- `tailwindcss` v4
+- `shadcn/ui` components (dialog, dropdown-menu, select, tabs, tooltip, switch, popover)
+- `@radix-ui/*` primitives
+- `framer-motion` 11.15.0
+- `recharts` 2.14.1
+- `@uiw/react-md-editor` 4.0.4
 
-**UI Components:**
-- Radix UI (Dialog, Dropdown, Select, Tabs, Toast, Tooltip, Switch, Popover, Radio, Label)
-- shadcn/ui patterns
-- Lucide React - Icon library
+### Utilities
+- `clsx`, `tailwind-merge` (class merging)
+- `lucide-react` (icons)
+- `date-fns` (date formatting)
 
-**Testing:**
-- Rust built-in test framework
-- Integration tests via Cargo
+### Analytics
+- `posthog-js` 1.258.3
 
-**Build/Dev:**
-- @vitejs/plugin-react 4.3 - React support for Vite
-- @tailwindcss/vite 4.1 - Tailwind CSS Vite plugin
-- Tauri CLI 2.7 - Build and development
+## Backend Dependencies (Rust)
 
-## Key Dependencies
+### Database
+- `rusqlite` 0.32 (SQLite bindings)
+- `sqlite-vec` 0.1.6 (vector search extension)
 
-**Critical (Frontend):**
-- @tauri-apps/api 2.8 - Tauri IPC communication
-- @tauri-apps/plugin-dialog 2.4 - Native file dialogs
-- @tauri-apps/plugin-shell 2.3 - Shell command execution
-- @tauri-apps/plugin-global-shortcut 2.3 - Global keyboard shortcuts
-- react-hook-form 7.54 - Form handling
-- zod 3.24 - Schema validation
-- recharts 2.14 - Analytics charts
-- posthog-js 1.258 - Analytics
+### HTTP & Networking
+- `reqwest` 0.12 (HTTP client)
+- `axum` 0.8 (web framework)
+- `tower-http` (HTTP middleware)
 
-**Critical (Backend):**
-- tauri 2 - Desktop framework
-- rusqlite 0.32 - SQLite database
-- tokio 1 - Async runtime
-- serde 1 - Serialization
-- reqwest 0.12 - HTTP client
-- git2 0.20 - Git operations
-- zstd 0.13 - Compression for checkpoints
+### Serialization
+- `serde`, `serde_json` (serialization)
+- `bincode` (binary encoding)
 
-**Infrastructure:**
-- sqlite-vec 0.1.6 - Vector search in SQLite
-- walkdir 2 - Directory traversal
-- chrono 0.4 - Date/time handling
+### Async Runtime
+- `tokio` (async runtime)
+- `futures` (async utilities)
 
-## Configuration
+### Logging
+- `log`, `env_logger` (logging)
 
-**Environment:**
-- Vite environment variables via `VITE_` prefix
-- Tauri environment variables via `TAURI_ENV_*` prefix
-- `.env` files supported (not committed to repo)
+### CLI & Config
+- `clap` 4.0 (CLI argument parsing)
+- `dirs` (directory paths)
 
-**Build:**
-- `vite.config.ts` - Vite and build configuration
-- `tsconfig.json` - TypeScript configuration
-- `src-tauri/tauri.conf.json` - Tauri application configuration
-- `src-tauri/Cargo.toml` - Rust dependencies
+### Process Management
+- `portable-pty` (pseudo-terminal)
+- `reptyz` (process reparenting)
 
-**Code Splitting (vite.config.ts):**
-- react-vendor chunk
-- ui-vendor chunk (Radix components)
-- editor-vendor chunk (Markdown editor)
-- syntax-vendor chunk (Code highlighting)
-- tauri chunk
-- utils chunk
+### Compression
+- `zstd` (checkpoint compression)
 
-## Platform Requirements
+### Utilities
+- `uuid` (UUID generation)
+- `chrono` (date/time)
+- `thiserror`, `anyhow` (error handling)
+- `walkdir` (directory traversal)
 
-**Development:**
-- Node.js 18+
-- Rust 2024 edition
-- Bun (for package management)
-- macOS (for macOSPrivateApi feature)
+## Local Crates
 
-**Production:**
-- Desktop application (Windows/macOS/Linux)
-- Optional: Web server mode via Axum
+- `src-libs/git-tools` — Git operations library
+- `src-libs/workspace` — Workspace management library
 
----
+## Configuration Files
 
-*Stack analysis: 2026-03-17*
+- `package.json` — Node dependencies
+- `vite.config.ts` — Vite bundler config
+- `tsconfig.json` — TypeScript config
+- `tailwind.config.js` — Tailwind CSS config
+- `src-tauri/tauri.conf.json` — Tauri app config
+- `src-tauri/Cargo.toml` — Rust dependencies
+- `src-tauri/build.rs` — Tauri build script
+
+## Platform Support
+
+- **macOS:** 10.15+
+- **Linux:** Bundles via Tauri
+- **Windows:** Bundles via Tauri
+- **Web Server Mode:** Remote access via browser
+
+## Executable Fetching
+
+- `scripts/fetch-and-build.js` downloads Claude Code binaries
+- Supported platforms: Linux, macOS, Windows
+- Target version: Claude Code v1.0.41

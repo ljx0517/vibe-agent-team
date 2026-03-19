@@ -1,131 +1,112 @@
 # Architecture
 
-**Analysis Date:** 2026-03-17
+## Overall Pattern
 
-## Pattern Overview
+- **Frontend:** React + TypeScript SPA with Zustand state management
+- **Backend:** Rust Tauri 2 desktop application with SQLite persistence
+- **Communication:** Tauri invoke commands (IPC) + optional WebSocket bridge for web mode
 
-**Overall:** Tauri 2 Desktop Application with React Frontend and Rust Backend
+## Architecture Layers
 
-**Key Characteristics:**
-- Tauri 2 provides native desktop shell with WebView frontend
-- Frontend communicates with backend via Tauri invoke commands (IPC)
-- State management via Zustand stores on frontend
-- SQLite database via rusqlite for persistent storage
-- Process spawning and management for Claude Code sessions and agents
+### Frontend Layers (`src/`)
 
-## Layers
+```
+UI Components → Hooks → Zustand Stores → Tauri Invoke
+```
 
-**Frontend (`src/`):**
-- Purpose: React UI layer with TypeScript
-- Location: `/Users/admin/Workspace/vibe-agent-team/main/src/`
-- Contains: React components, hooks, stores, styles
-- Depends on: `@tauri-apps/api` for backend communication, `zustand` for state, `react` for UI
+- **UI Components** (`src/components/`, `src/components/ui/`)
+  - React components with Tailwind CSS v4 styling
+  - shadcn/ui component library
+  - Framer Motion for animations
 
-**Backend (`src-tauri/src/`):**
-- Purpose: Rust Tauri commands and system integration
-- Location: `/Users/admin/Workspace/vibe-agent-team/main/src-tauri/src/`
-- Contains: Tauri command handlers, process management, checkpoint system
-- Depends on: `rusqlite`, `tokio`, `tauri`
+- **Hooks** (`src/hooks/`)
+  - Custom React hooks for data fetching and business logic
 
-**Database Layer:**
-- Purpose: SQLite via rusqlite for persistent storage
-- Location: `AgentDb` state in `main.rs`
-- Tables: agents, agent_runs, projects, tasks, messages, checkpoints, settings
-- Connection managed via `Mutex<Connection>` wrapped in `AgentDb` struct
+- **Contexts** (`src/contexts/`)
+  - React context providers (e.g., TabContext)
 
-**Commands Layer (`commands/`):**
-- Purpose: Tauri command handlers grouped by domain
-- Location: `/Users/admin/Workspace/vibe-agent-team/main/src-tauri/src/commands/`
-- Modules: agents, claude, gsd, gsd_evaluation, mcp, message, requirements, storage, tasks, teammate, usage
-- Pattern: Each module exports functions registered in `main.rs` `invoke_handler`
+- **Stores** (`src/stores/`)
+  - Zustand stores for global state management
+  - Pattern: `subscribeWithSelector` middleware
+
+- **Services** (`src/services/`)
+  - API service modules (`ApiService.ts`, `ClaudeCodeService.ts`, `UsageService.ts`)
+
+- **Analytics** (`src/lib/analytics/`)
+  - PostHog integration with consent-gated initialization
+
+### Backend Layers (`src-tauri/src/`)
+
+```
+Tauri Commands → Business Logic → Data Access → SQLite
+```
+
+- **Commands** (`commands/`)
+  - `agents.rs` — Agent CRUD and lifecycle
+  - `message_middleware.rs` — Message routing and transformation
+  - `storage.rs` — General storage operations
+  - `task_parser.rs` — Task parsing from natural language
+  - `task_scheduler.rs` — Task scheduling logic
+  - `tasks.rs` — Task CRUD
+  - `teammate.rs` — Teammate management
+  - `claude.rs`, `mcp.rs`, `usage.rs`, `checkpoint.rs`
+
+- **Agent Backend Trait** (`agent_backend.rs`)
+  - `AgentBackend` trait defines interface for agent execution
+  - Implementations: Claude Code, Cursor, Codex (stub)
+
+- **Checkpoint** (`checkpoint/`)
+  - Session state persistence
+  - zstd compression for state snapshots
+  - Timeline management
+
+- **Process** (`process/`)
+  - `ProcessRegistry` — tracks spawned processes
+  - Process lifecycle management
+  - PTY support for interactive terminals
+
+- **Protocol** (`protocol/`)
+  - JSON message serialization
+  - Peer communication with error handling
+
+- **Database** (`db.rs`)
+  - SQLite connection wrapper
+  - Schema management
+  - `AgentDb` wrapper for agent-specific queries
+
+- **Web Server** (`web_server.rs`, `web_main.rs`)
+  - axum-based web server for remote access
+  - WebSocket bridge to Claude Code subprocess
 
 ## Data Flow
 
-**Frontend to Backend:**
+### Tauri Invoke Flow
+1. Frontend calls `invoke("command_name", payload)`
+2. Tauri routes to Rust command handler
+3. Handler validates input, executes business logic
+4. Results returned via `Result<T, String>` or `Result<T, anyhow::Error>`
 
-1. User action in React component
-2. Component calls `api.*` function from `src/lib/api.ts`
-3. `api.ts` wraps `invoke` from `@tauri-apps/api/core`
-4. Tauri IPC invokes Rust command handler
-5. Command executes and returns serialized response
+### Agent Execution Flow
+1. User requests agent creation/execution
+2. Backend spawns Claude Code subprocess via tokio
+3. Messages routed through `message_middleware.rs`
+4. Checkpoint saved periodically via `checkpoint/` module
 
-**Agent Execution Flow:**
-
-1. User clicks "Execute Agent" in frontend
-2. `api.executeAgent()` calls `invoke("execute_agent", {...})`
-3. `execute_agent` in `commands/agents.rs` creates database record
-4. Spawns Claude Code process via `tokio::process::Command`
-5. Captures stdout/stderr and streams to frontend via `stream_session_output`
-6. Frontend polls or listens for updates
-
-**Project/Task Management Flow:**
-
-1. Project created via `storage_create_project`
-2. Backend creates workspace directory, initializes SQLite
-3. Emits `project-initialized` event to frontend
-4. Frontend updates state and shows project in ThreeLevelLayout
+### Web Mode Flow
+1. Browser connects to `VibeAgentTeamWeb` server
+2. WebSocket bridge established
+3. Commands proxied to desktop backend
+4. Responses streamed back via WebSocket
 
 ## Key Abstractions
 
-**AgentDb:**
-- Purpose: Database connection wrapper
-- Examples: `src-tauri/src/commands/agents.rs` - `init_database()`
-- Pattern: `std::sync::Arc<Mutex<Connection>>` for thread-safe access
-
-**CheckpointState:**
-- Purpose: Session checkpoint management
-- Location: `src-tauri/src/checkpoint/state.rs`
-- Pattern: Cloneable state managed by Tauri app
-
-**ProcessRegistryState:**
-- Purpose: Track running processes (agents, Claude sessions)
-- Location: `src-tauri/src/process/registry.rs`
-- Pattern: Global state for process lifecycle management
-
-**Zustand Stores:**
-- Purpose: Frontend state management
-- Examples: `src/stores/agentStore.ts`, `src/stores/sessionStore.ts`
-- Pattern: `create<State>()` with actions and selectors
+- **`AgentBackend` trait** — Interface for all agent execution backends
+- **`AgentDb` wrapper** — Type-safe SQLite queries for agent data
+- **`ProcessRegistry`** — Global process tracking and lifecycle management
+- **`CheckpointState`** — Session state snapshot with compression
 
 ## Entry Points
 
-**Frontend Entry:**
-- Location: `src/main.tsx`
-- Triggers: Tauri WebView loads
-- Responsibilities: Initialize React, analytics, providers, render `App`
-
-**Backend Entry:**
-- Location: `src-tauri/src/main.rs`
-- Triggers: Application launch
-- Responsibilities: Initialize database, proxy settings, checkpoint state, process registry, register all Tauri commands, setup window vibrancy (macOS)
-
-**Web Server Entry (Optional):**
-- Location: `src-tauri/src/web_main.rs`
-- Triggers: Running with `cargo run --bin VibeAgentTeamWeb`
-- Responsibilities: Alternative entry point for web-based access
-
-## Error Handling
-
-**Strategy:** Rust `Result` types with `anyhow` for error propagation
-
-**Patterns:**
-- Commands return `Result<T, String>` or `Result<T, anyhow::Error>`
-- Frontend catches errors and displays via Toast component
-- Database errors logged via `log` crate
-- Process errors handled with try-catch in async contexts
-
-## Cross-Cutting Concerns
-
-**Logging:** `env_logger` crate initialized in `main()`
-
-**Validation:** Input validation in command handlers before database operations
-
-**Authentication:** Not applicable (local desktop app)
-
-**Proxy Settings:**
-- Location: `commands/proxy.rs`
-- Loaded at startup from SQLite, applied via `apply_proxy_settings()`
-
----
-
-*Architecture analysis: 2026-03-17*
+- **Desktop:** `src-tauri/src/main.rs` → `lib.rs` → Tauri app builder
+- **Web Server:** `src-tauri/src/web_main.rs` → `web_server.rs`
+- **Frontend:** `src/main.tsx` → React app with Tauri integration
