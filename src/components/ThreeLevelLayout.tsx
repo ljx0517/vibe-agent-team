@@ -559,6 +559,10 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                     member.role_type === 'business-analyst' ? "bg-orange-100 text-orange-700" :
                     member.role_type === 'market-researcher' ? "bg-teal-100 text-teal-700" :
                     member.role_type === 'devils-advocate' ? "bg-slate-100 text-slate-700" :
+                    member.role_type === 'frontend' ? "bg-violet-100 text-violet-700" :
+                    member.role_type === 'backend' ? "bg-indigo-100 text-indigo-700" :
+                    member.role_type === 'mobile' ? "bg-rose-100 text-rose-700" :
+                    member.role_type === 'uiux' ? "bg-fuchsia-100 text-fuchsia-700" :
                     "bg-gray-100 text-gray-700"
                   )}>
                     {member.role_type === 'teamlead' ? 'Lead' :
@@ -571,6 +575,10 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                      member.role_type === 'business-analyst' ? '商业' :
                      member.role_type === 'market-researcher' ? '市场' :
                      member.role_type === 'devils-advocate' ? '魔鬼' :
+                     member.role_type === 'frontend' ? '前端' :
+                     member.role_type === 'backend' ? '后端' :
+                     member.role_type === 'mobile' ? '移动' :
+                     member.role_type === 'uiux' ? 'UI/UX' :
                      member.role_type}
                   </span>
                 )}
