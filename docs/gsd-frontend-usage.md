@@ -143,10 +143,10 @@ GSD v1.25.1 相比初版新增了以下能力，前端集成时可考虑：
 
 **说明**：`/gsd:new-project` 的完整工作流（提问、调研、需求、路线图）在 **Cursor/Claude Code** 中执行；项目聊天中的「触发」是**引导**——由 PM/Team Lead 回复说明「请在 Cursor 的 Composer 或 Chat 中输入并执行 `/gsd:new-project`」，用户再到 Cursor 中执行即可。
 
-### 用 Skill 统一引导话术（推荐）
+### 用 `/gsd:next` 统一引导（推荐）
 
-当项目创建时勾选「启用 GSD 流程」，系统会在项目下安装 **gsd-next-step-guide** skill（`项目/.claude/skills/gsd-next-step-guide/SKILL.md`）。上述自然语言或按钮触达 PM/Team Lead 时，中间件会注入「请参考 skill gsd-next-step-guide 回复」，Agent 按该 skill 的说明统一给出引导。这样：
+当项目创建时勾选「启用 GSD 流程」，上述自然语言或按钮触达 PM/Team Lead 时，中间件会注入「请执行 /gsd:next」，Agent 直接调用 `/gsd:next` 命令。`/gsd:next` 会自动检测项目当前状态并执行下一步（GSD 官方工作流：`next.md`），无需额外安装 skill。这样：
 
-- **话术与示例**集中在一个 skill 文件中，便于维护与迭代；
-- 修改引导内容只需编辑该 SKILL.md，无需改后端代码；
-- 与 create-project-team、agent-team-comms、task-execution 等 skill 的安装方式一致。
+- **状态判断与推进**全部由 GSD 官方 `next.md` 工作流处理，逻辑完整无遗漏；
+- **无需维护**独立的引导 skill 文件；
+- 与 GSD 体系其他命令（`/gsd:new-project`、`/gsd:plan-phase` 等）完全一致。

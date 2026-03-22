@@ -53,6 +53,29 @@
 - No throttling on checkpoint saves
 - Large sessions could cause frequent disk I/O
 
+## Unsafe Code Patterns
+
+### Unsafe Rust Implementations
+- `message_middleware.rs` — contains `unsafe impl` blocks
+- `proxy.rs` — unsafe FFI blocks for external process communication
+- Unsafe code requires additional review and testing
+
+### Panic Risk in Production
+- Multiple `unwrap()` and `expect()` calls in production code paths
+- `protocol.rs` JSON serialization will panic on malformed data
+- No graceful error recovery for unexpected states
+
+## Uncommitted Changes (Warning)
+
+### Large Uncommitted Modifications
+- `message_middleware.rs` — +2391 lines of uncommitted changes
+- `src-tauri/src/commands/message.rs` — modified
+- `src-tauri/src/commands/storage.rs` — modified
+- `src-tauri/src/commands/agents.rs` — modified
+- `src-tauri/src/main.rs` — modified
+
+**Warning:** These files have significant uncommitted work. Ensure changes are reviewed before committing.
+
 ## Fragile Areas
 
 ### Message Middleware Complexity

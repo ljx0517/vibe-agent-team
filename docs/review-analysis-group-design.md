@@ -1,8 +1,10 @@
 # 项目评审分析组 — 实施设计文档
 
-> 作者: Jaxon  
-> 日期: 2026-03-18  
-> 状态: 设计评估阶段
+> 作者: Jaxon
+> 日期: 2026-03-22
+> 状态: 实施中（常驻进程 + Subagent 架构）
+> 更新日志：
+> - 2026-03-22：重构为常驻进程 + Subagent 架构，移除 onshot 模式
 
 ---
 
@@ -34,6 +36,26 @@
 | Agent 角色 | 开发者、QA、PM 等 | 分析师、研究员、策略师等 |
 | 工作方式 | 任务分配 → 并行执行 | 轮次讨论 → 汇总决策 |
 | GSD 流程 | 启用 | 不启用 |
+
+### 架构演进
+
+**从 Oneshot 到常驻进程**：
+
+评审分析组最初采用 `-p` onshot 模式，每轮分析 spawn 新进程，进程结束后上下文丢失，靠 `agent-memory` 文件重建记忆——信息有损、链路长、延迟高。
+
+**核心问题**：角色的认知连续性被进程生死打断。
+
+**新架构**：每个角色改为**常驻进程**，通过 stdin 持续接收消息，保持第一人称的连续上下文。复杂分析任务由常驻进程自主使用 Claude Code 的 Agent tool 委派给 subagent 执行，避免撑爆上下文窗口。
+
+| 维度 | Oneshot 模式 | 常驻进程模式 |
+|------|-------------|-------------|
+| 进程启动 | `spawn_preset_agent_oneshot` + `-p`，stdin=null | `start_teammate_agent_core` + stdin=piped |
+| 消息接收 | 每次新进程，prompt 作为 CLI 参数 | `send_to_process_async` 写 stdin |
+| 上下文 | 靠 agent-memory 文件重建（有损） | 进程内天然保持（无损） |
+| 共识积累 | 拼接到 system_prompt 字符串 | 常驻进程亲历每轮讨论，自然积累 |
+| 分析执行 | 进程本身执行后退出 | 常驻进程自主决定直接做 or spawn subagent |
+| context distillation | 需额外 spawn Claude 进程提炼记忆 | 不再需要，常驻进程自身即记忆 |
+| --resume | 不支持 | 原生支持（崩溃后恢复 session） |
 
 ---
 
@@ -100,17 +122,58 @@
 
 ## 三、工作流程设计
 
-### 3.1 多轮评审流程
+### 3.1 核心原则
+
+1. **用户输入触发**：用户主动输入问题/想法/idea 才启动评审，不自动触发
+2. **每轮必出文档**：每一轮讨论结束时，组长都必须输出一份该轮的阶段性文档
+3. **可回退重来**：如果后续讨论跑偏或出现幻觉，用户可以指定"从第 N 轮重新开始"，以该轮文档为基准重新展开
+
+### 3.2 文档版本管理
+
+每轮产出的文档按轮次编号保存，形成可追溯的版本链：
 
 ```
-用户输入想法/idea
+{workspace}/.vibe-team-workspace/docs/review/
+├── round-1-analysis.md          ← 第一轮：各角色独立分析汇总
+├── round-2-discussion.md        ← 第二轮：聚焦讨论 + gap 补充
+├── round-3-deep-dive.md         ← 第三轮：深入辩论 + 决策
+├── ...
+└── final-report.md              ← 最终评审报告（当用户确认结束时）
+```
+
+**回退机制**：
+
+```
+用户说："第三轮讨论跑偏了，从第二轮重新开始"
+    ↓
+组长读取 round-2-discussion.md 作为基准
+    ↓
+基于第二轮文档的结论重新发起第三轮讨论
+    ↓
+新产出覆盖 round-3-discussion.md（或加后缀 round-3-v2-discussion.md）
+```
+
+### 3.3 完整评审流程
+
+```
+┌─── 触发 ──────────────────────────────────────────────┐
+│                                                        │
+│  用户输入：问题 / 想法 / idea / 任何需要分析的内容       │
+│                                                        │
+│  例如：                                                 │
+│    "我想做一个面向中小企业的 AI 客服平台"                │
+│    "区块链+供应链金融这个方向值得做吗？"                 │
+│    "我们现有产品要不要加 AI 功能？怎么加？"              │
+│                                                        │
+│  → 消息发送给组长，由组长解读并启动评审                  │
+└────────────────────────────────────────────────────────┘
     │
     ▼
 ┌─── 第一轮：独立分析 ──────────────────────────────────┐
 │                                                        │
-│  组长接收想法 → @all 分发给所有角色                      │
+│  组长解读用户输入 → 拆分为分析维度 → @all 分发           │
 │                                                        │
-│  各角色并行独立分析（不互相影响）：                       │
+│  各角色并行独立分析：                                    │
 │    商业分析师 → 商业价值评估                             │
 │    技术架构师 → 技术可行性评估                           │
 │    市场研究员 → 竞品与市场分析                           │
@@ -118,254 +181,403 @@
 │    风险分析师 → 风险与合规分析                           │
 │    魔鬼代言人 → 反面论点与假设挑战                       │
 │                                                        │
-│  产出：各角色的分析报告（发送给组长）                     │
+│  各角色分析完成后 → 报告发送给组长                       │
+│                                                        │
+│  ▶ 组长汇总产出：                                       │
+│    round-1-analysis.md                                  │
+│    ├── 用户原始输入                                     │
+│    ├── 组长解读                                         │
+│    ├── 各角色分析摘要                                   │
+│    ├── 共识点（多角色一致认同）                          │
+│    ├── 分歧点（角色间意见不同）                          │
+│    ├── 已识别的 gap / 灰色地带                          │
+│    └── 下一轮待讨论议题清单                              │
+│                                                        │
 └────────────────────────────────────────────────────────┘
+    │
+    ▼  （自动触发，无需用户介入）
     │
     ▼
-┌─── 组长汇总 ──────────────────────────────────────────┐
+┌─── 第二阶段：交叉辩论（全自动）───────────────────────┐
 │                                                        │
-│  1. 合并各角色分析结果                                  │
-│  2. 识别 gap（遗漏的分析维度）                           │
-│  3. 标记灰色地带（角色间意见分歧的领域）                  │
-│  4. 提出需要进一步讨论的议题                             │
+│  ⚡ 系统自动触发：第一轮综合完成后自动进入               │
 │                                                        │
-│  产出：《第一轮分析汇总 + 待讨论议题清单》                │
+│  组长根据第一轮综合中的分歧/gap/灰色地带：               │
+│    → 提取 2-3 个最关键分歧点                            │
+│    → 为每个分歧指定 2-3 个角色展开定向辩论               │
+│    → 最后让魔鬼代言人做终极挑战                          │
+│                                                        │
+│  辩论模式：                                              │
+│    议题 A："技术可行但商业模式不清晰"                    │
+│    → @商业分析师 @技术架构师 交叉辩论                    │
+│                                                        │
+│    议题 B："用户体验方案成本过高"                        │
+│    → @UX专家 @技术架构师 @风险分析师 三方辩论            │
+│                                                        │
+│    终极挑战：                                            │
+│    → @魔鬼代言人 审视所有共识，寻找集体盲区              │
+│                                                        │
+│  辩论通过广播转发自然往返，达到轮次上限后                │
+│  → 组长最终综合                                         │
+│                                                        │
+│  防循环机制：CROSS_CHALLENGE_TRIGGERED 集合确保          │
+│  每个项目只触发一次交叉辩论                              │
+│                                                        │
 └────────────────────────────────────────────────────────┘
+    │
+    ▼  用户可在此处介入：补充信息 / 调整方向 / 发起新讨论
     │
     ▼
-┌─── 第二轮：聚焦讨论 ──────────────────────────────────┐
+┌─── 后续轮次（用户主动触发）─────────────────────────┐
 │                                                        │
-│  组长 @mention 相关角色，针对具体议题展开讨论             │
+│  用户主动发起新一轮讨论时：                              │
+│    → 深入某个特定方向                                    │
+│    → 或对某个角色的分析做 research 补充                  │
+│    → 或让魔鬼代言人挑战已有结论                          │
 │                                                        │
-│  例如：                                                 │
-│    "技术上可行但商业模式不清晰"                          │
-│    → 组长 @商业分析师 @技术架构师 讨论                    │
+│  ▶ 组长汇总产出：                                       │
+│    round-N-{主题关键词}.md                               │
+│    ├── 基于上一轮的延续                                  │
+│    ├── 本轮核心讨论内容                                  │
+│    ├── 结论变化（相比上一轮有哪些更新）                   │
+│    └── 未解决问题（如有）                                │
 │                                                        │
-│    "用户体验方案与技术实现成本冲突"                      │
-│    → 组长 @用户体验专家 @技术架构师 @风险分析师 讨论      │
+│  循环直到：                                              │
+│    a. 用户说"可以了，出最终报告"                         │
+│    b. 组长判断已无重大 gap/分歧，建议结束                │
 │                                                        │
-│  产出：各议题的讨论结论或建议方案                        │
 └────────────────────────────────────────────────────────┘
-    │
-    ▼ （可选：如仍有未解决问题，继续第 N 轮）
     │
     ▼
 ┌─── 最终输出 ──────────────────────────────────────────┐
 │                                                        │
-│  组长整理完整评审文档：                                  │
+│  组长整合所有轮次文档，输出最终评审报告：                  │
 │                                                        │
-│  《项目评审分析报告》                                    │
+│  final-report.md                                        │
 │  ├── 1. 项目概述（用户原始想法 + 组长解读）              │
-│  ├── 2. 商业分析（市场定位、商业模式、ROI）              │
-│  ├── 3. 市场分析（竞品、趋势、差异化）                   │
-│  ├── 4. 技术分析（可行性、架构建议、成本）               │
-│  ├── 5. 用户体验分析（用户画像、旅程、交互）             │
-│  ├── 6. 风险分析（技术风险、商业风险、合规风险）          │
-│  ├── 7. 挑战与反面论点（魔鬼代言人的质疑+回应）          │
-│  ├── 8. Gap 分析（遗漏点、灰色地带）                    │
-│  ├── 9. 综合建议（Go / No-Go / 有条件 Go）              │
-│  └── 10. 下一步行动建议                                 │
+│  ├── 2. 评审过程摘要（共 N 轮，各轮聚焦点）             │
+│  ├── 3. 商业分析（市场定位、商业模式、ROI）              │
+│  ├── 4. 市场分析（竞品、趋势、差异化）                   │
+│  ├── 5. 技术分析（可行性、架构建议、成本）               │
+│  ├── 6. 用户体验分析（用户画像、旅程、交互）             │
+│  ├── 7. 风险分析（技术风险、商业风险、合规风险）          │
+│  ├── 8. 交叉辩论记录（各议题双方论点与交锋结果）         │
+│  ├── 9. 挑战与回应（魔鬼代言人质疑 + 终极挑战结果）      │
+│  ├── 10. Gap 分析与补全记录                              │
+│  ├── 11. 综合建议（Go / No-Go / 有条件 Go）             │
+│  ├── 12. 下一步行动建议                                 │
+│  └── 附录：各轮文档索引                                  │
 │                                                        │
-│  文件保存到: {workspace}/.vibe-team-workspace/docs/      │
+│  保存到: {workspace}/.vibe-team-workspace/docs/review/   │
 └────────────────────────────────────────────────────────┘
 ```
 
-### 3.2 组长的核心行为
+### 3.4 用户介入点
+
+用户不是被动等结果，而是在每一轮之间都可以介入：
+
+| 时机 | 用户可以做什么 | 组长如何响应 |
+|------|--------------|-------------|
+| 任意轮次结束后 | 补充信息："还有一个约束条件..." | 纳入下一轮分析 |
+| 任意轮次结束后 | 调整方向："不考虑海外市场了" | 通知相关角色调整，下一轮基于新方向 |
+| 任意轮次结束后 | 聚焦某个角度："技术方案再深入分析一下" | @技术架构师 深入分析，下一轮围绕此展开 |
+| 发现跑偏/幻觉时 | 回退："从第二轮重新开始" | 读取 round-2 文档，以此为基准重新发起 |
+| 满意时 | 结束："可以了，出最终报告" | 整合所有轮次，输出 final-report.md |
+| 新想法 | 新话题："再分析另一个方向..." | 开始新的评审序列（独立编号） |
+
+### 3.5 回退与重启机制
+
+```
+正常流程:
+round-1 → round-2 → round-3 → round-4 → final-report
+
+回退场景:
+round-1 → round-2 → round-3(跑偏了!)
+                        ↓
+            用户: "从第二轮重新开始"
+                        ↓
+            组长读取 round-2-discussion.md
+                        ↓
+round-1 → round-2 → round-3-v2 → round-4-v2 → final-report
+
+关键规则:
+  1. 回退时不删除旧文档（保留 round-3 原版），新版加 -v2 后缀
+  2. 组长在新版文档中标注"基于 round-2 重新开始，原 round-3 废弃"
+  3. 最终报告引用的是实际采用的版本链
+```
+
+### 3.6 组长的核心行为
 
 组长是整个评审组的枢纽，其行为模式：
 
 ```
-接收用户想法
+[触发阶段]
+用户输入想法/问题/idea
     ↓
-解读 + 拆分为分析维度 → @all 分发
+组长解读 → 拆分为分析维度 → @all 分发
     ↓
-收集各角色分析结果
+
+[每一轮结束时——必须执行]
+收集各角色分析/讨论结果
     ↓
-[汇总阶段]
-├── 提取共识点（多个角色都同意的结论）
-├── 标记分歧点（角色间意见相反的领域）
-├── 识别 gap（没有角色分析到的维度）
-└── 识别灰色地带（分析浅薄或含糊的领域）
+├── 提取共识点
+├── 标记分歧点
+├── 识别 gap
+├── 识别灰色地带
+├── 与上一轮对比：哪些问题解决了、哪些新增了
     ↓
-[讨论阶段]
+输出本轮文档 round-N-{主题}.md → 通知用户
+    ↓
+
+[用户介入判断]
+├── 用户说继续 → 发起下一轮
+├── 用户说回退 → 读取指定轮次文档，重新发起
+├── 用户说结束 → 整合所有轮次，输出 final-report.md
+└── 用户补充信息 → 纳入下一轮考虑
+
+[讨论阶段——每一轮的内部流程]
 ├── 针对分歧 → @相关角色 辩论
 ├── 针对 gap → @最相关角色 补充分析
 ├── 针对灰色地带 → @魔鬼代言人 压力测试
 └── 记录所有决策和依据
-    ↓
-[输出阶段]
-└── 整理为结构化的评审分析报告
+```
+
+### 3.7 每轮文档模板
+
+每轮文档统一格式，便于组长汇总和回退对比：
+
+```markdown
+# 评审分析 — 第 N 轮：{本轮主题}
+
+> 日期: YYYY-MM-DD
+> 基于: round-(N-1) / 用户原始输入
+> 状态: 当前版本 / 已废弃（被 round-N-v2 替代）
+
+## 用户原始输入
+{首轮记录原始输入，后续轮次引用}
+
+## 本轮聚焦议题
+1. {议题 A}
+2. {议题 B}
+
+## 各角色分析/讨论
+### 商业分析师
+{本轮贡献}
+### 技术架构师
+{本轮贡献}
+...
+
+## 本轮结论
+### 共识
+- {结论 1}
+### 分歧（待下一轮讨论）
+- {分歧 1}：{角色A}认为...，{角色B}认为...
+### Gap / 灰色地带
+- {gap 1}
+
+## 累计进展
+- 已解决: {从第一轮到现在已经形成共识的结论}
+- 未解决: {仍在讨论的问题}
+
+## 下一轮建议议题
+1. {议题}
 ```
 
 ---
 
-## 四、实现方案
+## 四、常驻进程架构方案
 
-### 4.1 实现策略：预置项目模板
+### 4.1 背景与动机
 
-在现有项目创建流程基础上，增加"预置项目"的概念。用户点击后**自动创建项目并预配置好所有角色**，无需选择工作空间以外的任何配置。
+当前评审分析组每个成员使用 `-p` 一次性进程（oneshot）模式。每轮分析都 spawn 新进程，进程结束后上下文丢失，靠 `agent-memory` 文件重建记忆——信息有损、链路长、延迟高。
 
-### 4.2 需要新增/修改的文件
+**核心问题**：角色的认知连续性被进程生死打断。
 
-```
-src-tauri/src/commands/templates/
-├── role-prompts/                      ← 已有目录
-│   ├── backend.md                     ← 已有
-│   ├── frontend.md                    ← 已有
-│   ├── ...
-│   ├── review-lead.md                 ← 新增：评审组长
-│   ├── business-analyst.md            ← 新增：商业分析师
-│   ├── tech-architect.md              ← 新增：技术架构师（评审版）
-│   ├── ux-expert.md                   ← 新增：用户体验专家（评审版）
-│   ├── market-researcher.md           ← 新增：市场研究员
-│   ├── risk-analyst.md                ← 新增：风险分析师
-│   └── devils-advocate.md             ← 新增：魔鬼代言人
-│
-└── preset-projects/                   ← 新增目录
-    └── review-analysis-group.json     ← 预置项目配置
-```
+**解决方案**：每个角色改为常驻进程，通过 stdin 持续接收消息，保持第一人称的连续上下文。复杂分析任务由常驻进程自主使用 Claude Code 的 Agent tool 委派给 subagent 执行，避免撑爆上下文窗口。
 
-### 4.3 预置项目配置文件格式
+---
 
-`preset-projects/review-analysis-group.json`:
+### 4.2 架构对比
 
-```json
-{
-  "id": "review-analysis-group",
-  "name": "项目评审分析组",
-  "description": "输入一个想法，由多角色 AI 团队从商业、技术、市场、体验、风险等多维度进行全面评审分析，最终输出结构化的评审报告。",
-  "icon": "🔍",
-  "gsd_enabled": false,
-  "bmad_enabled": false,
-  "members": [
-    {
-      "name": "组长",
-      "role_type": "review_lead",
-      "prompt_template": "review-lead.md",
-      "model": "sonnet",
-      "is_lead": true
-    },
-    {
-      "name": "商业分析师",
-      "role_type": "business_analyst",
-      "prompt_template": "business-analyst.md",
-      "model": "sonnet"
-    },
-    {
-      "name": "技术架构师",
-      "role_type": "tech_architect",
-      "prompt_template": "tech-architect.md",
-      "model": "sonnet"
-    },
-    {
-      "name": "用户体验专家",
-      "role_type": "ux_expert",
-      "prompt_template": "ux-expert.md",
-      "model": "sonnet"
-    },
-    {
-      "name": "市场研究员",
-      "role_type": "market_researcher",
-      "prompt_template": "market-researcher.md",
-      "model": "sonnet"
-    },
-    {
-      "name": "风险分析师",
-      "role_type": "risk_analyst",
-      "prompt_template": "risk-analyst.md",
-      "model": "sonnet"
-    },
-    {
-      "name": "魔鬼代言人",
-      "role_type": "devils_advocate",
-      "prompt_template": "devils-advocate.md",
-      "model": "sonnet"
-    }
-  ],
-  "skills": [
-    "agent-team-comms",
-    "message-humanizer"
-  ]
-}
-```
+| 维度 | 当前 Oneshot 模式 | 新常驻进程模式 |
+|------|------------------|--------------|
+| 进程启动 | `spawn_preset_agent_oneshot` + `-p`，stdin=null | `start_teammate_agent_core` + stdin=piped |
+| 消息接收 | 每次新进程，prompt 作为 CLI 参数 | `send_to_process_async` 写 stdin |
+| 上下文 | 靠 agent-memory 文件重建（有损） | 进程内天然保持（无损） |
+| 共识积累 | 拼接到 system_prompt 字符串 | 常驻进程亲历每轮讨论，自然积累 |
+| 分析执行 | 进程本身执行后退出 | 常驻进程自主决定直接做 or spawn subagent |
+| context distillation | 需额外 spawn Claude 进程提炼记忆 | 不再需要，常驻进程自身即记忆 |
+| --resume | 不支持 | 原生支持（崩溃后恢复 session） |
 
-### 4.4 后端改动
+---
 
-#### 4.4.1 `storage.rs` — 新增预置项目创建命令
-
-```rust
-#[tauri::command]
-pub async fn storage_create_preset_project(
-    db: State<'_, AgentDb>,
-    app: AppHandle,
-    preset_id: String,       // "review-analysis-group"
-    work_dir: String,        // 用户选择的工作空间路径
-) -> Result<CreateProjectResult, String> {
-    // 1. 根据 preset_id 加载预置配置
-    // 2. 创建 project + workspace 记录
-    // 3. 直接用 preset 中的 members 配置创建 agents（不调用 Claude）
-    //    - 读取对应的 prompt_template → role-prompts/{template}.md
-    //    - 用 random_english_name() 生成人名
-    //    - 插入 agents 表 + project_agents 表
-    // 4. 安装 skills（agent-team-comms, message-humanizer）
-    // 5. 标记 initializing = 0（即时完成，不需要后台任务）
-}
-```
-
-**关键优势**：预置项目不需要调用 Claude 来生成团队成员，直接用配置文件创建，**秒级完成**。
-
-#### 4.4.2 `storage.rs` — 新增列出预置项目命令
-
-```rust
-#[tauri::command]
-pub async fn storage_list_preset_projects() -> Result<Vec<PresetProject>, String> {
-    // 返回所有可用的预置项目模板
-    // 未来可扩展更多预置模板（如"技术选型评估组"、"市场调研组"等）
-}
-```
-
-### 4.5 前端改动
-
-#### 4.5.1 `CreateProjectDialog.tsx` — 增加"预置模板"选项
-
-在创建项目对话框中增加一个入口：
+### 4.3 新架构流程
 
 ```
-┌─────────────────────────────────────┐
-│          新建项目                     │
-│                                     │
-│  ┌─────────────┐ ┌───────────────┐  │
-│  │ 🆕 自定义项目 │ │ 📋 预置模板   │  │
-│  └─────────────┘ └───────────────┘  │
-│                                     │
-│  [选择"预置模板"后显示]               │
-│                                     │
-│  🔍 项目评审分析组                   │
-│     输入想法，多角色全面评审分析      │
-│     角色：组长、商业分析师、技术架构  │
-│     师、UX专家、市场研究员、风险分    │
-│     析师、魔鬼代言人                 │
-│                                     │
-│  工作空间：[选择文件夹]              │
-│                                     │
-│  [取消]  [创建]                      │
-└─────────────────────────────────────┘
+用户消息
+  │
+  ▼
+Rust 后端 (handle_preset_broadcast)
+  │  1. 检查常驻进程是否已启动
+  │     - 未启动 → start_teammate_agent_core
+  │     - 已启动 → 复用
+  │  2. build_user_message(content)
+  │  3. send_to_process_async(stdin)
+  │
+  ├───────────────┬───────────────┐
+  ▼               ▼               ▼
+┌──────────┐  ┌──────────┐  ┌──────────┐
+│ 常驻进程  │  │ 常驻进程  │  │ 常驻进程  │
+│ 商业分析师│  │ 技术架构师│  │ 评审组长  │
+│          │  │          │  │          │
+│ 自主行为: │  │ 自主行为: │  │ 自主行为: │
+│ ·直接分析 │  │ ·直接分析 │  │ ·综合汇总 │
+│ ·或spawn  │  │ ·或spawn  │  │ ·或spawn  │
+│  subagent│  │  subagent│  │  subagent│
+└────┬─────┘  └────┬─────┘  └────┬─────┘
+     │             │             │
+     ▼             ▼             ▼
+  stdout → handle_outgoing → 保存消息 → 前端展示
 ```
 
-预置模板只需要选择工作空间，不需要填写名称、描述、选择 TeamLead/PM。
+---
 
-#### 4.5.2 项目列表 — 预置项目标识
+### 4.4 实施计划
 
-预置项目在列表中带有特殊标识（如图标或标签），让用户一眼区分。
+### Phase 1：消息路由改造 —— `handle_preset_broadcast`
 
-### 4.6 不需要改动的部分
+**目标**：把广播消息从 "spawn oneshot" 改为 "确保常驻进程在跑 + stdin 写入"
 
-| 模块 | 原因 |
-|------|------|
-| 消息路由 (`message_middleware.rs`) | @mention 机制不变，组长通过 @角色名 协调 |
-| Agent 通信 (`agent-team-comms`) | 现有 Skill 完全适用 |
-| 数据库 schema | 不需要新表，复用 `projects` + `agents` + `project_agents` |
-| 消息展示 | 前端消息展示不需要改动 |
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `handle_preset_broadcast` 方法（~L770-930）：
+   - 去掉调用 `spawn_preset_agent_oneshot` 的逻辑
+   - 改为：对每个成员，检查常驻进程是否存在（`registry.exists` / `registry.find_teammate_run_id`），不存在则 `start_teammate_agent_core` 启动
+   - 用 `send_to_process_async` 将消息写入 stdin
+   - 不再需要 `build_discussion_history` 拼接历史——常驻进程自己有上下文
+   - 不再需要 `read_agent_memory` 注入记忆——常驻进程自己就是记忆
+
+2. `PRESET_BROADCAST_PENDING` 计数机制需调整：
+   - 不能再靠进程退出触发计数
+   - 改为消息级计数：在 `handle_outgoing` 中检测 response 类型消息，统计本轮已回复的角色数
+   - 全部角色回复后触发 synthesis
+
+### Phase 2：讨论转发改造 —— `handle_broadcast_discussion_forward`
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `handle_broadcast_discussion_forward`（~L1545-1590 的 preset 分支）：
+   - 去掉 `spawn_preset_agent_oneshot` 调用
+   - 改为 `send_to_process_async` 写入已有常驻进程
+   - 消息格式不变：`【群聊·{角色名} 的回复】
+
+{内容}`
+
+### Phase 3：Synthesis 触发改造
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `trigger_preset_synthesis`（~L2262-2403）：
+   - 组长也是常驻进程，不再 spawn oneshot
+   - 改为构造 synthesis prompt → `send_to_process_async` 写入组长 stdin
+   - 组长常驻进程已有完整上下文，不需要传 `prior_history`
+   - synthesis prompt 简化为："各角色分析已完成，请执行第三步汇总"
+
+2. 新增消息级 synthesis 触发机制：
+   - 在 `handle_outgoing` 中，检测 preset 项目的 response 消息
+   - 统计本轮非组长角色回复数
+   - 全部回复完成 → 触发 synthesis（写消息给组长）
+
+### Phase 4：交叉辩论改造
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `trigger_cross_challenge`（~L2409-2543）：
+   - 组长的辩论指令请求改为 stdin 写入
+   - 不再 spawn oneshot
+
+2. `dispatch_cross_debate`（~L2548-2679）：
+   - 各角色的辩论分发改为 stdin 写入各自常驻进程
+   - 辩论完成的计数同样改为消息级触发
+
+3. `trigger_final_report`（~L2682-2782）：
+   - 最终报告请求改为 stdin 写入组长常驻进程
+
+### Phase 5：移除 context distillation
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `run_context_distillation`（~L2784+）：
+   - 常驻进程自身即记忆，不再需要额外 spawn Claude 进程提炼 agent-memory
+   - 此函数可标记为 deprecated 或直接删除
+   - synthesis 完成后不再调用 `run_context_distillation`
+
+### Phase 6：角色 Prompt 更新
+
+**改动文件**: `src-tauri/src/commands/templates/analyser-role-prompts/*.md`（所有 23 个角色文件）
+
+**改动点**:
+
+在每个角色的 system_prompt 末尾增加常驻模式指引：
+
+```markdown
+## 工作模式：常驻分析师
+
+你是一个持续运行的分析角色进程。
+
+1. **持续接收**：你会不断收到来自用户、其他角色、组长的消息
+2. **认知积累**：记住每轮讨论的要点、你被挑战的论点、达成的共识、仍有的疑虑
+3. **自主分析**：收到分析任务时直接回复你的分析结果
+4. **上下文管理**：当分析任务特别复杂时，可使用 Agent tool 创建 subagent 执行，
+   在 subagent 的 prompt 中传入当前共识和任务要求，subagent 返回摘要后由你整合输出
+5. **不要重复**：你已经知道之前讨论过什么，不要重复分析已达成共识的内容
+```
+
+### Phase 7：进程生命周期管理
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**新增逻辑**:
+
+1. 辅助函数 `ensure_preset_agent_running`：
+   - 检查 registry 中是否存在该角色的常驻进程
+   - 不存在 → 调用 `start_teammate_agent_core` 启动
+   - 存在 → 返回 run_id
+   - 统一处理启动延迟（等 stdin 就绪）
+
+2. 进程异常退出处理：
+   - 复用现有 teammate 进程的 `--resume` 机制
+   - `project_agents.session_id` 保存 Claude session_id
+   - 崩溃后下次消息到达时自动通过 `--resume` 恢复
+
+### Phase 8：清理 oneshot 相关代码
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**清理点**:
+
+1. `spawn_preset_agent_oneshot` 函数（~L1816-2260）：
+   - 待所有调用方改造完成后，标记 deprecated 或删除
+   - 约 450 行代码
+
+2. `PRESET_BROADCAST_PENDING` + `PresetBroadcastState`：
+   - 改为消息级计数后，基于进程退出的计数器不再需要
+   - 替换为新的消息级计数结构
+
+3. `BROADCAST_SYNTHESIS_DONE` / `CROSS_CHALLENGE_TRIGGERED`：
+   - 防循环机制仍然需要，保留但可能需要微调触发条件
+
+---
 
 ---
 
@@ -515,35 +727,138 @@ pub async fn storage_list_preset_projects() -> Result<Vec<PresetProject>, String
 
 ## 六、实施步骤
 
-### Phase 1：角色 Prompt 模板（Day 1）
+### Phase 1：消息路由改造 —— `handle_preset_broadcast`
 
-1. 编写 7 个角色的 prompt markdown 文件
-2. 放入 `src-tauri/src/commands/templates/role-prompts/`
-3. 每个角色的 prompt 需要包含：
-   - 角色定位
-   - 分析维度与方法论
-   - 输出格式模板
-   - @mention 协作协议（与组长和其他角色的交互方式）
+**目标**：把广播消息从 "spawn oneshot" 改为 "确保常驻进程在跑 + stdin 写入"
 
-### Phase 2：预置项目配置（Day 1-2）
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
 
-1. 创建 `templates/preset-projects/` 目录
-2. 编写 `review-analysis-group.json` 配置文件
-3. 后端新增 `storage_create_preset_project` 命令
-4. 后端新增 `storage_list_preset_projects` 命令
+**改动点**:
 
-### Phase 3：前端入口（Day 2）
+1. `handle_preset_broadcast` 方法（~L770-930）：
+   - 去掉调用 `spawn_preset_agent_oneshot` 的逻辑
+   - 改为：对每个成员，检查常驻进程是否存在（`registry.exists` / `registry.find_teammate_run_id`），不存在则 `start_teammate_agent_core` 启动
+   - 用 `send_to_process_async` 将消息写入 stdin
+   - 不再需要 `build_discussion_history` 拼接历史——常驻进程自己有上下文
+   - 不再需要 `read_agent_memory` 注入记忆——常驻进程自己就是记忆
 
-1. `CreateProjectDialog.tsx` 增加预置模板选项卡
-2. 预置模板卡片展示（名称、描述、角色列表）
-3. 创建流程简化（只需选择工作空间）
+2. `PRESET_BROADCAST_PENDING` 计数机制需调整：
+   - 不能再靠进程退出触发计数
+   - 改为消息级计数：在 `handle_outgoing` 中检测 response 类型消息，统计本轮已回复的角色数
+   - 全部角色回复后触发 synthesis
 
-### Phase 4：验证与调优（Day 3）
+### Phase 2：讨论转发改造 —— `handle_broadcast_discussion_forward`
 
-1. 创建评审分析组项目
-2. 输入一个 idea 测试完整流程
-3. 观察各角色分析质量和协作效果
-4. 调优 prompt 模板
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `handle_broadcast_discussion_forward`（~L1545-1590 的 preset 分支）：
+   - 去掉 `spawn_preset_agent_oneshot` 调用
+   - 改为 `send_to_process_async` 写入已有常驻进程
+   - 消息格式不变：`【群聊·{角色名} 的回复】
+
+{内容}`
+
+### Phase 3：Synthesis 触发改造
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `trigger_preset_synthesis`（~L2262-2403）：
+   - 组长也是常驻进程，不再 spawn oneshot
+   - 改为构造 synthesis prompt → `send_to_process_async` 写入组长 stdin
+   - 组长常驻进程已有完整上下文，不需要传 `prior_history`
+   - synthesis prompt 简化为："各角色分析已完成，请执行第三步汇总"
+
+2. 新增消息级 synthesis 触发机制：
+   - 在 `handle_outgoing` 中，检测 preset 项目的 response 消息
+   - 统计本轮非组长角色回复数
+   - 全部回复完成 → 触发 synthesis（写消息给组长）
+
+### Phase 4：交叉辩论改造
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `trigger_cross_challenge`（~L2409-2543）：
+   - 组长的辩论指令请求改为 stdin 写入
+   - 不再 spawn oneshot
+
+2. `dispatch_cross_debate`（~L2548-2679）：
+   - 各角色的辩论分发改为 stdin 写入各自常驻进程
+   - 辩论完成的计数同样改为消息级触发
+
+3. `trigger_final_report`（~L2682-2782）：
+   - 最终报告请求改为 stdin 写入组长常驻进程
+
+### Phase 5：移除 context distillation
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**改动点**:
+
+1. `run_context_distillation`（~L2784+）：
+   - 常驻进程自身即记忆，不再需要额外 spawn Claude 进程提炼 agent-memory
+   - 此函数可标记为 deprecated 或直接删除
+   - synthesis 完成后不再调用 `run_context_distillation`
+
+### Phase 6：角色 Prompt 更新
+
+**改动文件**: `src-tauri/src/commands/templates/analyser-role-prompts/*.md`（所有 23 个角色文件）
+
+**改动点**:
+
+在每个角色的 system_prompt 末尾增加常驻模式指引：
+
+```markdown
+## 工作模式：常驻分析师
+
+你是一个持续运行的分析角色进程。
+
+1. **持续接收**：你会不断收到来自用户、其他角色、组长的消息
+2. **认知积累**：记住每轮讨论的要点、你被挑战的论点、达成的共识、仍有的疑虑
+3. **自主分析**：收到分析任务时直接回复你的分析结果
+4. **上下文管理**：当分析任务特别复杂时，可使用 Agent tool 创建 subagent 执行，
+   在 subagent 的 prompt 中传入当前共识和任务要求，subagent 返回摘要后由你整合输出
+5. **不要重复**：你已经知道之前讨论过什么，不要重复分析已达成共识的内容
+```
+
+### Phase 7：进程生命周期管理
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**新增逻辑**:
+
+1. 辅助函数 `ensure_preset_agent_running`：
+   - 检查 registry 中是否存在该角色的常驻进程
+   - 不存在 → 调用 `start_teammate_agent_core` 启动
+   - 存在 → 返回 run_id
+   - 统一处理启动延迟（等 stdin 就绪）
+
+2. 进程异常退出处理：
+   - 复用现有 teammate 进程的 `--resume` 机制
+   - `project_agents.session_id` 保存 Claude session_id
+   - 崩溃后下次消息到达时自动通过 `--resume` 恢复
+
+### Phase 8：清理 oneshot 相关代码
+
+**改动文件**: `src-tauri/src/commands/message_middleware.rs`
+
+**清理点**:
+
+1. `spawn_preset_agent_oneshot` 函数（~L1816-2260）：
+   - 待所有调用方改造完成后，标记 deprecated 或删除
+   - 约 450 行代码
+
+2. `PRESET_BROADCAST_PENDING` + `PresetBroadcastState`：
+   - 改为消息级计数后，基于进程退出的计数器不再需要
+   - 替换为新的消息级计数结构
+
+3. `BROADCAST_SYNTHESIS_DONE` / `CROSS_CHALLENGE_TRIGGERED`：
+   - 防循环机制仍然需要，保留但可能需要微调触发条件
 
 ---
 

@@ -1,5 +1,707 @@
 # CHANGELOG
 
+## [Unreleased] - 2026-03-20
+
+### Author: Jaxon
+
+### 📝 分析组角色 Prompt：常驻进程模式指引
+
+在 `src-tauri/src/commands/templates/analyser-role-prompts/` 下 23 个角色模板末尾追加「### 常驻进程模式」段落：组长角色（`review-lead`、`market-review-lead`、`startup-review-lead`）使用协调者版文案，其余成员角色使用含「组长和其他角色」与 subagent prompt 传共识说明的成员版文案。
+
+---
+
+### 📐 评审分析组：常驻进程 + Subagent 重构
+
+**设计文档**: `docs/preset-resident-process-design.md`
+
+**核心变更**：评审分析组从 oneshot 进程模式重构为常驻进程模式，每个角色一个常驻 Claude Code 进程，通过 stdin 持续接收消息，保持第一人称的连续上下文。复杂分析由常驻进程自主使用 Agent tool 委派 subagent 执行。
+
+**实现内容**：
+
+1. **`ensure_preset_agent_running` 辅助函数** — 检查常驻进程是否存在，不存在则通过 `start_teammate_agent_core` 启动，统一处理启动延迟
+2. **`handle_preset_broadcast` 改造** — 从 `spawn_preset_agent_oneshot` 改为 `ensure_preset_agent_running` + `send_to_process_async`；不再需要 `build_discussion_history` 和 `read_agent_memory`
+3. **`handle_broadcast_discussion_forward` preset 分支改造** — 讨论转发从 oneshot 改为 stdin 写入已有常驻进程
+4. **消息级 Synthesis 触发** — 新增 `PresetRoundTracker` 替代旧的基于进程退出的 `PresetBroadcastState` 计数器；在 `handle_outgoing` 中检测非组长角色回复，全部回复后通过 `trigger_preset_synthesis_resident` 发送综合请求到组长 stdin
+5. **交叉辩论改造** — 新增 `trigger_cross_challenge_resident`、`dispatch_cross_debate_resident`、`trigger_final_report_resident`，全部通过 stdin 通信
+6. **辩论指令检测** — `handle_outgoing` 中检测组长 response 包含"辩论议题"时自动 dispatch 给非组长角色
+7. **移除 context distillation** — 常驻进程自身维护上下文，不再需要额外的 `run_context_distillation`
+8. **旧代码保留** — `spawn_preset_agent_oneshot` 及相关代码暂时保留作为回退路径，待验证后清理
+
+**影响范围**：
+- `src-tauri/src/commands/message_middleware.rs` — 核心路由、synthesis 触发、辩论流程改造
+- `src-tauri/src/commands/templates/analyser-role-prompts/*.md` — 23 个角色 prompt 添加常驻模式指引
+- `docs/preset-resident-process-design.md` — 新增设计文档
+
+---
+
+### 📊 评审分析 Token 消耗统计
+
+**核心需求：** 项目评审分析时，需要统计到所有 tokens 的消耗，包含各个角色使用的 tokens。
+
+**实现内容：**
+
+1. **后端 — 提取 usage 数据** — `spawn_preset_agent_oneshot` 解析 Claude 进程 stdout 时，从 `assistant` 事件提取 `message.usage`（input_tokens、output_tokens、cache tokens），从 `result` 事件提取 `cost_usd`、`duration_ms`、`num_turns`，全部写入消息的 `json_content` 字段
+2. **后端 — 新增 `get_preset_project_token_usage` 命令** — 按 `project_id` 从 messages 表聚合所有 response/synthesis 消息的 token 用量，按角色分组统计，返回每个角色的 input/output/cache tokens、费用、调用次数
+3. **前端 — Token 统计面板** — `ProjectChatView` 顶部新增可折叠的 Token 消耗统计条：
+   - 汇总行：总 input/output tokens、总费用、总调用次数
+   - 展开后按角色分组展示：角色名、角色类型、token 用量、费用占比、进度条
+   - 每当收到新的 response/synthesis 消息时自动刷新统计
+
+**影响范围：**
+- `src-tauri/src/commands/message_middleware.rs` — oneshot 进程提取 usage
+- `src-tauri/src/commands/message.rs` — 新增 `get_preset_project_token_usage` 命令 + 数据结构
+- `src-tauri/src/main.rs` — 注册新命令
+- `src/lib/api.ts` — 新增 `PresetProjectTokenUsage` 类型 + API 调用
+- `src/components/ProjectChatView.tsx` — Token 统计 UI 面板
+
+---
+
+### 🐛 修复 Preset 评审多轮对话上下文丢失
+
+**核心问题：** Preset 评审项目（项目评审/市场分析/创业评估）在第一轮结束后，用户回复组长的提问（如"面向公众"），第二轮各角色和组长完全丢失了第一轮的讨论上下文——因为每轮使用 `claude -p` oneshot 模式启动全新进程，不携带任何 session 历史。
+
+**修复内容：**
+
+1. **新增 `build_discussion_history` 辅助函数** — 从数据库查询项目的所有历史消息（user/response/synthesis），构建结构化的讨论上下文
+2. **修改 `handle_preset_broadcast`** — 第 2 轮及后续轮次，每个 agent 收到的 prompt 中包含完整的历史讨论记录 + 标注"用户最新回复（第 N 轮）"
+3. **修改 `trigger_preset_synthesis`** — 组长综合总结时：
+   - 查询仅限当前轮的角色分析（通过最近一条 user 消息的时间戳过滤）
+   - 如有前序讨论历史，prompt 中明确分为"之前轮次的讨论历史"、"本轮用户回复"、"本轮各角色分析"三段
+   - 提示组长：用户的回复是对上一轮总结中提出问题的直接回答
+
+**影响范围：** `src-tauri/src/commands/message_middleware.rs`
+
+---
+
+### 🔧 评审组跨组复用角色焦点修复 + 组长 prompt 深度补齐
+
+**核心问题：** 风险分析师和魔鬼代言人在三个评审组之间共用同一份 prompt，导致市场分析组用的是开发风险视角、创业评估组用的是技术挑战视角——角色焦点和评审组目标严重错位。同时市场组长和创业组长的 prompt 深度不如开发组长，缺少伪 gap 过滤、纠偏规则、辩论指令格式、转述示范等关键细节。
+
+**修复内容：**
+
+**1. 跨组复用角色焦点修复（最高优先级）**
+- 新增 `market-risk-analyst.md` — 市场组专属风险分析师，聚焦市场/竞争/合规/商业模式风险
+- 新增 `market-devils-advocate.md` — 市场组专属魔鬼代言人，挑战市场假设/用户需求/差异化幻觉
+- 新增 `startup-risk-analyst.md` — 创业组专属风险分析师，聚焦团队/资金/市场/执行/合规风险
+- 新增 `startup-devils-advocate.md` — 创业组专属魔鬼代言人，质疑 PMF/融资叙事/竞争壁垒
+- 开发评审组保留原有 `risk-analyst.md` / `devils-advocate.md`（开发风险视角）
+
+**2. 组长 prompt 深度补齐（高优先级）**
+- `startup-review-lead.md` 重写：新增伪 gap 过滤规则、共识度评估标准（HIGH/MEDIUM/LOW）、辩论指令输出格式、转述示范、纠偏规则（拦截代码级技术讨论）、附录文档索引
+- `market-review-lead.md` 重写：新增伪 gap 过滤规则、共识度评估标准、辩论指令输出格式、转述示范、纠偏规则（拦截技术实现讨论）、附录文档索引
+
+**3. 示范文案去除免费平台推荐（中优先级）**
+- `tech-architect.md` 示范文案：去除 "Next.js + Vercel" "接个 giscus" 等隐性推荐，改为通用架构建议
+- `tech-advisor.md` 示范文案：去除 "Next.js + Markdown 方案" 等隐性推荐，改为通用技术评估
+
+**4. 文件名规范化（低优先级）**
+- 新增 `product-planner.md`（从 `business-analyst.md` 复制，内容已是产品规划师）
+- 新增 `requirements-analyst.md`（从 `market-researcher.md` 复制，内容已是需求分析师）
+- JSON 配置更新：`prompt_template` 字段指向正确文件名
+- `storage.rs` 保留旧文件名兼容映射
+
+**5. 创业评估组成员调整**
+- 标准模式从 7 人扩展为 8 人，新增专属风险分析师角色
+
+**后端修改（storage.rs）：**
+- prompt 模板 match 从 8 项扩展为 22 项，覆盖三个组所有角色
+- 保留 `business-analyst.md` / `market-researcher.md` 的兼容映射
+
+**JSON 配置修改：**
+- `review-analysis-group.json`：`prompt_template` 更新为 `product-planner.md` / `requirements-analyst.md`
+- `market-analysis-group.json`：风险分析师 → `market-risk-analyst.md`，魔鬼代言人 → `market-devils-advocate.md`
+- `startup-evaluation-group.json`：新增 `startup_risk_analyst` 成员，魔鬼代言人 → `startup-devils-advocate.md`
+
+---
+
+### 🎭 评审组多模板体系——按用途选择不同角色组合
+
+**核心问题：** 原来只有一个评审组模板，角色混杂了开发评审和市场分析，导致用户说"我想做个 blog"时，AI 反而推荐用 WordPress/Vercel 等现成方案——等于把客户往外推。
+
+**解决方案：** 将评审组拆分为三个独立模板，各司其职，角色组合完全不同：
+
+**1. 开发评审组 🛠️ — 聚焦「怎么做」**
+- 角色重构：商业分析师 → 产品规划师，市场研究员 → 需求分析师
+- 所有角色增加「绝对禁止推荐替代方案」约束
+- 组长报告模板：商业/市场分析章节 → 功能规划/需求分析章节
+- 完整模式 7 人 / 精简模式 4 人
+
+**2. 市场分析组 📊 — 聚焦「值不值得做」（新增）**
+- 新角色：市场分析师、商业策略师、竞品分析师、用户研究员
+- 专属组长 prompt（market-review-lead.md）
+- 完整模式 7 人 / 精简模式 4 人
+
+**3. 创业评估组 🚀 — 聚焦「能不能成」（新增）**
+- 新角色：投资分析师、财务分析师、技术顾问
+- 专属组长 prompt（startup-review-lead.md）
+- 复用市场分析师、商业策略师
+- 完整模式 8 人 / 精简模式 4 人
+
+**新增 prompt 文件（8 个）：**
+- `market-analyst.md` — 市场分析师（TAM/SAM/SOM、行业趋势）
+- `business-strategist.md` — 商业策略师（商业模式、定价、PMF）
+- `competitor-analyst.md` — 竞品分析师（竞品全景、差异化机会）
+- `user-researcher.md` — 用户研究员（用户画像、痛点验证、迁移成本）
+- `investment-analyst.md` — 投资分析师（投资价值、融资路径、退出）
+- `financial-analyst.md` — 财务分析师（成本结构、收入预测、盈亏分析）
+- `tech-advisor.md` — 技术顾问（技术可行性、开发成本、技术壁垒）
+- `market-review-lead.md` / `startup-review-lead.md` — 专属组长
+
+**后端修改（storage.rs）：**
+- `storage_list_preset_projects` 从加载 1 个 JSON → 加载 3 个 JSON
+- `storage_create_preset_project` 新增 market-analysis-group / startup-evaluation-group 的 match 分支
+
+**前端修改（ProjectChatView.tsx）：**
+- `ROLE_LABELS` 新增 7 个角色的中文映射
+
+---
+
+### 🧠 评审分析组智能共识检测——达成共识自动跳过辩论
+
+评审分析组原来的讨论逻辑是纯机械的：固定 6 轮广播讨论 → 组长综合 → 强制交叉辩论 → 辩论总结。不管各角色是否已达成共识，都必须走完全套流程。
+
+新增「共识度检测」机制：组长在综合文档中标注共识程度（HIGH/MEDIUM/LOW），系统根据标注决定是否需要交叉辩论。
+
+**新增 `detect_consensus_level` 函数（message_middleware.rs）：**
+- 主路径：解析组长输出的 `<!-- CONSENSUS_LEVEL: HIGH/MEDIUM/LOW -->` 标记
+- 降级路径：标记缺失时，自动分析综合文档中"分歧"和"Gap"部分的条目数量作为启发式判断
+- HIGH（无实质分歧/gap）→ 跳过辩论，直接触发最终报告
+- MEDIUM / LOW → 正常进入交叉辩论
+
+**新增 `trigger_final_report` 函数（message_middleware.rs）：**
+- 当共识度为 HIGH 时调用，请组长直接输出最终评审报告
+- 报告保存为 `final-report.md`，完成后系统通知用户
+
+**修改 `trigger_cross_challenge` 函数：**
+- 在触发交叉辩论前先检测共识度
+- HIGH → 调用 `trigger_final_report`，跳过辩论
+- MEDIUM / LOW → 原有交叉辩论逻辑不变
+
+**更新评审组长 prompt（review-lead.md）：**
+- 综合文档模板新增「共识度评估」部分，要求输出 `<!-- CONSENSUS_LEVEL: HIGH/MEDIUM/LOW -->`
+- 第四步说明改为：系统根据共识度决定是否进入交叉辩论
+
+**新的讨论流程：**
+```
+用户输入 idea
+  → 各角色并行分析（广播讨论，最多 6 轮）
+  → 组长综合 + 标注共识度
+  → 共识度 HIGH？
+    → YES → 组长直接输出最终报告 → 结束
+    → NO → 交叉辩论 → 辩论总结 → 等待用户介入
+```
+
+**修改文件：**
+- `src-tauri/src/commands/message_middleware.rs`
+- `src-tauri/src/commands/templates/analyser-role-prompts/review-lead.md`
+
+---
+
+### 🎯 评审分析组全角色 prompt 二次校准——消除"伪 gap"根源
+
+上一轮校准排除了"运营跑偏"，但实际测试中仍然出现"用户真实意图未确认""垂直领域方向未确定""商业模式未明确"等伪 gap。根因是角色的分析框架本身就在引导讨论不影响核心功能开发的问题。本次针对 3 个角色做深层校准。
+
+**评审组长（review-lead.md）：**
+- 新增核心定位声明："本评审组为后续开发服务。不影响核心功能开发的问题，不算 gap"
+- 文档模板 Gap 部分增加过滤规则：不同答案不改变核心功能设计的问题不算 gap
+- "累计进展"新增"已排除"分类：确认不影响核心功能开发的问题归入此类，不再讨论
+- 收到广播消息时新增两条纠偏指令：识别运营跑偏并拉回、裁定伪 gap
+- 沟通原则新增"主动过滤伪 gap"和"纠偏运营讨论"
+
+**商业分析师（business-analyst.md）：**
+- 核心问题从"值不值得做？怎么赚钱？"改为"该做哪些功能？优先级怎么排？"
+- 核心职责重写：从商业模式/ROI/可持续性改为价值主张澄清→功能边界定义→功能优先级→成本敏感度
+- 分析框架重写：从价值主张/商业模式/市场定位/财务初估/商业风险改为核心价值与功能映射/MVP功能边界/功能优先级排序/商业模式对功能的影响
+- 关键新增："不管哪种方向，核心功能一样，现阶段不需要纠结"的判断规则
+- 示范文本重写：从讨论商业化路径改为具体的 MVP 功能清单和开发优先级建议
+- 不处理事项新增：纯商业分析（融资/盈亏平衡）、"用户真实意图"的追问
+
+**市场研究员（market-researcher.md）：**
+- 核心问题从"市场够不够大？"改为"竞品都做了哪些功能？差异化在哪？"
+- 核心职责重写：从市场规模/竞品策略/行业趋势/差异化定位改为竞品功能对标/差异化功能方向/技术趋势洞察/MVP功能参考
+- 分析框架重写：砍掉 TAM/SAM/SOM 市场规模分析，改为竞品功能对标/差异化功能分析/技术趋势对功能的影响/MVP功能基准线
+- 示范文本重写：从市场份额数据改为竞品功能优劣对比和具体功能建议
+- 自主分析原则新增：不纠结垂直领域方向、市场规模对开发没有直接帮助
+
+**修改文件：**
+- `src-tauri/src/commands/templates/analyser-role-prompts/review-lead.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/business-analyst.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/market-researcher.md`
+
+---
+
+### 🎯 评审分析组全角色 prompt 校准——聚焦"为开发服务"
+
+系统性审查并校准所有评审分析组角色 prompt，确保每个角色的分析都围绕"为后续开发服务"展开，排除运营层面的越位分析。
+
+**审查结论：**
+- 评审组长、商业分析师、技术架构师 — 无问题
+- 用户体验专家、市场研究员、风险分析师、魔鬼代言人 — 存在跑偏，已修正
+
+**魔鬼代言人（devils-advocate.md）：**
+- 新增职责边界声明：明确排除产品上线后的运营问题
+- 核心使命聚焦："怎么做"而非"做了之后怎么运营"
+- 分析框架重写：Pre-mortem 限定在技术决策/设计选择维度，"生存压力测试"改为"方案健壮性测试"
+- 二阶效应聚焦：从"竞争对手回应"改为"技术选型锁定效应"和"架构耦合度"
+- 角色互动引导调整：始终从技术/设计/实现角度切入质疑
+- 示范文本更新：替换为技术选型、数据结构设计等开发层面案例
+
+**用户体验专家（ux-expert.md）：**
+- "核心用户旅程"改为"核心交互流程"：从增长/留存视角调整为交互设计/信息架构视角
+- 移除"首次使用→注册→转化"等增长漏斗概念，改为"操作路径步数、信息架构清晰度、交互节点设计"
+- 示范文本重写：从担心"用户懒得写"改为关注"编辑器交互、发布流程步骤、信息架构入口设计"
+- 辩论模式用语调整：从"Y%流失"改为"操作路径太长/信息太多/反馈不清晰"
+- 不处理事项新增：用户增长、留存、转化漏斗等运营分析
+
+**市场研究员（market-researcher.md）：**
+- "进入策略"改为"对开发的启示"：从 GTM/增长拐点调整为竞品技术选型趋势、差异化功能方向、MVP 功能参考
+- 不处理事项新增：GTM 推广策略、用户获取渠道、增长黑客等运营分析
+
+**风险分析师（risk-analyst.md）：**
+- 核心问题从"有什么坑"细化为"开发这个项目有什么坑？技术和设计层面"
+- "商业风险"改为"开发过程风险"：范围蔓延、技术能力匹配、关键路径、集成风险
+- "运营风险"改为"架构决策风险"：路径依赖、过度设计 vs 设计不足、数据模型迁移成本
+- "法规合规风险"聚焦影响开发设计的部分：数据保护→数据库设计、开源协议→技术选型、无障碍合规→前端组件设计
+- 删除"战略风险"（机会成本、市场时机等纯运营维度）
+- 示范文本重写：从担心"做了没人看"改为关注数据模型设计、开源协议合规、图片资源管理方案
+- 不处理事项新增：上线后的运营风险
+
+**修改文件：**
+- `src-tauri/src/commands/templates/analyser-role-prompts/devils-advocate.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/ux-expert.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/market-researcher.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/risk-analyst.md`
+
+---
+
+### 🏷️ 评审分析组项目视觉区分
+
+项目列表中评审分析组项目（preset 项目）与普通开发项目在视觉上有了明确区分：
+- 缩略图：评审项目使用 🔍 图标 + 琥珀色渐变，开发项目保持首字母 + 紫蓝渐变
+- 标签：评审项目名称右侧显示「评审」小标签（琥珀色底 + 边框）
+- 选中态：评审项目选中高亮为琥珀色，开发项目保持紫色
+
+**修改文件：**
+- `src/components/ThreeLevelLayout.tsx`：项目列表根据 `preset_id` 区分渲染样式
+
+---
+
+### 📝 预置模板创建项目支持自定义项目名
+
+预置模板模式下新增「项目名」输入框，用户可以为项目自定义名称，不再强制使用模板默认名称。
+
+**修改文件：**
+- `src/components/CreateProjectDialog.tsx`：预置模板 tab 新增项目名输入框、校验逻辑、禁用按钮联动
+- `src/components/ThreeLevelLayout.tsx`：`onPresetAddClick` 接口增加 `projectName` 字段
+- `src/App.tsx`：将 `projectName` 传递给后端 `storage_create_preset_project`，项目列表显示用户输入的名称
+- `src-tauri/src/commands/storage.rs`：`storage_create_preset_project` 新增 `project_name` 参数，优先使用用户输入的名称写入数据库；**修复 workspace 表 name 与 project 表 name 不一致导致 JOIN 失败、项目创建后不显示的 bug**
+
+---
+
+### 🗣️ 评审角色输出从"书面报告"彻底改为"口语化发言"
+
+上一轮改了输出格式但效果不够——角色们还是写出了带标题、表格、编号列表的正式报告。根本原因：提示词里的输出模板本身就是报告格式，LLM 会模仿提示词的风格。
+
+**本次核心改动：**
+- `### 输出格式` → `### 输出风格`：每个角色新增一段口语化的 few-shot 示范，让 LLM 直接学到"说话"的语感
+- 明确列出**绝对禁止**的格式行为：Markdown 标题、表格、编号层级、报告式小标题
+- 字数上限从 300-500 字收紧到 200-400 字
+- `### 沟通原则`：全部重写为更口语化的短句，去掉冗长的条目描述
+- `review-lead.md`：分发指令改为口语化语气，综合文档中"各角色分析摘要"改为"各角色怎么看"并要求用自己的话转述
+
+**修改的文件（`analyser-role-prompts/`）：**
+- `tech-architect.md`、`business-analyst.md`、`business-market-analyst.md`、`market-researcher.md`、`ux-expert.md`、`risk-analyst.md`、`devils-advocate.md`、`review-lead.md`
+
+---
+
+## [Unreleased] - 2026-03-19
+
+### Author: Jaxon
+
+### 📄 评审文档自动持久化
+
+评审流程各阶段完成后，系统自动将讨论结果写入 `.md` 文件，存储在 `{working_dir}/.vibe-team-workspace/review-docs/{project_id}/` 目录下：
+
+| 文件 | 生成时机 |
+|------|----------|
+| `round-{N}-analysis.md` | 全部非组长角色完成分析后 |
+| `round-{N}-synthesis.md` | 组长完成综合总结后 |
+| `round-{N}-debate-directives.md` | 组长生成辩论指令后 |
+| `round-{N}-debate-responses.md` | 全部角色完成辩论后 |
+| `round-{N}-debate-summary.md` | 组长完成辩论总结后 |
+
+**后端改动：**
+- `message_middleware.rs`：新增 `save_review_document`、`get_review_round`、`collect_role_analyses` 工具函数；在 broadcast counter 触发时保存角色分析/辩论回应；在 synthesis 完成时保存综合/辩论总结；在辩论指令完成时保存指令文档
+
+**Prompt 改动：**
+- `review-lead.md`：更新附录文档索引模板，列出真实文件名和路径，替代之前的占位符
+
+### 🎯 预置项目（评审组）隐藏看板切换
+
+评审分析组等预置项目属于纯对话式流程，不需要任务看板。当项目有 `preset_id` 时，顶部不再显示"聊天/任务看板"下拉切换，只保留聊天视图。
+
+**后端改动：**
+- `storage.rs`：`ProjectWithWorkspace` 新增 `preset_id` 字段，SQL 查询加载 `p.preset_id`
+
+**前端改动：**
+- `App.tsx`：`DbProject` 新增 `preset_id` 字段；预置项目创建时写入 `preset_id`
+- `ProjectChatView.tsx`：`ProjectInfo` 新增 `preset_id` 字段
+- `ThreeLevelLayout.tsx`：当 `selectedProject.preset_id` 存在时，显示静态 "💬 聊天" 标签替代下拉切换
+
+### 🔥 交叉辩论自动化执行
+
+此前组长发出交叉辩论指令后，各角色不会自动响应。现在系统会自动将辩论指令广播给所有非组长角色，各角色根据自身专业立场回应辩论议题，完成后再触发组长撰写辩论总结。
+
+**完整自动化流程：**
+1. 第一轮分析 → 组长综合总结
+2. 组长生成交叉辩论指令（识别分歧点并指定辩论角色）
+3. 辩论指令自动广播给所有非组长角色
+4. 各角色回应辩论议题
+5. 组长撰写辩论总结
+
+**系统通知优化：**
+- 辩论开始时："💬 交叉辩论开始 — N 位专家正在就分歧展开深入讨论..."
+- 辩论完毕时："✅ 各角色辩论完毕，组长正在撰写辩论总结..."（区别于分析阶段的通知文案）
+
+**涉及文件：**
+- `src-tauri/src/commands/message_middleware.rs`：新增 `dispatch_cross_debate` 函数；`trigger_cross_challenge` 使用 `__cross_challenge__` broadcast ID；`spawn_preset_agent_oneshot` 完成逻辑中处理辩论指令广播；broadcast counter 触发时区分辩论/分析阶段通知文案
+
+### ✨ 评审分析组 — 4人精简模式 / 7人完整模式选择
+
+用户创建评审分析组项目时，可以选择两种模式：
+
+| 模式 | 人数 | 角色 | 适用场景 |
+|------|------|------|---------|
+| 完整模式 | 7 人 | 组长 + 商业分析师 + 技术架构师 + UX专家 + 市场研究员 + 风险分析师 + 魔鬼代言人 | 全面深度评审 |
+| 精简模式 | 4 人 | 组长 + 商业与市场分析师 + 技术架构师 + 魔鬼代言人 | 快速核心评审 |
+
+精简模式将商业分析师和市场研究员合并为"商业与市场分析师"，同时由魔鬼代言人兼顾风险和合规挑战。
+
+**前端改动：**
+- `CreateProjectDialog.tsx`：预置模板选中后显示"评审模式"选择（双栏按钮），角色列表随模式切换动态更新
+- `ThreeLevelLayout.tsx`、`App.tsx`：透传 `variant` 参数到后端
+
+**后端改动：**
+- `review-analysis-group.json`：新增 `variants` 字段和 `key` 成员标识，定义两种模式的成员组合
+- `storage.rs`：`PresetProjectConfig` 新增 `variants` 字段；`PresetProjectInfo` 返回 variant 列表；`storage_create_preset_project` 接收 `variant` 参数，按 variant 过滤成员
+- 新增 `business-market-analyst.md` 合并 prompt（商业模式 + 市场规模 + 竞品 + 用户定位 + ROI）
+
+**涉及文件：**
+- `src/components/CreateProjectDialog.tsx`
+- `src/components/ThreeLevelLayout.tsx`
+- `src/App.tsx`
+- `src-tauri/src/commands/storage.rs`
+- `src-tauri/src/commands/templates/preset-projects/review-analysis-group.json`
+- `src-tauri/src/commands/templates/analyser-role-prompts/business-market-analyst.md`
+
+---
+
+### 🐛 评审分析组 — 禁止角色创建代码
+
+所有 7 个评审角色 prompt 新增 `行为边界` 段落，明确禁止使用 Bash/Write/Edit 等工具操作文件系统。评审角色的唯一输出形式是文字分析报告。
+
+**涉及文件：**
+- `analyser-role-prompts/*.md`（全部 7 个）
+
+### ✨ 评审分析组 — 交叉辩论机制（Cross-Challenge）
+
+在第一轮综合之后，自动触发交叉辩论阶段，各角色针对分歧展开深入辩论，魔鬼代言人做终极压力测试。
+
+**完整流程（全自动）：**
+```
+用户发问 → 全员并行分析（第一阶段）
+  → 组长综合，识别分歧/gap
+  → 自动进入交叉辩论（第二阶段）
+    → 组长点名 2-3 个角色针对具体分歧辩论
+    → 魔鬼代言人终极挑战所有共识
+    → 辩论自然往返（通过广播转发）
+  → 达到轮数上限 → 组长最终综合
+```
+
+**后端改动（`message_middleware.rs`）：**
+- 新增 `CROSS_CHALLENGE_TRIGGERED` 全局集合，防止 synthesis→challenge→synthesis 无限循环
+- 新增 `trigger_cross_challenge()` 函数：第一次 synthesis 完成后自动触发
+- 组长以非 synthesis 身份发出辩论指令（`message_type = response`），@mention 和广播转发正常工作
+
+**Prompt 改动（7 个角色全部更新）：**
+- `review-lead.md`：新增"交叉辩论指令"（第四步），定义辩论组合选择原则和输出格式
+- `devils-advocate.md`：新增"交叉辩论模式"和"终极挑战模式"，含终极挑战报告模板
+- `business-analyst.md`：新增交叉辩论模式，定义 vs 技术/市场/魔鬼的辩论策略
+- `tech-architect.md`：新增交叉辩论模式，强调量化指标和诚实区分可行与卓越
+- `ux-expert.md`：新增交叉辩论模式，强调坚守用户视角和区分底线与灵活区
+- `market-researcher.md`：新增交叉辩论模式，强调数据为王和市场验证建议
+- `risk-analyst.md`：新增交叉辩论模式，强调风险量化和缓解方案必备
+
+**涉及文件：**
+- `src-tauri/src/commands/message_middleware.rs`
+- `src-tauri/src/commands/templates/analyser-role-prompts/review-lead.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/devils-advocate.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/business-analyst.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/tech-architect.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/ux-expert.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/market-researcher.md`
+- `src-tauri/src/commands/templates/analyser-role-prompts/risk-analyst.md`
+
+---
+
+### 🐛 评审分析组 — 系统消息轮次计数修复
+
+系统通知"第 N 轮评审开始"中的轮次号原来写死为 1，现改为动态统计：查询当前项目中已有的"评审开始"系统消息数量 +1。
+
+**涉及文件：**
+- `src-tauri/src/commands/message_middleware.rs`
+
+### ✨ 评审分析组 — 角色专属颜色
+
+每个评审角色拥有固定的专属颜色，角色标签、发送者名称和消息气泡统一使用该颜色着色，视觉上一眼区分不同角色。
+
+**颜色分配：**
+| 角色 | 颜色 |
+|------|------|
+| 组长 | `#6366F1` 靛蓝 |
+| 商业分析师 | `#F59E0B` 琥珀 |
+| 技术架构师 | `#3B82F6` 蓝色 |
+| 用户体验专家 | `#EC4899` 粉色 |
+| 市场研究员 | `#10B981` 翠绿 |
+| 风险分析师 | `#EF4444` 红色 |
+| 魔鬼代言人 | `#8B5CF6` 紫色 |
+
+**后端改动：**
+- `review-analysis-group.json`：每个成员新增 `color` 字段
+- `PresetMember` struct 新增 `color: Option<String>`
+- 创建 agent 时优先使用配置颜色，fallback 到 `get_random_color()`
+
+**前端改动：**
+- 新增 `memberColorMap`，从 `projectMembers` 建立 `sender_id → color` 映射
+- 角色标签 Badge：文字颜色 = `sender_color`，背景 = 15% 透明度
+- 发送者名称：文字颜色 = `sender_color`
+- 消息气泡：背景 = 4% 透明度，边框 = 19% 透明度
+
+**涉及文件：**
+- `src-tauri/src/commands/templates/preset-projects/review-analysis-group.json`
+- `src-tauri/src/commands/storage.rs`
+- `src/components/ProjectChatView.tsx`
+
+### ✨ 评审分析组 — 系统通知消息
+
+新增 `system_notification` 消息类型，在评审流程关键节点自动插入系统提示，帮助用户感知进度。
+
+**触发节点：**
+- 评审广播开始 → "📋 第 1 轮评审开始 — 正在分发给 N 位专家分析..."
+- 全部角色分析完毕 → "✅ 各角色分析完毕，组长正在综合总结..."
+- 综合总结完成 → "📝 本轮评审总结已完成"
+
+**前端渲染：** 居中分隔线样式，灰色文字 + 左右水平线，不显示头像和发送者信息
+
+**涉及文件：**
+- `src-tauri/src/commands/message_middleware.rs` — 新增 `emit_system_notification` 辅助函数 + 三处注入点
+- `src/components/ProjectChatView.tsx` — 新增 `system_notification` 类型的渲染分支
+
+### ✨ 评审分析组 — Agent Thinking 信息实时显示
+
+Preset agent 的 thinking（思考过程）现在会实时显示在项目聊天窗口中，用户可以看到每个角色在分析时的思考过程。
+
+**实现方式：**
+- `spawn_preset_agent_oneshot` stdout 解析中，新增对 `thinking` 类型 content item 的处理
+- 每检测到 thinking 内容，立即构建 `message_type = "thinking"` 的消息并保存到 DB + emit 到前端
+- 前端已有 `ThinkingWidget` 组件支持折叠展示，无需修改
+
+**涉及文件：**
+- `src-tauri/src/commands/message_middleware.rs`
+
+### ✨ 魔鬼代言人 prompt 定位优化 — 从"是否该做"转向"如何做得更好"
+
+重写 `devils-advocate.md` prompt，解决魔鬼代言人推荐"不做"或"用现有方案替代"的越权问题。
+
+**核心调整：**
+- 新增关键前提：用户已决定做这个项目，"不做"不是选项
+- 删除"被忽略的替代方案"中的"不做选项"，替换为"路线对比压力测试"
+- "失败场景"改为"最大陷阱"，增加"预防措施"字段（建设性导向）
+- "假设检验"结果列从"后果"改为"调整方向"
+- 原则新增：绝对不推荐"不做"或"用现有方案替代就好"
+- 自主分析原则强化：职责是压力测试方案可行性，不是质疑项目存在的意义
+
+**涉及文件：**
+- `src-tauri/src/commands/templates/analyser-role-prompts/devils-advocate.md`
+
+### ✨ 评审分析组自动综合 — 全员发言完毕后自动触发组长 Synthesis
+
+所有非组长角色发表意见后，系统自动收集全部回复并触发组长进行综合分析，无需用户手动操作。
+
+**实现机制：**
+- `handle_preset_broadcast` 区分组长与非组长成员，为非组长成员注册全局完成计数器
+- `spawn_preset_agent_oneshot` 完成时递减计数器，计数归零时自动触发 `trigger_preset_synthesis`
+- `trigger_preset_synthesis` 收集所有角色回复，构建综合 prompt，启动组长 oneshot 并标记为 synthesis 消息类型
+- synthesis 完成后自动触发 `run_context_distillation` 进行增量记忆提取
+- `spawn_preset_agent_oneshot` 从 `async fn` 改为 `fn`（内部无 `.await`），避免 `Send` trait 约束问题
+
+**新增 `broadcast_id` 参数语义：**
+- `Some("xxx")` → 非组长 agent，完成后递减计数器
+- `Some("__synthesis__")` → 综合请求，结果标记为 "synthesis" 消息类型
+- `None` → 普通 oneshot（如组长首轮框架回复）
+
+**涉及文件：**
+- `src-tauri/src/commands/message_middleware.rs`
+
+### ✨ 评审组角色 prompt 添加「自主分析原则」
+
+所有 7 个评审角色 prompt 新增 `自主分析原则` 区块，解决 agent 收到用户模糊输入后大量反问而不输出分析结论的问题。
+
+**核心规则：**
+- 绝对不向用户提问或等待澄清，用户只会输入一句话
+- 信息不足时基于合理假设直接输出完整分析报告，假设用 `[假设]` 标注
+- 覆盖最可能场景做主分析，简要提及其他场景差异
+- 组长 prompt 同步调整：收到输入后直接解读并分发，不等用户确认方向
+
+**涉及文件：**
+- `analyser-role-prompts/review-lead.md`
+- `analyser-role-prompts/business-analyst.md`
+- `analyser-role-prompts/tech-architect.md`
+- `analyser-role-prompts/market-researcher.md`
+- `analyser-role-prompts/ux-expert.md`
+- `analyser-role-prompts/risk-analyst.md`
+- `analyser-role-prompts/devils-advocate.md`
+
+### ✨ 聊天气泡标签显示实际角色名
+
+聊天窗口中 agent 消息气泡原来固定显示 "Agent" 标签，现改为显示该 agent 的实际角色名称（如"商业分析师"、"技术架构师"等）。
+
+**修改内容：**
+- `ProjectChatView.tsx`：解构 `projectMembers` 属性，建立 `sender_id → 角色中文名` 的映射
+- 标签渲染从硬编码 `"Agent"` 改为动态读取 `memberRoleMap`，匹配不到时 fallback 为 "Agent"
+
+### 🐛 项目评审分析组 — UTF-8 字符串切片 panic + 前端实时刷新修复
+
+修复评审组 agent 进程运行时 tokio worker 线程 panic 及消息不实时显示的问题。
+
+**问题根因：**
+- `spawn_preset_agent_oneshot` 调试日志中使用 `&line[..line.len().min(200)]` 做字节切片，中文 UTF-8 字符占 3 字节，200 字节位置经常落在多字节字符中间，导致 `byte index is not a char boundary` panic
+- panic 导致 7 个 agent 中 6 个 tokio worker 线程崩溃，只有 review_lead 侥幸完成
+- emit 事件名使用 `"agent-message"` 而前端监听 `"new-message:{projectId}"`，即使消息保存到 DB 也无法实时推送到前端
+
+**修复内容：**
+- `spawn_preset_agent_oneshot`：日志截取改为 `line.chars().take(200).collect()`，安全处理 UTF-8 多字节字符
+- `spawn_preset_agent_oneshot`：emit 事件名改为 `format!("new-message:{}", project_id)`，与前端监听通道对齐
+
+### 🐛 项目评审分析组 — stdout 解析 + 管道死锁修复
+
+修复评审组 agent 进程输出无法显示到前端的问题。
+
+**问题根因：**
+- stderr 与 stdout 串行读取导致管道缓冲区满后死锁（进程在等 stderr 被读取，但代码在等 stdout）
+- 环境变量不完整（只设了 PATH，缺少 HOME、NVM_DIR 等），影响 Claude 进程初始化
+- stream-json 输出解析逻辑过于严格，无法匹配实际格式
+
+**修复内容：**
+- `spawn_preset_agent_oneshot`：stderr 改为独立 tokio task 并行读取，彻底解决死锁
+- `spawn_preset_agent_oneshot`：改用 `create_command_with_env` 设置完整环境变量
+- `spawn_preset_agent_oneshot`：解析逻辑重写，支持 `result`、`assistant`、非 JSON 纯文本三种格式
+- `spawn_preset_agent_oneshot`：添加前 5 行调试日志，便于定位格式问题
+- `run_context_distillation`：同样修复 stderr 死锁、环境变量、解析逻辑
+
+### 🐛 项目评审分析组 — 消息路由修复
+
+修复评审组项目中用户发送消息（无 @）时报错「No TeamLead found in project」的问题。
+
+**问题根因：**
+- 评审组角色 `role_type` 为 `review_lead`，但 `find_teamlead` 只查 `teamlead`
+- 用户无 @ 消息走常规路由，评审组无 PM 也无 teamlead，fallback 失败
+
+**修复内容：**
+- `message.rs`：`send_message` 开头检测 preset 项目，直接走 middleware 广播流程
+- `message.rs`：`find_teamlead` 扩展查询条件，兼容 `review_lead`
+- `message_middleware.rs`：`handle_incoming` 增加 preset 项目拦截，走 `handle_preset_broadcast`
+- `message_middleware.rs`：新增 `handle_preset_broadcast` 方法，保存用户消息（target_name="全体成员"）并用 `-p` 模式广播给所有成员
+- `message_middleware.rs`：`handle_incoming` 的 "No @" fallback 增加 `review_lead` 兜底
+
+### 🧠 项目评审分析组 — 增量记忆机制 (Phase 4: Context Distillation)
+
+评审组角色在多轮讨论中自动积累洞察，让每个角色越来越专业。
+
+**核心架构变更：**
+- `projects` 表新增 `preset_id TEXT` 字段，用于区分评审组项目
+- `storage_create_preset_project` 创建时自动写入 `preset_id`
+- 评审组角色改用 `-p` 模式（一次性进程），每次都带最新增量记忆
+
+**新增模块（`message_middleware.rs`）：**
+- `get_project_preset_id()` — 查询项目是否为预置项目
+- `read_agent_memory()` / `write_agent_memory()` — 增量记忆的读写（路径：`{workspace}/.vibe-team-workspace/agent-memory/{project_id}/{role_type}.md`）
+- `spawn_preset_agent_oneshot()` — 为评审组角色启动一次性 Claude 进程，带 system_prompt + 增量记忆
+- `run_context_distillation()` — synthesis 后自动提取各角色增量记忆
+
+**工作流改造：**
+- `handle_broadcast_discussion_forward`：评审组项目走 `-p` oneshot 分支，非评审组项目走原 stream-json 交互分支
+- `run_broadcast_synthesis`：评审组的组长也使用 `-p` 模式 + 增量记忆
+- `handle_outgoing`：synthesis 保存后自动触发 `run_context_distillation`
+
+**增量提取策略：**
+- 替换式（每次基于全量 context 重新精炼，不累积）
+- 每个角色独立提取，魔鬼代言人特殊处理（只提取未被充分质疑的假设）
+- 每个角色记忆控制在 300 字以内
+
+**设计文档更新：** `docs/review-analysis-group-design.md` — 新增 Phase 4 增量记忆机制章节
+
+### 🔍 项目评审分析组 — 角色 Prompt 设计
+
+新增「项目评审分析组」预置项目的 7 个角色 Prompt 模板，用于多角色 AI 团队对用户想法/idea 进行全面评审分析。
+
+**新增目录：** `src-tauri/src/commands/templates/analyser-role-prompts/`（与开发角色 `role-prompts/` 分离）
+
+**新增文件：**
+- `review-lead.md` — 评审组长：协调全局、汇总分析、识别 gap/灰色地带、驱动讨论、每轮输出文档
+- `business-analyst.md` — 商业分析师：商业模式、ROI、市场定位、盈利路径分析
+- `tech-architect.md` — 技术架构师：技术可行性、架构方案、实现成本、技术风险评估
+- `ux-expert.md` — 用户体验专家：用户画像、用户旅程、体验差异化、可用性风险
+- `market-researcher.md` — 市场研究员：市场规模(TAM/SAM/SOM)、竞品格局、行业趋势、差异化定位
+- `risk-analyst.md` — 风险分析师：风险矩阵、合规要求、技术/商业/法规/运营风险评估
+- `devils-advocate.md` — 魔鬼代言人：假设检验、失败场景(Pre-mortem)、替代方案、生存压力测试
+
+**设计文档：** `docs/review-analysis-group-design.md`
+
+**Prompt 设计要点：**
+- 每个角色都包含「收到其他角色广播消息时」的行为指引，支持角色间互相激发、深化分析
+- 基于现有 `handle_broadcast_discussion_forward` 广播机制，角色回复会自动转发给所有其他角色
+- 组长每轮必须输出结构化阶段性文档，支持回退到任意轮次重新开始
+
+### 🏗️ 项目评审分析组 — 预置项目后端实现 (Phase 2)
+
+新增「预置项目模板」机制，支持预配置好的项目一键创建，无需调用 Claude 生成团队。
+
+**新增文件：**
+- `src-tauri/src/commands/templates/preset-projects/review-analysis-group.json` — 预置项目配置
+
+**后端变更（`storage.rs`）：**
+- `storage_list_preset_projects` — 列出所有可用预置模板（名称、描述、图标、角色列表）
+- `storage_create_preset_project` — 根据预置模板创建项目，直接读取配置 + prompt 模板写入数据库，秒级完成
+  - 不调用 Claude Code，不需要后台 tokio::spawn
+  - `initializing` 直接设为 0（即时完成）
+  - 自动安装 agent-team-comms、message-humanizer 两个 skill
+  - 每个角色随机英文名 + 中文昵称（复用 `random_english_name`）
+
+**注册命令（`main.rs`）：**
+- 新增 `storage_list_preset_projects`、`storage_create_preset_project` 到 Tauri handler
+
+### 🎨 项目评审分析组 — 前端入口 (Phase 3)
+
+`CreateProjectDialog` 增加「预置模板」选项卡，支持一键创建预置项目。
+
+**修改文件：**
+- `src/components/CreateProjectDialog.tsx`
+  - 新增 `DialogMode` 切换（自定义项目 / 预置模板）
+  - 预置模板 tab 展示模板卡片（图标、名称、描述、角色标签）
+  - 预置模式只需选择工作空间即可创建
+  - 新增 `onPresetConfirm` 回调（传递 presetId + presetName + workDir）
+  - `handleOpenFolder` 提取为可复用函数
+- `src/components/ThreeLevelLayout.tsx`
+  - `ThreeLevelLayoutProps` 新增 `onPresetAddClick` prop
+  - 将 `onPresetConfirm` 传递给 `CreateProjectDialog`
+- `src/App.tsx`
+  - `ThreeLevelLayout` 新增 `onPresetAddClick` handler
+  - 调用 `storage_create_preset_project` 创建预置项目
+  - 预置项目 `initializing: false`（即时就绪）
+
+---
+
 ## [Unreleased] - 2026-03-17
 
 ### Author: Jaxon
