@@ -43,6 +43,7 @@ use commands::storage::{
     create_workspace_marker, storage_delete_row, storage_delete_rows, storage_execute_sql, storage_insert_row,
     storage_list_tables, storage_read_table, storage_reset_database, storage_update_row,
     create_project_team_skill, complete_project_initialization,
+    storage_list_preset_projects, storage_create_preset_project,
 };
 use commands::usage::{
     get_session_stats, get_usage_by_date_range, get_usage_details, get_usage_stats,
@@ -51,7 +52,7 @@ use commands::teammate::{
     get_project_member_statuses, get_teammate_status, send_to_teammate, start_teammate_agent, stop_teammate_agent,
 };
 use commands::message::{
-    get_messages, save_message_response, send_message,
+    get_messages, get_preset_project_token_usage, save_message_response, send_message,
 };
 use commands::tasks::{
     list_tasks, create_task, update_task, delete_task,
@@ -358,6 +359,8 @@ fn main() {
             create_workspace_marker,
             storage_create_project,
             storage_list_projects,
+            storage_list_preset_projects,
+            storage_create_preset_project,
             complete_project_initialization,
             create_project_team_skill,
             // Slash Commands
@@ -378,6 +381,7 @@ fn main() {
             send_message,
             get_messages,
             save_message_response,
+            get_preset_project_token_usage,
             // Task Kanban Board
             list_tasks,
             create_task,

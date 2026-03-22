@@ -114,7 +114,7 @@ fn find_teamlead(
             "SELECT a.id, a.name
              FROM agents a
              INNER JOIN project_agents pa ON a.id = pa.agent_id
-             WHERE pa.project_id = ?1 AND a.role_type = 'teamlead'",
+             WHERE pa.project_id = ?1 AND a.role_type IN ('teamlead', 'review_lead')",
         )
         .map_err(|e| e.to_string())?;
 
@@ -257,6 +257,24 @@ pub async fn send_message(
         "send_message: project_id={}, sender={}, content={}",
         project_id, sender, content
     );
+
+    // ── Preset (review-analysis) project: route through middleware which handles broadcast ──
+    let is_preset_no_at = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let preset_id: Option<String> = conn.query_row(
+            "SELECT preset_id FROM projects WHERE id = ?1",
+            params![&project_id],
+            |row| row.get::<_, Option<String>>(0),
+        ).ok().flatten();
+        preset_id.is_some() && !content.contains('@')
+    };
+    if is_preset_no_at {
+        info!("send_message: preset project detected, delegating to middleware");
+        let middleware = MessageMiddleware::new(db.0.clone(), registry.0.clone());
+        return middleware
+            .handle_incoming(app, project_id, content, sender, sender_name)
+            .await;
+    }
 
     // Determine target: single agent, multiple agents, or broadcast to all
     // Priority: 1) Multiple @[project_agent_id] 2) Multiple @username 3) Single @ 4) No @ (broadcast)
@@ -736,4 +754,129 @@ pub fn save_message_response_internal(
     }
 
     Ok(message)
+}
+
+// ── Preset project token usage ──────────────────────────────────────────────
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RoleTokenUsage {
+    pub sender_id: String,
+    pub sender_name: String,
+    pub role_type: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub message_count: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PresetProjectTokenUsage {
+    pub project_id: String,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_creation_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_tokens: u64,
+    pub total_cost_usd: f64,
+    pub total_messages: u64,
+    pub by_role: Vec<RoleTokenUsage>,
+}
+
+/// Get token usage stats for a preset (review-analysis) project, aggregated by role.
+#[tauri::command]
+pub async fn get_preset_project_token_usage(
+    project_id: String,
+    db: State<'_, AgentDb>,
+) -> Result<PresetProjectTokenUsage, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.sender_id, m.sender_name, m.json_content,
+                    COALESCE(a.role_type, 'teammate') as role_type
+             FROM messages m
+             LEFT JOIN agents a ON m.sender_id = a.id
+             WHERE m.project_id = ?1
+               AND m.message_type IN ('response', 'synthesis')
+               AND m.json_content IS NOT NULL
+               AND m.json_content != ''
+             ORDER BY m.created_at ASC"
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows: Vec<(String, String, String, String)> = stmt
+        .query_map(params![project_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut role_map: std::collections::HashMap<String, RoleTokenUsage> =
+        std::collections::HashMap::new();
+
+    for (sender_id, sender_name, json_str, role_type) in rows {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            let usage = json.get("usage");
+            let input = usage.and_then(|u| u.get("input_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let output = usage.and_then(|u| u.get("output_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let cache_create = usage.and_then(|u| u.get("cache_creation_input_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let cache_read = usage.and_then(|u| u.get("cache_read_input_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let cost = json.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+            if input == 0 && output == 0 && cost == 0.0 {
+                continue;
+            }
+
+            let entry = role_map.entry(sender_id.clone()).or_insert_with(|| RoleTokenUsage {
+                sender_id: sender_id.clone(),
+                sender_name: sender_name.clone(),
+                role_type: role_type.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                message_count: 0,
+            });
+            entry.input_tokens += input;
+            entry.output_tokens += output;
+            entry.cache_creation_tokens += cache_create;
+            entry.cache_read_tokens += cache_read;
+            entry.cost_usd += cost;
+            entry.message_count += 1;
+            entry.total_tokens = entry.input_tokens + entry.output_tokens;
+        }
+    }
+
+    let mut by_role: Vec<RoleTokenUsage> = role_map.into_values().collect();
+    by_role.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+
+    let total_input: u64 = by_role.iter().map(|r| r.input_tokens).sum();
+    let total_output: u64 = by_role.iter().map(|r| r.output_tokens).sum();
+    let total_cache_create: u64 = by_role.iter().map(|r| r.cache_creation_tokens).sum();
+    let total_cache_read: u64 = by_role.iter().map(|r| r.cache_read_tokens).sum();
+    let total_cost: f64 = by_role.iter().map(|r| r.cost_usd).sum();
+    let total_msgs: u64 = by_role.iter().map(|r| r.message_count).sum();
+
+    Ok(PresetProjectTokenUsage {
+        project_id,
+        total_input_tokens: total_input,
+        total_output_tokens: total_output,
+        total_cache_creation_tokens: total_cache_create,
+        total_cache_read_tokens: total_cache_read,
+        total_tokens: total_input + total_output,
+        total_cost_usd: total_cost,
+        total_messages: total_msgs,
+        by_role,
+    })
 }

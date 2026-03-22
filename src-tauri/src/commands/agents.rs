@@ -463,6 +463,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
     let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN work_dir TEXT", []);
     let _ = conn.execute("ALTER TABLE projects ADD COLUMN bmad_enabled INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE projects ADD COLUMN gsd_enabled INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE projects ADD COLUMN preset_id TEXT", []);
 
     // Create messages table
     conn.execute(

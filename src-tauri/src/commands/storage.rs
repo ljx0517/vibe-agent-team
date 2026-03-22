@@ -1036,6 +1036,7 @@ pub struct ProjectWithWorkspace {
     pub workspace_id: String,
     pub workspace_path: String,
     pub initializing: bool,
+    pub preset_id: Option<String>,
 }
 
 /// List all projects with their workspaces
@@ -1047,7 +1048,7 @@ pub async fn storage_list_projects(
 
     let mut stmt = conn
         .prepare(
-            "SELECT p.id, p.name, p.project_code, p.description, w.id, w.path, COALESCE(p.initializing, 0) as initializing
+            "SELECT p.id, p.name, p.project_code, p.description, w.id, w.path, COALESCE(p.initializing, 0) as initializing, p.preset_id
              FROM projects p
              LEFT JOIN workspaces w ON w.name = p.name
              ORDER BY p.created_at DESC",
@@ -1064,6 +1065,7 @@ pub async fn storage_list_projects(
                 workspace_id: row.get(4)?,
                 workspace_path: row.get(5)?,
                 initializing: row.get::<_, i32>(6)? != 0,
+                preset_id: row.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -1264,23 +1266,8 @@ pub async fn execute_project_team_skill(
 
     log::info!("task-execution skill installed at: {:?}", task_exec_skill_dir);
 
-    // 2d. When gsd_enabled: install gsd-next-step-guide skill (PM/Team Lead 用其回复下一步或「请执行 /gsd:new-project」)
-    if gsd_enabled {
-        let gsd_guide_skill_dir = Path::new(&workspace_path)
-            .join(".claude")
-            .join("skills")
-            .join("gsd-next-step-guide");
-
-        fs::create_dir_all(&gsd_guide_skill_dir)
-            .map_err(|e| format!("Failed to create gsd-next-step-guide skill directory: {}", e))?;
-
-        fs::write(
-            gsd_guide_skill_dir.join("SKILL.md"),
-            include_str!("templates/gsd-next-step-guide/SKILL.md"),
-        ).map_err(|e| format!("Failed to write gsd-next-step-guide SKILL.md: {}", e))?;
-
-        log::info!("gsd-next-step-guide skill installed at: {:?}", gsd_guide_skill_dir);
-    }
+    // 2d. When gsd_enabled: PM/Team Lead 直接调用 /gsd:next 而不是依赖 skill
+    // /gsd:next 会自动检测项目状态并执行下一步（new-project/discuss/plan/execute 等）
 
     // 2e. Install message-humanizer skill into .claude/skills/message-humanizer/
     let msg_humanizer_skill_dir = Path::new(&workspace_path)
@@ -1841,6 +1828,329 @@ fn find_json_in_output(output: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+// ============================================================
+// Preset Projects
+// ============================================================
+
+/// Preset project member definition (matches JSON config)
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct PresetMember {
+    key: String,
+    name: String,
+    role_type: String,
+    prompt_template: String,
+    model: String,
+    #[serde(default)]
+    is_lead: bool,
+    color: Option<String>,
+}
+
+/// Preset project variant (e.g. "standard" 7-person, "lite" 4-person)
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct PresetVariant {
+    id: String,
+    name: String,
+    description: String,
+    member_keys: Vec<String>,
+}
+
+/// Preset project definition (matches JSON config)
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct PresetProjectConfig {
+    id: String,
+    name: String,
+    description: String,
+    icon: String,
+    gsd_enabled: bool,
+    bmad_enabled: bool,
+    #[serde(default)]
+    variants: Vec<PresetVariant>,
+    members: Vec<PresetMember>,
+    skills: Vec<String>,
+}
+
+/// Variant info returned to frontend
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PresetVariantInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub member_count: usize,
+    pub member_roles: Vec<String>,
+}
+
+/// Preset project info returned to frontend
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PresetProjectInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub member_count: usize,
+    pub member_roles: Vec<String>,
+    pub variants: Vec<PresetVariantInfo>,
+}
+
+/// List available preset project templates
+#[tauri::command]
+pub async fn storage_list_preset_projects() -> Result<Vec<PresetProjectInfo>, String> {
+    let preset_jsons: Vec<&str> = vec![
+        include_str!("templates/preset-projects/review-analysis-group.json"),
+        include_str!("templates/preset-projects/market-analysis-group.json"),
+        include_str!("templates/preset-projects/startup-evaluation-group.json"),
+    ];
+
+    let mut results = Vec::new();
+    for json_str in preset_jsons {
+        let config: PresetProjectConfig = serde_json::from_str(json_str)
+            .map_err(|e| format!("Failed to parse preset config: {}", e))?;
+
+        let variants: Vec<PresetVariantInfo> = config.variants.iter().map(|v| {
+            let variant_members: Vec<&PresetMember> = config.members.iter()
+                .filter(|m| v.member_keys.contains(&m.key))
+                .collect();
+            PresetVariantInfo {
+                id: v.id.clone(),
+                name: v.name.clone(),
+                description: v.description.clone(),
+                member_count: variant_members.len(),
+                member_roles: variant_members.iter().map(|m| m.name.clone()).collect(),
+            }
+        }).collect();
+
+        let default_variant = variants.first();
+        let member_count = default_variant.map(|v| v.member_count).unwrap_or(config.members.len());
+        let member_roles = default_variant
+            .map(|v| v.member_roles.clone())
+            .unwrap_or_else(|| config.members.iter().map(|m| m.name.clone()).collect());
+
+        results.push(PresetProjectInfo {
+            id: config.id,
+            name: config.name,
+            description: config.description,
+            icon: config.icon,
+            member_count,
+            member_roles,
+            variants,
+        });
+    }
+
+    Ok(results)
+}
+
+/// Create a project from a preset template (no Claude invocation, instant)
+#[tauri::command]
+pub async fn storage_create_preset_project(
+    db: State<'_, AgentDb>,
+    app: AppHandle,
+    preset_id: String,
+    project_name: String,
+    work_dir: String,
+    variant: Option<String>,
+) -> Result<CreateProjectResult, String> {
+    log::info!("[PRESET] ====== PRESET PROJECT CREATION START ======");
+    log::info!("[PRESET] preset_id={}, project_name={}, variant={:?}, work_dir={}", preset_id, project_name, variant, work_dir);
+
+    let mut config: PresetProjectConfig = match preset_id.as_str() {
+        "review-analysis-group" => serde_json::from_str(
+            include_str!("templates/preset-projects/review-analysis-group.json")
+        ).map_err(|e| format!("Failed to parse preset config: {}", e))?,
+        "market-analysis-group" => serde_json::from_str(
+            include_str!("templates/preset-projects/market-analysis-group.json")
+        ).map_err(|e| format!("Failed to parse preset config: {}", e))?,
+        "startup-evaluation-group" => serde_json::from_str(
+            include_str!("templates/preset-projects/startup-evaluation-group.json")
+        ).map_err(|e| format!("Failed to parse preset config: {}", e))?,
+        _ => return Err(format!("Unknown preset_id: {}", preset_id)),
+    };
+
+    // Filter members based on selected variant
+    if let Some(ref variant_id) = variant {
+        if let Some(v) = config.variants.iter().find(|v| &v.id == variant_id) {
+            let keys = &v.member_keys;
+            config.members.retain(|m| keys.contains(&m.key));
+            log::info!("[PRESET] variant={}, members filtered to {}: {:?}",
+                variant_id, config.members.len(),
+                config.members.iter().map(|m| &m.name).collect::<Vec<_>>());
+        }
+    }
+
+    let project_id = Uuid::new_v4().to_string();
+    let workspace_id = Uuid::new_v4().to_string();
+
+    // 1. Insert project + workspace
+    {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let display_name = if project_name.trim().is_empty() { &config.name } else { &project_name };
+        conn.execute(
+            "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, bmad_enabled, gsd_enabled, preset_id, created_at, updated_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, NULL, 0, ?5, ?6, ?7, datetime('now'), datetime('now'))",
+            params![
+                project_id,
+                display_name,
+                config.description,
+                work_dir,
+                if config.bmad_enabled { 1i32 } else { 0 },
+                if config.gsd_enabled { 1i32 } else { 0 },
+                config.id,
+            ],
+        ).map_err(|e| format!("创建项目失败: {}", e))?;
+
+        conn.execute(
+            "INSERT INTO workspaces (id, name, path, created_at, updated_at)
+             VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
+            params![workspace_id, display_name, work_dir],
+        ).map_err(|e| format!("创建工作空间失败: {}", e))?;
+    }
+
+    // 2. Ensure workspace directories exist
+    let work_dir_path = std::path::Path::new(&work_dir);
+    if work_dir_path.exists() && work_dir_path.is_dir() {
+        let workspace_dir = work_dir_path.join(".vibe-team-workspace");
+        let docs_dir = workspace_dir.join("docs");
+        let _ = std::fs::create_dir_all(&docs_dir);
+    }
+
+    // 3. Create agents from preset config (no Claude needed)
+    let mut used_names: Vec<String> = Vec::new();
+    let mut created_members: Vec<TeamMember> = Vec::new();
+
+    {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+
+        for member_config in &config.members {
+            let name = loop {
+                let n = random_english_name(None);
+                if !used_names.contains(&n.en) {
+                    break n;
+                }
+            };
+            used_names.push(name.en.clone());
+
+            let agent_id = Uuid::new_v4().to_string();
+            let color = member_config.color.clone().unwrap_or_else(get_random_color);
+
+            let prompt_content = match member_config.prompt_template.as_str() {
+                // 开发评审组
+                "review-lead.md" => include_str!("templates/analyser-role-prompts/review-lead.md"),
+                "product-planner.md" => include_str!("templates/analyser-role-prompts/product-planner.md"),
+                "requirements-analyst.md" => include_str!("templates/analyser-role-prompts/requirements-analyst.md"),
+                "tech-architect.md" => include_str!("templates/analyser-role-prompts/tech-architect.md"),
+                "ux-expert.md" => include_str!("templates/analyser-role-prompts/ux-expert.md"),
+                "risk-analyst.md" => include_str!("templates/analyser-role-prompts/risk-analyst.md"),
+                "devils-advocate.md" => include_str!("templates/analyser-role-prompts/devils-advocate.md"),
+                "business-market-analyst.md" => include_str!("templates/analyser-role-prompts/business-market-analyst.md"),
+                // 市场分析组
+                "market-review-lead.md" => include_str!("templates/analyser-role-prompts/market-review-lead.md"),
+                "market-analyst.md" => include_str!("templates/analyser-role-prompts/market-analyst.md"),
+                "business-strategist.md" => include_str!("templates/analyser-role-prompts/business-strategist.md"),
+                "user-researcher.md" => include_str!("templates/analyser-role-prompts/user-researcher.md"),
+                "competitor-analyst.md" => include_str!("templates/analyser-role-prompts/competitor-analyst.md"),
+                "market-risk-analyst.md" => include_str!("templates/analyser-role-prompts/market-risk-analyst.md"),
+                "market-devils-advocate.md" => include_str!("templates/analyser-role-prompts/market-devils-advocate.md"),
+                // 创业评估组
+                "startup-review-lead.md" => include_str!("templates/analyser-role-prompts/startup-review-lead.md"),
+                "investment-analyst.md" => include_str!("templates/analyser-role-prompts/investment-analyst.md"),
+                "financial-analyst.md" => include_str!("templates/analyser-role-prompts/financial-analyst.md"),
+                "tech-advisor.md" => include_str!("templates/analyser-role-prompts/tech-advisor.md"),
+                "startup-risk-analyst.md" => include_str!("templates/analyser-role-prompts/startup-risk-analyst.md"),
+                "startup-devils-advocate.md" => include_str!("templates/analyser-role-prompts/startup-devils-advocate.md"),
+                // 兼容旧字段（已重命名）
+                "business-analyst.md" => include_str!("templates/analyser-role-prompts/product-planner.md"),
+                "market-researcher.md" => include_str!("templates/analyser-role-prompts/requirements-analyst.md"),
+                other => return Err(format!("Unknown prompt template: {}", other)),
+            };
+
+            conn.execute(
+                "INSERT INTO agents (id, name, icon, color, nickname, gender, agent_type, system_prompt, model, role_type, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'), datetime('now'))",
+                params![
+                    agent_id,
+                    name.en,
+                    color,
+                    color,
+                    name.zh,
+                    name.gender,
+                    "general-purpose",
+                    prompt_content,
+                    member_config.model,
+                    member_config.role_type,
+                ],
+            ).map_err(|e| format!("创建 agent 失败: {}", e))?;
+
+            let project_agent_id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO project_agents (id, project_id, agent_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
+                params![project_agent_id, project_id, agent_id],
+            ).map_err(|e| format!("创建 project_agent 失败: {}", e))?;
+
+            log::info!("[PRESET] agent_created: name={} ({}), role={}", name.en, member_config.name, member_config.role_type);
+
+            created_members.push(TeamMember {
+                agent_id: agent_id.clone(),
+                name: name.en.clone(),
+                nickname: Some(name.zh.clone()),
+                gender: Some(name.gender.clone()),
+                agent_type: "general-purpose".to_string(),
+                model: Some(member_config.model.clone()),
+                prompt: Some(prompt_content.to_string()),
+                color: Some(color),
+                cwd: None,
+                role_type: member_config.role_type.clone(),
+            });
+        }
+    }
+
+    // 4. Install skills
+    let workspace_path = std::path::Path::new(&work_dir);
+    for skill_name in &config.skills {
+        let skill_dir = workspace_path
+            .join(".claude")
+            .join("skills")
+            .join(skill_name);
+        std::fs::create_dir_all(&skill_dir)
+            .map_err(|e| format!("Failed to create skill dir {}: {}", skill_name, e))?;
+
+        match skill_name.as_str() {
+            "agent-team-comms" => {
+                std::fs::write(skill_dir.join("SKILL.md"), include_str!("templates/agent-team-comms/SKILL.md"))
+                    .map_err(|e| format!("Failed to write agent-team-comms SKILL.md: {}", e))?;
+                std::fs::write(skill_dir.join("examples.md"), include_str!("templates/agent-team-comms/examples.md"))
+                    .map_err(|e| format!("Failed to write examples.md: {}", e))?;
+                std::fs::write(skill_dir.join("team-roles.md"), include_str!("templates/agent-team-comms/team-roles.md"))
+                    .map_err(|e| format!("Failed to write team-roles.md: {}", e))?;
+                std::fs::write(skill_dir.join("git-workflow.md"), include_str!("templates/agent-team-comms/git-workflow.md"))
+                    .map_err(|e| format!("Failed to write git-workflow.md: {}", e))?;
+            }
+            "message-humanizer" => {
+                std::fs::write(skill_dir.join("SKILL.md"), include_str!("templates/message-humanizer/SKILL.md"))
+                    .map_err(|e| format!("Failed to write message-humanizer SKILL.md: {}", e))?;
+            }
+            other => {
+                log::warn!("[PRESET] Unknown skill: {}, skipping", other);
+            }
+        }
+        log::info!("[PRESET] skill installed: {}", skill_name);
+    }
+
+    // 5. Emit completion
+    let _ = app.emit("project-progress", serde_json::json!({
+        "project_id": project_id,
+        "step": "completed",
+        "message": "完成！"
+    }));
+    let _ = app.emit("project-initialized", &project_id);
+
+    log::info!("[PRESET] ====== PRESET PROJECT CREATION END ====== project_id={}, {} agents created", project_id, created_members.len());
+
+    Ok(CreateProjectResult {
+        project_id,
+        workspace_id,
+        members: created_members,
+    })
 }
 
 #[cfg(test)]
