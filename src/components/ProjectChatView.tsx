@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { listen } from '@tauri-apps/api/event';
 import {
   MessageSquare, Smile, Scissors, Image, FileVideo,
   ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, ListChecks, Sparkles, Info,
-  AlertCircle,
+  AlertCircle, ChevronDown, ChevronUp, Coins, ArrowDownUp,
 } from 'lucide-react';
 import { Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -17,6 +17,7 @@ import {
   type Message,
   type ClaudeContentBlock,
   type ClaudeToolUseBlock,
+  type PresetProjectTokenUsage,
   parseClaudeContent,
 } from '@/lib/api';
 import ReactMarkdown from 'react-markdown';
@@ -240,6 +241,7 @@ export interface ProjectInfo {
   workspace_id: string;
   workspace_path: string;
   initializing?: boolean;
+  preset_id?: string | null;
   progress?: { step: string; message: string } | null;
 }
 
@@ -273,6 +275,7 @@ interface ProjectChatViewProps {
 
 export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   projectId,
+  projectMembers,
   selectedProject,
 }) => {
   const PAGE_SIZE = 20;
@@ -300,6 +303,68 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   const isProgrammaticScrollRef = useRef(false);
   const scrollRestorationRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null);
   const isPrependingRef = useRef(false);
+
+  // ── 角色标签映射 ────────────────────────────────────────────────────────────
+  const ROLE_LABELS: Record<string, string> = {
+    review_lead: '组长',
+    business_analyst: '产品规划师',
+    product_planner: '产品规划师',
+    tech_architect: '技术架构师',
+    ux_expert: '用户体验专家',
+    market_researcher: '需求分析师',
+    requirements_analyst: '需求分析师',
+    risk_analyst: '风险分析师',
+    devils_advocate: '魔鬼代言人',
+    market_analyst: '市场分析师',
+    business_strategist: '商业策略师',
+    competitor_analyst: '竞品分析师',
+    user_researcher: '用户研究员',
+    investment_analyst: '投资分析师',
+    financial_analyst: '财务分析师',
+    tech_advisor: '技术顾问',
+    teamlead: 'Team Lead',
+    pm: 'PM',
+    backend: '后端',
+    frontend: '前端',
+    mobile: '移动端',
+    qa: 'QA',
+    uiux: 'UI/UX',
+  };
+
+  const memberRoleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of projectMembers) {
+      if (m.id && m.role_type) {
+        map.set(m.id, ROLE_LABELS[m.role_type] ?? m.role_type);
+      }
+    }
+    return map;
+  }, [projectMembers]);
+
+  const memberColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of projectMembers) {
+      if (m.id && m.color) {
+        map.set(m.id, m.color);
+      }
+    }
+    return map;
+  }, [projectMembers]);
+
+  // ── Token 统计（仅 preset 项目） ───────────────────────────────────────────
+  const [tokenUsage, setTokenUsage] = useState<PresetProjectTokenUsage | null>(null);
+  const [showTokenPanel, setShowTokenPanel] = useState(false);
+  const isPresetProject = !!selectedProject.preset_id;
+
+  const refreshTokenUsage = async () => {
+    if (!isPresetProject) return;
+    try {
+      const usage = await api.getPresetProjectTokenUsage(projectId);
+      setTokenUsage(usage);
+    } catch (err) {
+      console.error('[ProjectChatView] Failed to fetch token usage:', err);
+    }
+  };
 
   // ── 拖拽分隔条 ────────────────────────────────────────────────────────────
   const [dividerPosition, setDividerPosition] = useState(70);
@@ -454,16 +519,19 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
     };
 
     fetchMessages();
+    refreshTokenUsage();
 
     let unlisten: (() => void) | undefined;
     const setupListener = async () => {
-      // 按项目隔离：只订阅本项目的 new-message 通道，后端只向 new-message:{projectId} 发送
       unlisten = await listen<Message>(`new-message:${projectId}`, (event) => {
-        // Dedupe by id so the same message is not shown twice (e.g. duplicate emit or same payload processed twice)
         setMessages(prev =>
           prev.some((m) => m.id === event.payload.id) ? prev : [...prev, event.payload]
         );
         shouldAutoScrollRef.current = true;
+        // Refresh token stats when new response/synthesis arrives
+        if (['response', 'synthesis'].includes(event.payload.message_type)) {
+          refreshTokenUsage();
+        }
       });
     };
     setupListener();
@@ -506,6 +574,18 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
     setHasMoreMessages(false);
   }, [projectId]);
 
+  // ── 格式化 token 数量 ────────────────────────────────────────────────────
+  const formatTokens = (n: number): string => {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+    return String(n);
+  };
+  const formatCost = (n: number): string => {
+    if (n === 0) return '$0';
+    if (n < 0.01) return `$${n.toFixed(4)}`;
+    return `$${n.toFixed(2)}`;
+  };
+
   // ── 渲染 ─────────────────────────────────────────────────────────────────
 
   return (
@@ -513,6 +593,74 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
       className="flex-1 flex flex-col overflow-hidden"
       id="main-content-container"
     >
+      {/* Token 统计条（仅 preset 项目且有数据时显示） */}
+      {isPresetProject && tokenUsage && tokenUsage.total_tokens > 0 && (
+        <div className="flex-shrink-0 border-b border-gray-200 bg-gradient-to-r from-amber-50 to-orange-50">
+          {/* 汇总条 */}
+          <button
+            onClick={() => setShowTokenPanel(!showTokenPanel)}
+            className="w-full flex items-center justify-between px-4 py-2 hover:bg-amber-100/40 transition-colors"
+          >
+            <div className="flex items-center gap-3 text-sm">
+              <Coins className="w-4 h-4 text-amber-600" />
+              <span className="font-medium text-gray-700">Token 消耗</span>
+              <span className="text-gray-500">
+                <ArrowDownUp className="w-3 h-3 inline mr-0.5 text-gray-400" />
+                {formatTokens(tokenUsage.total_input_tokens)} in / {formatTokens(tokenUsage.total_output_tokens)} out
+              </span>
+              <span className="text-amber-700 font-medium">{formatCost(tokenUsage.total_cost_usd)}</span>
+              <span className="text-gray-400 text-xs">({tokenUsage.total_messages} 次调用)</span>
+            </div>
+            {showTokenPanel ? (
+              <ChevronUp className="w-4 h-4 text-gray-400" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-gray-400" />
+            )}
+          </button>
+
+          {/* 展开后的详细面板 */}
+          {showTokenPanel && (
+            <div className="px-4 pb-3 pt-1">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+                {tokenUsage.by_role.map((role) => {
+                  const roleLabel = ROLE_LABELS[role.role_type] ?? role.role_type;
+                  const pct = tokenUsage.total_tokens > 0
+                    ? ((role.total_tokens / tokenUsage.total_tokens) * 100).toFixed(0)
+                    : '0';
+                  return (
+                    <div
+                      key={role.sender_id}
+                      className="rounded-lg border border-amber-200/60 bg-white/70 px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="font-medium text-gray-700 truncate" title={role.sender_name}>
+                          {role.sender_name}
+                        </span>
+                        <span className="text-amber-600 font-semibold ml-1">{formatCost(role.cost_usd)}</span>
+                      </div>
+                      <div className="text-gray-400">
+                        <span className="text-amber-500/80">{roleLabel}</span>
+                        {' · '}
+                        {formatTokens(role.input_tokens)} in / {formatTokens(role.output_tokens)} out
+                        {' · '}
+                        <span className="text-gray-500">{pct}%</span>
+                      </div>
+                      {/* 占比进度条 */}
+                      <div className="mt-1.5 h-1 rounded-full bg-amber-100 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-amber-400"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 上部分：消息列表 */}
       <div
         className="overflow-hidden flex flex-col"
@@ -552,6 +700,19 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
 
             <div className="space-y-4">
               {messages.map((msg) => {
+                // ── 系统通知消息：居中分隔线样式 ──
+                if (msg.message_type === 'system_notification') {
+                  return (
+                    <div key={msg.id} className="flex items-center gap-3 my-2 select-none">
+                      <div className="flex-1 h-px bg-gray-200" />
+                      <span className="text-xs text-gray-400 whitespace-nowrap px-2">
+                        {msg.content}
+                      </span>
+                      <div className="flex-1 h-px bg-gray-200" />
+                    </div>
+                  );
+                }
+
                 const isAgentToAgent = msg.sender_id !== 'user' && msg.target_id !== 'user';
 
                 const senderLabel = msg.sender_id === 'user'
@@ -587,17 +748,36 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                             综合结论
                           </span>
                         )}
-                        {isAgentToAgent && msg.message_type !== 'synthesis' && (
-                          <span className="text-xs font-semibold text-purple-500 bg-purple-50 px-1.5 py-0.5 rounded">
-                            Agent
-                          </span>
-                        )}
-                        <span className={cn(
-                          'text-xs font-medium',
-                          isAgentToAgent ? 'text-purple-600' : 'text-gray-600',
-                        )}>
-                          {senderLabel}
-                        </span>
+                        {isAgentToAgent && msg.message_type !== 'synthesis' && (() => {
+                          const agentColor = msg.sender_color || memberColorMap.get(msg.sender_id);
+                          return (
+                            <span
+                              className="text-xs font-semibold px-1.5 py-0.5 rounded"
+                              style={agentColor ? {
+                                color: agentColor,
+                                backgroundColor: `${agentColor}15`,
+                              } : {
+                                color: '#a855f7',
+                                backgroundColor: '#faf5ff',
+                              }}
+                            >
+                              {memberRoleMap.get(msg.sender_id) ?? 'Agent'}
+                            </span>
+                          );
+                        })()}
+                        {(() => {
+                          const labelColor = isAgentToAgent
+                            ? (msg.sender_color || memberColorMap.get(msg.sender_id) || undefined)
+                            : undefined;
+                          return (
+                            <span
+                              className={cn('text-xs font-medium', !labelColor && (isAgentToAgent ? 'text-purple-600' : 'text-gray-600'))}
+                              style={labelColor ? { color: labelColor } : undefined}
+                            >
+                              {senderLabel}
+                            </span>
+                          );
+                        })()}
                         <span className="text-xs text-gray-400">
                           {new Date(msg.created_at).toLocaleTimeString()}
                         </span>
@@ -614,6 +794,14 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                         )}
                       </div>
                       {/*消息气泡*/}
+                      {(() => {
+                        const bubbleColor = isAgentToAgent
+                          ? (msg.sender_color || memberColorMap.get(msg.sender_id))
+                          : undefined;
+                        const bubbleStyle = (bubbleColor && msg.message_type !== 'synthesis' && msg.message_type !== 'thinking')
+                          ? { backgroundColor: `${bubbleColor}0A`, borderColor: `${bubbleColor}30` }
+                          : undefined;
+                        return (
                       <div
                         className={cn(
                           'rounded-lg px-4 py-2 w-full',
@@ -622,11 +810,12 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                             : msg.message_type === 'synthesis'
                               ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
                               : isAgentToAgent
-                                ? 'bg-purple-50 text-purple-900 border border-purple-200'
+                                ? (bubbleStyle ? 'text-gray-800 border' : 'bg-purple-50 text-purple-900 border border-purple-200')
                                 : msg.message_type === 'thinking'
                                   ? 'bg-yellow-100 text-yellow-800'
                                   : 'bg-gray-100 text-gray-800',
                         )}
+                        style={bubbleStyle}
                       >
                         {msg.message_type === 'thinking' ? (
                           <ThinkingWidget thinking={displayMentionContent(msg.content ?? '')} />
@@ -688,6 +877,8 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                           )
                         )}
                       </div>
+                        );
+                      })()}
                     </div>
                   </div>
                 );

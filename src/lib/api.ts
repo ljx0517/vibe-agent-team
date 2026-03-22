@@ -587,6 +587,33 @@ export interface Message {
   created_at: string;
 }
 
+// ── Preset project token usage types ────────────────────────────────────────
+
+export interface RoleTokenUsage {
+  sender_id: string;
+  sender_name: string;
+  role_type: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  message_count: number;
+}
+
+export interface PresetProjectTokenUsage {
+  project_id: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_creation_tokens: number;
+  total_cache_read_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  total_messages: number;
+  by_role: RoleTokenUsage[];
+}
+
 // ── Claude Content Blocks Types ─────────────────────────────────────────────
 
 /** Claude API 返回的 content block 类型 */
@@ -2455,6 +2482,18 @@ export const api = {
       return await apiCall("get_messages", { projectId, limit, beforeCreatedAt });
     } catch (error) {
       console.error("Failed to get messages:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get token usage stats for a preset (review-analysis) project, aggregated by role.
+   */
+  async getPresetProjectTokenUsage(projectId: string): Promise<PresetProjectTokenUsage> {
+    try {
+      return await apiCall<PresetProjectTokenUsage>("get_preset_project_token_usage", { projectId });
+    } catch (error) {
+      console.error("Failed to get preset project token usage:", error);
       throw error;
     }
   },

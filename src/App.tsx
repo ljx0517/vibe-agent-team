@@ -60,6 +60,7 @@ interface DbProject {
   workspace_id: string;
   workspace_path: string;
   initializing?: boolean;
+  preset_id?: string | null;
   progress?: {
     step: string;
     message: string;
@@ -514,7 +515,6 @@ function AppContent() {
             onAddClick={async (project) => {
               console.log("新建项目:", project);
               try {
-                // 直接调用后端创建项目，获取真正的 project_id
                 const result = await invoke<{ project_id: string; workspace_id: string }>(
                   "storage_create_project",
                   {
@@ -551,7 +551,6 @@ function AppContent() {
                 });
                 console.log("项目创建成功:", result);
 
-                // 用返回的 project_id 创建项目，可以直接接收进度事件
                 const newProject: DbProject = {
                   project_id: result.project_id,
                   project_name: project.name,
@@ -561,8 +560,6 @@ function AppContent() {
                   progress: { step: 'starting', message: '启动后台任务...' }
                 };
                 setDbProjects(prev => [newProject, ...prev]);
-
-                // 项目创建完成，关闭 loading 状态
                 setIsCreatingProject(false);
 
                 setToast({
@@ -571,10 +568,47 @@ function AppContent() {
                 });
               } catch (error: any) {
                 console.error("创建项目失败:", error);
-                // 发生错误也要关闭 loading 状态
                 setIsCreatingProject(false);
                 setToast({
                   message: `创建项目失败: ${error?.toString() || "未知错误"}`,
+                  type: "error"
+                });
+              }
+            }}
+            onPresetAddClick={async (preset) => {
+              console.log("创建预置项目:", preset);
+              try {
+                const result = await invoke<{ project_id: string; workspace_id: string }>(
+                  "storage_create_preset_project",
+                  {
+                    presetId: preset.presetId,
+                    projectName: preset.projectName,
+                    workDir: preset.workDir,
+                    variant: preset.variant || null,
+                  }
+                );
+                console.log("预置项目创建成功:", result);
+
+                const newProject: DbProject = {
+                  project_id: result.project_id,
+                  project_name: preset.projectName,
+                  workspace_id: result.workspace_id,
+                  workspace_path: preset.workDir,
+                  initializing: false,
+                  preset_id: preset.presetId,
+                };
+                setDbProjects(prev => [newProject, ...prev]);
+                setIsCreatingProject(false);
+
+                setToast({
+                  message: "预置项目创建成功！",
+                  type: "success"
+                });
+              } catch (error: any) {
+                console.error("创建预置项目失败:", error);
+                setIsCreatingProject(false);
+                setToast({
+                  message: `创建预置项目失败: ${error?.toString() || "未知错误"}`,
                   type: "error"
                 });
               }

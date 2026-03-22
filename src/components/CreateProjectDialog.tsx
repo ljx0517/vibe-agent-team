@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Folder, AlertCircle, CheckCircle } from "lucide-react";
+import { Folder, AlertCircle, CheckCircle, Search, Users } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -22,7 +22,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-// Extended agent type with additional fields from backend
 interface TeamleadAgent {
   id?: number | string;
   project_id?: string;
@@ -63,21 +62,46 @@ interface SelectedTeamlead {
   color?: string;
 }
 
+interface PresetVariant {
+  id: string;
+  name: string;
+  description: string;
+  member_count: number;
+  member_roles: string[];
+}
+
+interface PresetProject {
+  id: string;
+  name: string;
+  description: string;
+  icon: string;
+  member_count: number;
+  member_roles: string[];
+  variants: PresetVariant[];
+}
+
 interface CreateProjectDialogProps {
   isOpen: boolean;
   onClose: () => void;
   onConfirm: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean; gsdEnabled?: boolean }) => void;
+  onPresetConfirm?: (preset: { presetId: string; presetName: string; projectName: string; workDir: string; variant?: string }) => void;
   isLoading?: boolean;
   onLoadingChange?: (isLoading: boolean) => void;
 }
+
+type DialogMode = "custom" | "preset";
 
 export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
   isOpen,
   onClose,
   onConfirm,
+  onPresetConfirm,
   isLoading = false,
   onLoadingChange,
 }) => {
+  const [mode, setMode] = useState<DialogMode>("custom");
+
+  // Custom project state
   const [name, setName] = useState("");
   const [projectCode, setProjectCode] = useState("");
   const [description, setDescription] = useState("");
@@ -90,7 +114,16 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
   const [pms, setPms] = useState<TeamleadAgent[]>([]);
   const [selectedPm, setSelectedPm] = useState<string>("new");
 
-  // Load teamleads and PMs when dialog opens
+  // Preset project state
+  const [presetProjects, setPresetProjects] = useState<PresetProject[]>([]);
+  const [selectedPreset, setSelectedPreset] = useState<string | null>(null);
+  const [selectedVariant, setSelectedVariant] = useState<string | null>(null);
+  const [presetProjectName, setPresetProjectName] = useState("");
+  const [presetProjectNameError, setPresetProjectNameError] = useState(false);
+  const [presetWorkDir, setPresetWorkDir] = useState("");
+  const [presetWorkDirError, setPresetWorkDirError] = useState<string | null>(null);
+  const [presetWorkDirStatus, setPresetWorkDirStatus] = useState<"empty" | "workspace" | "invalid" | null>(null);
+
   useEffect(() => {
     if (isOpen) {
       api.listTeamleads()
@@ -99,10 +132,25 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       api.listPms()
         .then((data) => setPms(data as unknown as TeamleadAgent[]))
         .catch(err => console.error("Failed to load PMs:", err));
+      invoke<PresetProject[]>("storage_list_preset_projects")
+        .then((data) => {
+          setPresetProjects(data);
+          if (data.length > 0 && !selectedPreset) {
+            setSelectedPreset(data[0].id);
+            if (data[0].variants?.length > 0) {
+              setSelectedVariant(data[0].variants[0].id);
+            }
+          }
+        })
+        .catch(err => console.error("Failed to load preset projects:", err));
     }
   }, [isOpen]);
 
-  const handleOpenFolder = async () => {
+  const handleOpenFolder = async (
+    setDir: (v: string) => void,
+    setError: (v: string | null) => void,
+    setStatus: (v: "empty" | "workspace" | "invalid" | null) => void,
+  ) => {
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const selected = await open({
@@ -112,32 +160,28 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       });
       if (selected) {
         const path = selected as string;
-        setWorkDir(path);
-        setWorkDirError(null);
-        setWorkDirStatus(null);
+        setDir(path);
+        setError(null);
+        setStatus(null);
 
-        // Check directory status
         const status = await invoke<DirectoryStatus>("check_directory_status", { path });
 
         if (status.error) {
-          setWorkDirError(status.error);
-          setWorkDirStatus("invalid");
+          setError(status.error);
+          setStatus("invalid");
           return;
         }
 
         if (status.has_workspace_marker) {
-          // Existing workspace
-          setWorkDirStatus("workspace");
-          setWorkDirError(null);
+          setStatus("workspace");
+          setError(null);
         } else if (status.is_empty) {
-          // Empty directory - create workspace marker
           await invoke("create_workspace_marker", { path });
-          setWorkDirStatus("empty");
-          setWorkDirError(null);
+          setStatus("empty");
+          setError(null);
         } else {
-          // Not empty and no workspace marker
-          setWorkDirError("请选择空文件夹或已初始化的工作空间");
-          setWorkDirStatus("invalid");
+          setError("请选择空文件夹或已初始化的工作空间");
+          setStatus("invalid");
         }
       }
     } catch (error) {
@@ -158,10 +202,8 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       setWorkDirError("请选择空文件夹或已初始化的工作空间");
       return;
     }
-    // 设置 loading 状态
     onLoadingChange?.(true);
 
-    // 处理 teamlead 选择
     let teamlead: SelectedTeamlead | undefined;
     if (selectedTeamlead !== "new") {
       const selected = teamleads.find(t => String(t.id) === selectedTeamlead);
@@ -177,7 +219,6 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
         };
       }
     }
-    // 处理 PM 选择
     let pm: SelectedTeamlead | undefined;
     if (selectedPm !== "new") {
       const selected = pms.find(t => String(t.id) === selectedPm);
@@ -204,7 +245,29 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       bmadEnabled: false,
       gsdEnabled: true,
     });
-    // 重置表单（保持 loading 状态由父组件控制）
+    resetForm();
+  };
+
+  const handlePresetConfirm = () => {
+    if (!selectedPreset) return;
+    if (!presetProjectName.trim()) {
+      setPresetProjectNameError(true);
+      return;
+    }
+    if (!presetWorkDir.trim()) {
+      setPresetWorkDirError("请选择工作空间");
+      return;
+    }
+    if (presetWorkDirStatus === "invalid") {
+      setPresetWorkDirError("请选择空文件夹或已初始化的工作空间");
+      return;
+    }
+    onLoadingChange?.(true);
+    onPresetConfirm?.({ presetId: selectedPreset, presetName: selectedPresetInfo?.name || "", projectName: presetProjectName.trim(), workDir: presetWorkDir.trim(), variant: selectedVariant || undefined });
+    resetForm();
+  };
+
+  const resetForm = () => {
     setName("");
     setProjectCode("");
     setDescription("");
@@ -214,171 +277,349 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setWorkDirStatus(null);
     setSelectedTeamlead("new");
     setSelectedPm("new");
+    setPresetProjectName("");
+    setPresetProjectNameError(false);
+    setPresetWorkDir("");
+    setPresetWorkDirError(null);
+    setPresetWorkDirStatus(null);
+    setSelectedVariant(null);
   };
 
   const handleClose = () => {
-    setName("");
-    setProjectCode("");
-    setDescription("");
-    setWorkDir("");
-    setNameError(false);
-    setWorkDirError(null);
-    setWorkDirStatus(null);
-    setSelectedTeamlead("new");
-    setSelectedPm("new");
+    resetForm();
     onClose();
   };
 
+  const selectedPresetInfo = presetProjects.find(p => p.id === selectedPreset);
+
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && handleClose()}>
-      <DialogContent className="sm:max-w-[500px]">
+      <DialogContent className="sm:max-w-[540px] max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>新建项目</DialogTitle>
           <DialogDescription>
-            创建一个新的项目，填写以下信息。
+            创建自定义项目，或使用预置模板快速开始。
           </DialogDescription>
         </DialogHeader>
 
-        <div className="grid gap-4 py-4">
-          {/* 项目名 */}
-          <div className="grid gap-2">
-            <Label htmlFor="project-name">
-              项目名 <span className="text-red-500">*</span>
-            </Label>
-            <Input
-              id="project-name"
-              placeholder="请输入项目名称"
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value);
-                if (e.target.value.trim()) {
-                  setNameError(false);
-                }
-              }}
-              className={nameError ? "border-red-500" : ""}
-            />
-            {nameError && (
-              <p className="text-xs text-red-500">请输入项目名称</p>
+        {/* Mode tabs */}
+        <div className="flex gap-1 p-1 bg-muted rounded-lg">
+          <button
+            onClick={() => setMode("custom")}
+            className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm font-medium rounded-md transition-colors ${
+              mode === "custom"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Search className="w-4 h-4" />
+            自定义项目
+          </button>
+          <button
+            onClick={() => setMode("preset")}
+            className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm font-medium rounded-md transition-colors ${
+              mode === "preset"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            预置模板
+          </button>
+        </div>
+
+        {mode === "custom" ? (
+          <div className="grid gap-4 py-2">
+            {/* 项目名 */}
+            <div className="grid gap-2">
+              <Label htmlFor="project-name">
+                项目名 <span className="text-red-500">*</span>
+              </Label>
+              <Input
+                id="project-name"
+                placeholder="请输入项目名称"
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  if (e.target.value.trim()) {
+                    setNameError(false);
+                  }
+                }}
+                className={nameError ? "border-red-500" : ""}
+              />
+              {nameError && (
+                <p className="text-xs text-red-500">请输入项目名称</p>
+              )}
+            </div>
+
+            {/* Team Lead 选择 */}
+            <div className="grid gap-2">
+              <Label htmlFor="teamlead">Team Lead</Label>
+              <Select value={selectedTeamlead} onValueChange={setSelectedTeamlead}>
+                <SelectTrigger>
+                  <SelectValue placeholder="选择 Team Lead" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="new">New Teamlead（新建）</SelectItem>
+                  {teamleads.map((teamlead) => (
+                    <SelectItem key={String(teamlead.id)} value={String(teamlead.id || "")}>
+                      {teamlead.nickname || teamlead.name} ({teamlead.name})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* PM 选择 */}
+            <div className="grid gap-2">
+              <Label htmlFor="pm">PM</Label>
+              <Select value={selectedPm} onValueChange={setSelectedPm}>
+                <SelectTrigger>
+                  <SelectValue placeholder="选择 PM" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="new">New PM（新建）</SelectItem>
+                  {pms.map((pmItem) => (
+                    <SelectItem key={String(pmItem.id)} value={String(pmItem.id || "")}>
+                      {pmItem.nickname || pmItem.name} ({pmItem.name})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* 项目描述 / Idea */}
+            <div className="grid gap-2">
+              <Label htmlFor="project-description">项目 Idea</Label>
+              <Textarea
+                id="project-description"
+                placeholder="描述你想做什么，可以是一句话的模糊想法，也可以是详细的需求文档。系统会自动进行调研、分析、规划。"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                rows={4}
+              />
+            </div>
+
+            {/* 工作空间 */}
+            <div className="grid gap-2">
+              <Label>工作空间</Label>
+              <div className="flex gap-2">
+                <div className="relative flex-1">
+                  <Input
+                    placeholder="点击右侧按钮选择文件夹"
+                    value={workDir}
+                    readOnly
+                    className={`flex-1 bg-muted pr-10 ${
+                      workDirStatus === "workspace"
+                        ? "border-green-500"
+                        : workDirStatus === "invalid"
+                        ? "border-red-500"
+                        : ""
+                    }`}
+                  />
+                  {workDir && (
+                    <div className="absolute right-3 top-1/2 -translate-y-1/2">
+                      {workDirStatus === "workspace" ? (
+                        <CheckCircle className="w-4 h-4 text-green-500" />
+                      ) : workDirStatus === "empty" ? (
+                        <CheckCircle className="w-4 h-4 text-blue-500" />
+                      ) : workDirStatus === "invalid" ? (
+                        <AlertCircle className="w-4 h-4 text-red-500" />
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => handleOpenFolder(setWorkDir, setWorkDirError, setWorkDirStatus)}
+                  className="gap-2"
+                >
+                  <Folder className="w-4 h-4" />
+                  选择
+                </Button>
+              </div>
+              {workDirError && (
+                <p className="text-xs text-red-500">{workDirError}</p>
+              )}
+              {workDirStatus === "workspace" && (
+                <p className="text-xs text-green-600">已识别为工作空间</p>
+              )}
+              {workDirStatus === "empty" && (
+                <p className="text-xs text-blue-600">已创建新的工作空间</p>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="grid gap-4 py-2">
+            {/* 预置模板列表 */}
+            {presetProjects.map((preset) => {
+              const hasVariants = preset.variants && preset.variants.length > 0;
+              const activeVariant = hasVariants
+                ? preset.variants.find(v => v.id === selectedVariant) || preset.variants[0]
+                : null;
+              const displayRoles = activeVariant ? activeVariant.member_roles : preset.member_roles;
+
+              return (
+                <div key={preset.id}>
+                  <button
+                    onClick={() => {
+                      setSelectedPreset(preset.id);
+                      if (hasVariants && !selectedVariant) {
+                        setSelectedVariant(preset.variants[0].id);
+                      }
+                    }}
+                    className={`w-full text-left p-4 rounded-lg border-2 transition-colors ${
+                      selectedPreset === preset.id
+                        ? "border-primary bg-primary/5"
+                        : "border-border hover:border-primary/50"
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <span className="text-2xl">{preset.icon}</span>
+                      <div className="flex-1 min-w-0">
+                        <div className="font-medium">{preset.name}</div>
+                        <p className="text-sm text-muted-foreground mt-1">{preset.description}</p>
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Variant selector */}
+                  {selectedPreset === preset.id && hasVariants && (
+                    <div className="mt-3 space-y-2">
+                      <Label className="text-xs text-muted-foreground">评审模式</Label>
+                      <div className="grid grid-cols-2 gap-2">
+                        {preset.variants.map((v) => (
+                          <button
+                            key={v.id}
+                            onClick={() => setSelectedVariant(v.id)}
+                            className={`text-left p-3 rounded-lg border transition-colors ${
+                              selectedVariant === v.id
+                                ? "border-primary bg-primary/5 ring-1 ring-primary/30"
+                                : "border-border hover:border-primary/40"
+                            }`}
+                          >
+                            <div className="font-medium text-sm">{v.name}</div>
+                            <p className="text-xs text-muted-foreground mt-0.5">{v.description}</p>
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 mt-1">
+                        {displayRoles.map((role) => (
+                          <span
+                            key={role}
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-secondary text-secondary-foreground"
+                          >
+                            {role}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {presetProjects.length === 0 && (
+              <div className="text-center py-8 text-muted-foreground">
+                暂无预置模板
+              </div>
             )}
-          </div>
 
-          {/* 项目代码 - 暂时隐藏 */}
-          {/* <div className="grid gap-2">
-            <Label htmlFor="project-code">项目代码</Label>
-            <Input
-              id="project-code"
-              placeholder="请输入项目代码（选填）"
-              value={projectCode}
-              onChange={(e) => setProjectCode(e.target.value)}
-            />
-          </div> */}
-
-          {/* Team Lead 选择 */}
-          <div className="grid gap-2">
-            <Label htmlFor="teamlead">Team Lead</Label>
-            <Select value={selectedTeamlead} onValueChange={setSelectedTeamlead}>
-              <SelectTrigger>
-                <SelectValue placeholder="选择 Team Lead" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="new">New Teamlead（新建）</SelectItem>
-                {teamleads.map((teamlead) => (
-                  <SelectItem key={String(teamlead.id)} value={String(teamlead.id || "")}>
-                    {teamlead.nickname || teamlead.name} ({teamlead.name})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          {/* PM 选择 */}
-          <div className="grid gap-2">
-            <Label htmlFor="pm">PM</Label>
-            <Select value={selectedPm} onValueChange={setSelectedPm}>
-              <SelectTrigger>
-                <SelectValue placeholder="选择 PM" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="new">New PM（新建）</SelectItem>
-                {pms.map((pmItem) => (
-                  <SelectItem key={String(pmItem.id)} value={String(pmItem.id || "")}>
-                    {pmItem.nickname || pmItem.name} ({pmItem.name})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          {/* 项目描述 / Idea */}
-          <div className="grid gap-2">
-            <Label htmlFor="project-description">项目 Idea</Label>
-            <Textarea
-              id="project-description"
-              placeholder="描述你想做什么，可以是一句话的模糊想法，也可以是详细的需求文档。系统会自动进行调研、分析、规划。"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              rows={4}
-            />
-          </div>
-
-          {/* 工作空间 */}
-          <div className="grid gap-2">
-            <Label>工作空间</Label>
-            <div className="flex gap-2">
-              <div className="relative flex-1">
+            {/* 项目名 */}
+            {selectedPresetInfo && (
+              <div className="grid gap-2">
+                <Label htmlFor="preset-project-name">
+                  项目名 <span className="text-red-500">*</span>
+                </Label>
                 <Input
-                  placeholder="点击右侧按钮选择文件夹"
-                  value={workDir}
-                  readOnly
-                  className={`flex-1 bg-muted pr-10 ${
-                    workDirStatus === "workspace"
-                      ? "border-green-500"
-                      : workDirStatus === "invalid"
-                      ? "border-red-500"
-                      : ""
-                  }`}
+                  id="preset-project-name"
+                  placeholder="为这个项目起个名字"
+                  value={presetProjectName}
+                  onChange={(e) => {
+                    setPresetProjectName(e.target.value);
+                    if (e.target.value.trim()) {
+                      setPresetProjectNameError(false);
+                    }
+                  }}
+                  className={presetProjectNameError ? "border-red-500" : ""}
                 />
-                {workDir && (
-                  <div className="absolute right-3 top-1/2 -translate-y-1/2">
-                    {workDirStatus === "workspace" ? (
-                      <CheckCircle className="w-4 h-4 text-green-500" />
-                    ) : workDirStatus === "empty" ? (
-                      <CheckCircle className="w-4 h-4 text-blue-500" />
-                    ) : workDirStatus === "invalid" ? (
-                      <AlertCircle className="w-4 h-4 text-red-500" />
-                    ) : null}
-                  </div>
+                {presetProjectNameError && (
+                  <p className="text-xs text-red-500">请输入项目名称</p>
                 )}
               </div>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={handleOpenFolder}
-                className="gap-2"
-              >
-                <Folder className="w-4 h-4" />
-                选择
-              </Button>
-            </div>
-            {workDirError && (
-              <p className="text-xs text-red-500">{workDirError}</p>
             )}
-            {workDirStatus === "workspace" && (
-              <p className="text-xs text-green-600">已识别为工作空间</p>
-            )}
-            {workDirStatus === "empty" && (
-              <p className="text-xs text-blue-600">已创建新的工作空间</p>
+
+            {/* 工作空间选择 */}
+            {selectedPresetInfo && (
+              <div className="grid gap-2">
+                <Label>工作空间</Label>
+                <div className="flex gap-2">
+                  <div className="relative flex-1">
+                    <Input
+                      placeholder="点击右侧按钮选择文件夹"
+                      value={presetWorkDir}
+                      readOnly
+                      className={`flex-1 bg-muted pr-10 ${
+                        presetWorkDirStatus === "workspace"
+                          ? "border-green-500"
+                          : presetWorkDirStatus === "invalid"
+                          ? "border-red-500"
+                          : ""
+                      }`}
+                    />
+                    {presetWorkDir && (
+                      <div className="absolute right-3 top-1/2 -translate-y-1/2">
+                        {presetWorkDirStatus === "workspace" ? (
+                          <CheckCircle className="w-4 h-4 text-green-500" />
+                        ) : presetWorkDirStatus === "empty" ? (
+                          <CheckCircle className="w-4 h-4 text-blue-500" />
+                        ) : presetWorkDirStatus === "invalid" ? (
+                          <AlertCircle className="w-4 h-4 text-red-500" />
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => handleOpenFolder(setPresetWorkDir, setPresetWorkDirError, setPresetWorkDirStatus)}
+                    className="gap-2"
+                  >
+                    <Folder className="w-4 h-4" />
+                    选择
+                  </Button>
+                </div>
+                {presetWorkDirError && (
+                  <p className="text-xs text-red-500">{presetWorkDirError}</p>
+                )}
+                {presetWorkDirStatus === "workspace" && (
+                  <p className="text-xs text-green-600">已识别为工作空间</p>
+                )}
+                {presetWorkDirStatus === "empty" && (
+                  <p className="text-xs text-blue-600">已创建新的工作空间</p>
+                )}
+              </div>
             )}
           </div>
-        </div>
+        )}
 
         <DialogFooter>
           <Button variant="outline" onClick={handleClose} disabled={isLoading}>
             取消
           </Button>
-          <Button onClick={handleConfirm} disabled={isLoading}>
-            {isLoading ? "创建中..." : "创建"}
-          </Button>
+          {mode === "custom" ? (
+            <Button onClick={handleConfirm} disabled={isLoading}>
+              {isLoading ? "创建中..." : "创建"}
+            </Button>
+          ) : (
+            <Button
+              onClick={handlePresetConfirm}
+              disabled={isLoading || !selectedPreset || !presetProjectName.trim() || !presetWorkDir.trim()}
+            >
+              {isLoading ? "创建中..." : "创建"}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

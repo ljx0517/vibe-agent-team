@@ -59,7 +59,7 @@ interface SelectedTeamlead {
 interface ThreeLevelLayoutProps {
   className?: string;
   onAddClick?: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean; gsdEnabled?: boolean }) => void;
-  onPresetAddClick?: (preset: { presetId: string; presetName: string; workDir: string }) => void;
+  onPresetAddClick?: (preset: { presetId: string; presetName: string; projectName: string; workDir: string; variant?: string }) => void;
   projects?: ProjectInfo[];
   members?: Member[];
   isCreatingProject?: boolean;
@@ -350,14 +350,17 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
           </div>
         ) : (
           <div className="space-y-2">
-            {filteredProjects.map((project) => (
+            {filteredProjects.map((project) => {
+              const isPreset = !!project.preset_id;
+              const isSelected = selectedProject?.project_id === project.project_id && !project.initializing;
+              return (
               <motion.div
                 key={project.project_id}
                 whileHover={project.initializing ? {} : { scale: 1.01 }}
                 onClick={() => {
                   if (!project.initializing) {
                     setSelectedProject(project);
-                    setCurrentView('chat'); // reset view on project switch
+                    setCurrentView('chat');
                   }
                 }}
                 className={cn(
@@ -365,23 +368,33 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                   project.initializing
                     ? "cursor-not-allowed opacity-50"
                     : "cursor-pointer hover:bg-white/50",
-                  selectedProject?.project_id === project.project_id && !project.initializing
-                    ? "bg-purple-100/80"
+                  isSelected
+                    ? isPreset ? "bg-amber-100/80" : "bg-purple-100/80"
                     : ""
                 )}
               >
-                {/* 选中高亮背景 */}
-                {selectedProject?.project_id === project.project_id && !project.initializing && (
-                  <div className="absolute inset-0 bg-purple-500/10" />
+                {isSelected && (
+                  <div className={cn("absolute inset-0", isPreset ? "bg-amber-500/10" : "bg-purple-500/10")} />
                 )}
 
                 <div className="flex items-center gap-2 relative">
-                  {/* 项目缩略图 */}
-                  <div className="w-10 h-10 bg-gradient-to-br from-purple-300 to-blue-300 rounded-md flex items-center justify-center text-white text-xs font-medium">
-                    {project.project_name.charAt(0)}
+                  <div className={cn(
+                    "w-10 h-10 rounded-md flex items-center justify-center text-xs font-medium shrink-0",
+                    isPreset
+                      ? "bg-gradient-to-br from-amber-400 to-orange-400 text-white text-base"
+                      : "bg-gradient-to-br from-purple-300 to-blue-300 text-white"
+                  )}>
+                    {isPreset ? "🔍" : project.project_name.charAt(0)}
                   </div>
                   <div className="flex-1 min-w-0">
-                    <div className="font-medium text-sm truncate">{project.project_name}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-sm truncate">{project.project_name}</span>
+                      {isPreset && (
+                        <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-100 text-amber-700 border border-amber-200">
+                          评审
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-gray-400 truncate">{project.workspace_path}</div>
                     {/* 进度条 */}
                     {project.initializing && project.progress && (
@@ -415,7 +428,8 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                   )}
                 </div>
               </motion.div>
-            ))}
+              );
+            })}
           </div>
         )}
       </ScrollArea>
@@ -430,18 +444,22 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
           {/* 项目聊天窗口顶部标题栏 */}
           <div className="h-14 border-b flex items-center justify-between px-4">
             <div className="flex items-center gap-3">
-              {/* 视图切换下拉 */}
-              <div className="relative">
-                <select
-                  value={currentView}
-                  onChange={(e) => setCurrentView(e.target.value as 'chat' | 'board')}
-                  className="appearance-none bg-gray-100 hover:bg-gray-200 text-sm font-medium text-gray-700 rounded-md px-3 py-1.5 pr-7 cursor-pointer border-0 outline-none focus:ring-2 focus:ring-blue-400 transition-colors"
-                >
-                  <option value="chat">💬 聊天</option>
-                  <option value="board">📋 任务看板</option>
-                </select>
-                <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-500 pointer-events-none" />
-              </div>
+              {/* 视图切换下拉（预置项目如评审组只有聊天，不显示切换） */}
+              {selectedProject.preset_id ? (
+                <span className="text-sm font-medium text-gray-700 bg-gray-100 rounded-md px-3 py-1.5">💬 聊天</span>
+              ) : (
+                <div className="relative">
+                  <select
+                    value={currentView}
+                    onChange={(e) => setCurrentView(e.target.value as 'chat' | 'board')}
+                    className="appearance-none bg-gray-100 hover:bg-gray-200 text-sm font-medium text-gray-700 rounded-md px-3 py-1.5 pr-7 cursor-pointer border-0 outline-none focus:ring-2 focus:ring-blue-400 transition-colors"
+                  >
+                    <option value="chat">💬 聊天</option>
+                    <option value="board">📋 任务看板</option>
+                  </select>
+                  <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-500 pointer-events-none" />
+                </div>
+              )}
               <div>
                 <h1 className="text-lg font-semibold">{selectedProject.project_name}</h1>
               </div>
@@ -498,7 +516,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
 
   // 渲染第四栏 - 成员列表
   const renderMemberList = () => (
-    <div className="w-56 bg-green-50/50 flex flex-col border-l">
+    <div className="w-76 bg-green-50/50 flex flex-col border-l">
       {/* 右侧群成员顶部标题 */}
       <div className="h-14 border-b flex items-center justify-between px-4">
         <span className="text-sm font-medium">群成员 · {projectMembers.length}</span>
