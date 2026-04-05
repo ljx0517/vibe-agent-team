@@ -1,6 +1,6 @@
 # 1-create-prd Agent 分析
 
-> 基于 `docs/liteagents-main` 中四套包（claude / ampcode / opencode / droid）的 1-create-prd 定义整理。
+> 基于 `docs/liteagents-main` 中四套包（claude / ampcode / **opencode**（Vibe Agent Team 兼容，目录名仍为 `opencode`） / droid）的 1-create-prd 定义整理。
 
 ## 一、定位与用途
 
@@ -110,10 +110,10 @@ Orchestrator 中的典型序列：
 
 ---
 
-## 八、与 vibe-agent-team / GSD 的对照
+## 八、与 vibe-agent-team / GSDT 的对照
 
-- 本仓库若采用 GSD 流程，**「讨论阶段 / 需求澄清」** 可对应 1-create-prd 的 Phase 1–2（输入 + 两轮提问）。
-- **PRD 产出** 可对应 GSD 的 roadmap 或 phase 的输入文档；保存路径可按项目约定改为例如 `.planning/` 或当前 GSD 目录结构。
-- **「只写 what/why、不写 how」** 与 GSD 的 phase 目标描述、验收标准一致，可复用同一套 PRD 结构（Overview、Goals、Requirements、Non-Goals、Open Questions 等）。
+- 本仓库若采用 GSDT 流程，**「讨论阶段 / 需求澄清」** 可对应 1-create-prd 的 Phase 1–2（输入 + 两轮提问）。
+- **PRD 产出** 可对应 GSDT 的 roadmap 或 phase 的输入文档；保存路径可按项目约定改为例如 `.planning/` 或当前 GSDT 目录结构。
+- **「只写 what/why、不写 how」** 与 GSDT 的 phase 目标描述、验收标准一致，可复用同一套 PRD 结构（Overview、Goals、Requirements、Non-Goals、Open Questions 等）。
 
 若要在 Tauri 端实现类似「创建 PRD」的入口，可参考本 agent 的**阶段划分**与**提问/选项/等待**的交互模式，以及和 2-generate-tasks 的**手递手**约定（PRD 完成后再拆任务）。

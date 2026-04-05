@@ -1,16 +1,16 @@
-# 需求收集 + GSD 集成 TODO
+# 需求收集 + GSDT 集成 TODO
 
 ## 任务列表
 
 | # | 任务 | 状态 | 说明 |
 |---|---|---|---|
-| 1 | 设计需求文档模板 | completed | 定义 PM 产出格式，供 GSD 使用 |
+| 1 | 设计需求文档模板 | completed | 定义 PM 产出格式，供 GSDT 使用 |
 | 2 | 设计数据库表结构 | completed | requirement_states + requirement_reviews |
 | 3 | 实现需求意图检测 | completed | 检测用户"我想创建XX"意图 |
 | 4 | 实现需求状态管理命令 | completed | Tauri 命令 CRUD |
 | 5 | 扩展 PM 需求收集 prompt | completed | PM 自动进入收集模式 |
 | 6 | 实现需求评审广播 | completed | @all 触发各角色评估 |
-| 7 | 实现 GSD 触发器 | completed | finalized 后触发 GSD |
+| 7 | 实现 GSDT 触发器 | completed | finalized 后触发 GSDT |
 | 8 | 编写数据库迁移脚本 | completed | SQL 建表 |
 | 9 | 编写集成测试 | completed | 5 个单元测试通过 |
 
@@ -19,7 +19,7 @@
 1. **第一阶段**：#1 → #2 → #8（设计 + 数据库）
 2. **第二阶段**：#3 → #4（核心逻辑）
 3. **第三阶段**：#5 → #6（PM 交互 + 评审）
-4. **第四阶段**：#7 → #9（集成 GSD + 测试）
+4. **第四阶段**：#7 → #9（集成 GSDT + 测试）
 
 ## 状态流转
 
@@ -33,7 +33,7 @@
       │                                             │
       │                                             ▼
       │                                      ┌───────────┐
-      │                                      │ GSD 规划   │
+      │                                      │ GSDT 规划  │
       │                                      └───────────┘
 ```
 

@@ -343,7 +343,7 @@ android-app:
 | System Agent 自动扫描 | Brownfield，已有代码 | 扫 package.json/go.mod/目录结构，提取关键信息 |
 | 规划过程自动生成 | Greenfield，全新项目 | 规划过程中决定技术选型时同步产出 |
 
-自动扫描不需要 GSD 的 `map-codebase`（产出太细），只需简单扫描依赖文件：
+自动扫描不需要 GSDT 的 `map-codebase`（产出太细），只需简单扫描依赖文件：
 
 ```
 扫 api-server/go.mod       → Go 项目
@@ -390,34 +390,34 @@ android-app:
 子目录的 map-codebase 产出留在子目录内，**不回传主目录**。
 如果主目录需要子项目的技术概况，通过子项目画像获取，而非 codebase 文档。
 
-## 九、与 GSD 的关系
+## 九、与 GSDT 的关系
 
-### 可复用的 GSD 能力
+### 可复用的 GSDT 能力
 - 规划阶段: new-project, discuss-phase, research 能力
 - 模板系统: PROJECT.md, ROADMAP.md 等模板
 - CLI 工具: gsd-tools 的 state 管理
 
-### 不使用的 GSD 能力
-- execute-phase: GSD 假定单 repo，改造成本高
+### 不使用的 GSDT 能力
+- execute-phase: GSDT 假定单 repo，改造成本高
 - map-codebase(主目录): 在主目录执行会扫描所有子项目，范围过大
 
-### 不改造 GSD 源码的理由
-- GSD 的 gsd-tools.cjs 及所有 lib 模块被规划和执行共用，无"纯规划"或"纯执行"模块
+### 不改造 GSDT 源码的理由
+- GSDT 的 gsd-tools.cjs 及所有 lib 模块被规划和执行共用，无"纯规划"或"纯执行"模块
 - quick、verify-work、complete-milestone 等命令同时依赖规划和执行能力
 - 改造后需持续跟进上游更新（当前 v1.25.1），维护成本高
-- 在 GSD 上层建桥接层比改造 GSD 内部工作量小、风险低、灵活性高
+- 在 GSDT 上层建桥接层比改造 GSDT 内部工作量小、风险低、灵活性高
 
 ### 策略
-- 主目录完整安装 GSD，使用其规划能力
+- 主目录完整安装 GSDT，使用其规划能力
 - 执行层用 Vibe Agent Team 自己的 Agent 系统
-- 通过"桥接层"连接 GSD 规划产出和 Agent 执行系统
-- 子 repo 可选安装 GSD 用于 map-codebase 等辅助功能
+- 通过"桥接层"连接 GSDT 规划产出和 Agent 执行系统
+- 子 repo 可选安装 GSDT 用于 map-codebase 等辅助功能
 
 ### 桥接层架构
 
 ```
 ┌─────────────┐
-│   GSD        │ ← 完整安装在主目录，只用规划功能
+│   GSDT       │ ← 完整安装在主目录，只用规划功能
 │   (不改源码)  │ ← 产出: PLAN.md, ROADMAP.md, etc
 └──────┬──────┘
        │ .planning/ 文件
@@ -452,19 +452,19 @@ android-app:
 
 Skill 文件位置：`.cursor/skills/plan-to-tasks-bridge/SKILL.md`
 
-## 十、GSD 多层级嵌套分析结论
+## 十、GSDT 多层级嵌套分析结论
 
 ### 方案对比
 
 | 方案 | 描述 | 结论 |
 |------|------|------|
-| 双层 GSD | 主目录 + 每个子目录都安装 GSD | 可行但有 CWD 混淆风险 |
-| 主目录 GSD + 子 Agent 执行 | 只在主目录装 GSD 规划，子 Agent 在 repo 内执行 | 推荐方案 |
-| 改造 GSD 源码拆分 | 规划部分装主目录，执行部分装子目录 | 不推荐，耦合太深、维护成本高 |
+| 双层 GSDT | 主目录 + 每个子目录都安装 GSDT | 可行但有 CWD 混淆风险 |
+| 主目录 GSDT + 子 Agent 执行 | 只在主目录装 GSDT 规划，子 Agent 在 repo 内执行 | 推荐方案 |
+| 改造 GSDT 源码拆分 | 规划部分装主目录，执行部分装子目录 | 不推荐，耦合太深、维护成本高 |
 | 三层拆分 | L1 产品战略 + L2 任务编排 + L3 执行 | 过于复杂 |
 | **弹性输入 + 全自动流水线 + 桥接层** | **System Agent 自动补全 + 桥接层 + 多 Agent 并行执行** | **最终采纳方案** |
 
-### GSD 核心限制 (基于代码分析)
+### GSDT 核心限制 (基于代码分析)
 - 项目根完全依赖 `process.cwd()`，无向上查找机制
 - 设计假设: 一个项目 = 一个 repo = 一个 `.planning/`
 - `map-codebase` 会扫描 cwd 下全部目录树

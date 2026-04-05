@@ -4,6 +4,370 @@
 
 ### Author: Jaxon
 
+### 调整：PM 角色模板 `pm-base.md`（能力与措辞）
+
+- **背景**：原模板要求使用 `tauri invoke update_requirement_state`，但 PM 运行在 Claude 子进程中，无法调用宿主 Tauri API；且部分「必须」类表述过于僵硬。
+- **行为**：明确「Claude 子进程 vs 宿主应用」边界；需求阶段改为概念流与对话引导，状态由宿主同步；软化任务格式与 `AskUserQuestion` 的表述（有工具则优先，无则编号让用户打字选）；保留项目聊天 Markdown 只读的实用说明。
+- **涉及文件**：`src-tauri/src/commands/templates/role-prompts/pm-base.md`。
+
+### 修复：create-project-team skill 输出「Could not find JSON in skill output」
+
+- **原因**：旧逻辑用 stdout 中**第一个 `{` 到最后一个 `}`** 截取 JSON，易包含多余片段或截断错误；且模型常在 `prompt` 等字段中输出**字符串内未转义的换行**，严格 JSON 无法解析，`serde_json` 拒绝后既无 stdout 结果也无法匹配磁盘上的 `name` 回退。
+- **行为**：按括号深度与引号/反斜杠转义提取**平衡的第一个 JSON 对象**；从每个 `{` 候选依次尝试直至解析成功；对字符串内原始控制字符（U+0000–U+001F）做修复后再解析；` ```json ` 代码块与最终 `parse_team_skill_output` 均走同一套宽松解析。
+- **测试**：`storage` 模块新增未转义换行、杂散 `{`、JSON 后多余 `}` 等用例。
+- **涉及文件**：`src-tauri/src/commands/storage.rs`、`CHANGELOG.md`。
+
+### 行为：未启用 GSDT 的项目中 PM / Team Lead 不再携带 GSDT 流程说明
+
+- **背景**：PM、Team Lead 角色模板曾整文件包含 `/gsdt:*` 等大段 GSDT 说明，与项目 `gsdt_enabled=false` 不一致。
+- **行为**：将模板拆为 `pm-base` + `pm-gsdt`、`teamlead-base` + `teamlead-gsdt`；`pm_role_prompt` / `teamlead_role_prompt` 仅在 `gsdt_enabled` 时拼接 GSDT 附录。新建团队与 `pm-role-prompt.md` 写入随项目开关变化。Teammate 启动与任务子 agent 对 DB 中已存的 PM/Team Lead prompt 调用 `apply_gsdt_policy_to_stored_prompt`：未开 GSDT 时在 `### GSDT …` 处截断并前置简短约束，避免模型建议 GSDT 流程。一次性 `build_system_prompt` 仍默认使用含 GSDT 的完整模板（与独立 agent 运行一致）。
+- **涉及文件**：`src-tauri/src/commands/agents.rs`、`teammate.rs`、`storage.rs`、`templates/create-project-team/SKILL.md`、`templates/role-prompts/pm-base.md`、`pm-gsdt.md`、`teamlead-base.md`、`teamlead-gsdt.md`。
+
+### 文档：角色模板与技能 — 项目聊天选择题须用 `AskUserQuestion`
+
+- **背景**：模型仅用 Markdown `- [ ]` 或文字选项时，前端按只读渲染，用户无法点选提交。
+- **内容**：在 `templates/role-prompts/pm.md`、`teammate.md`、`teamlead.md` 增加「项目聊天」小节，要求向用户收集单选/多选时使用 **`AskUserQuestion`**，并说明 `questions` / `options` / `multiSelect`；`pm.md` 中「未产出需求文档」引导改为优先用工具出题；`templates/agent-team-comms/SKILL.md` 增加对人类用户用 `AskUserQuestion` 的说明；`create-project-team/SKILL.md` 步骤 4 要求生成 PM prompt 时勿删减上述约定。
+- **说明**：已存在的项目成员若 prompt 存于数据库，不会自动更新；新建成员或从模板重建会带上新段落。
+
+### 修复：Teammate / 任务子进程工作目录以数据库为准（`work_dir` / `working_dir`）
+
+- **原因**：`claude` 子进程使用 `.current_dir(project_path)`；若调用方传入的 `project_path` 与库内 **`COALESCE(project_agents.work_dir, projects.working_dir)`** 不一致（例如前端仍传旧的 `workspace_path`），相对路径的 Write/Bash 会落在错误目录。
+- **行为**：`start_teammate_agent_core` 与 `start_task_subagent` 在 spawn 前**始终**用 `get_project_path_for_project_agent` 解析 canonical 路径；与调用方 hint 不一致时打 `info` 日志。
+- **涉及文件**：`src-tauri/src/commands/teammate.rs`。
+
+### 修复：项目聊天中 `system` / `task_started` 显示为原始 JSON
+
+- **原因**：`parseClaudeContent` 将 `type === 'system'` 一律视为无结构化块并返回空数组，`ClaudeContentRenderer` 因而回退到 `fallbackContent`，气泡内展示整条 JSON 字符串。
+- **行为**：对 `subtype` 为 `task_started`、`task_progress`、`task_notification` 的 system 行解析为 Markdown 文本块（标题、任务 ID、类型、摘要、`prompt` 正文等）；`init` 等仍返回空数组，避免无关系统行占位。
+- **测试**：`src/lib/parseClaudeContent.system.test.ts`。
+- **涉及文件**：`src/lib/api.ts`、`CHANGELOG.md`。
+
+### 调试：Teammate（主进程与子任务 subagent）stdout/stderr 与生命周期日志增强
+
+- **spawn**：记录 `cwd`、`claude_bin`、`resume`、`model`、`permission_mode`、工具数量；子任务额外记录 `task_id`、`run_id`。
+- **stdout**：每行 `info` 输出结构化摘要（`type`、`subtype`、`session_id` 缩写、`tool=`、`result` 成本/轮次等）与字节数、行号；`debug` 输出截断后的原始 JSON（默认最多 8192 字符）。
+- **健壮性**：stdout/stderr 按行读取在 **EOF** 与 **IO 错误** 时分别打日志（此前 `Err` 会静默结束）；`session_id` 写入 DB 时记录 `rows_affected` 或 SQL 错误。
+- **收尾**：主进程与子 agent 在 join stdout/stderr 任务后记录 `JoinHandle` 是否异常；进程退出时增加 `exit_code` 与 `proc_info` 快照。
+- **说明**：子任务 `run_id` 以 `task:` 开头时，原有「向 `project_agents` 持久化 session_id」分支不会执行，已用 **`debug!`** 说明该规则，避免误解日志缺失。
+- **涉及文件**：`src-tauri/src/commands/teammate.rs`。
+
+### Feat：项目聊天中 `AskUserQuestion` 可交互选项并回传 tool_result
+
+- **问题**：Teammate 使用 stream-json 时，`AskUserQuestion` 被 permission 拒绝（`permission_denials` / `Answer questions?`），用户无法在聊天里作答。
+- **后端**：启动 Claude 时增加 `--allowedTools AskUserQuestion`（主进程与子任务 subagent 均一致）；新增 `build_tool_result_message`（`process/registry.rs`）与 Tauri 命令 `submit_teammate_tool_result`，向对应 stdin 写入含 `tool_result` 的 stream-json；`session_id` 为主 `project_agent_id` 或子任务 `task:…` run_id。
+- **前端**：`ProjectChatView` 解析助手消息中的 `tool_use`（`AskUserQuestion`），渲染单选/多选 UI，提交 JSON：`{ questions, answers }`（题目键为 `question` 字段原文，多选值为英文逗号拼接的 label）。
+- **涉及文件**：`src-tauri/src/process/registry.rs`、`src-tauri/src/commands/teammate.rs`、`src-tauri/src/main.rs`、`src/lib/api.ts`、`src/components/ProjectChatView.tsx`。
+
+### 文档：Agent SDK `canUseTool` 与 Teammate（CLI 子进程）的对应关系
+
+- 官方「Handle approvals and user input」针对 **Agent SDK** 的进程内 `canUseTool`；本应用使用 **Claude Code CLI + stream-json**，在 `registry.rs`、`teammate.rs`、`AskUserQuestionBlock` 注释中说明：`AskUserQuestion` 的答案格式与 SDK 的 `updated_input: { questions, answers }` 一致，经 stdin `tool_result` 传递；启动参数中 `--allowedTools AskUserQuestion` 置于 `--dangerously-skip-permissions` 之前。
+
+### 修复：`parseClaudeContent` 再次合并 `result.permission_denials` 中的 AskUserQuestion
+
+- **说明**：`type: "result"` 且含 `permission_denials` 时须先合成 `tool_use` 再附 `result` 文本，项目聊天才能显示单选/多选；若仅返回 `parsed.result` 则只会看到 Markdown。
+- **涉及文件**：`src/lib/api.ts`。
+
+### 加固：AskUserQuestion UI 对 `questions` / `options` 容错
+
+- **内容**：`normalizeAskUserQuestions` 要求 `questions` 为数组、`options` 为数组且 `label` 非空，避免缺字段导致运行时异常；提交 payload 仍含完整 `questions` + `answers`。
+- **校验**：已用 `bun` 对 `parseClaudeContent(result+permission_denials)` 与 `assistant.message.content` 含 `tool_use` 做烟测。
+- **涉及文件**：`src/components/ProjectChatView.tsx`、`CHANGELOG.md`。
+
+### 修复：提交 AskUserQuestion 答案后模型仍提示「等待选择」
+
+- **原因**：在 `permission_denials` 场景下，仅向 stdin 发送 `tool_result` 时，CLI 侧往往已结束该工具上下文，模型收不到「用户已作答」的语义。
+- **行为**：`submit_teammate_tool_result` 在成功提交 `tool_result` 后，再发送一条 **普通 user 文本**（`build_ask_user_question_followup_user_text` + `build_user_message`），列出每题选项并附带 JSON，明确要求模型按此继续。
+- **涉及文件**：`src-tauri/src/process/registry.rs`、`src-tauri/src/commands/teammate.rs`。
+
+### 修复：`registry.rs` 误混入 Markdown/说明文字导致无法编译
+
+- **原因**：合并 `build_ask_user_question_followup_user_text` 时误将代码块标记与说明片段写入源文件，Rust 解析失败。
+- **行为**：已删除 `build_claude_message` 之前的非法内容，恢复合法模块结构；`cargo build` 通过。
+
+### 测试：AskUserQuestion 显示与提交
+
+- **前端（Bun）**：`parseClaudeContent.askUserQuestion.test.ts` 覆盖 `type: result` + `permission_denials` 合成 `tool_use`、普通 `message.content` 中的 `AskUserQuestion`、`user` 类型不渲染；`askUserQuestion.test.ts` 覆盖 `normalizeAskUserQuestions` 容错与 `buildAskUserQuestionPayload` 校验/序列化（与聊天提交一致）。脚本：`bun run test:unit`（`bun test src/lib`）。
+- **纯函数抽离**：`normalizeAskUserQuestions` / `buildAskUserQuestionPayload` 移至 `src/lib/askUserQuestion.ts`，`ProjectChatView` 引用同一实现。
+- **Rust**：`registry` 单测补充 `build_tool_result_message` 的 stream-json 形状、`build_ask_user_question_followup_user_text` 含 tool id 与答案列表、非 JSON 回退。
+- **TypeScript**：根 `tsconfig.json` 排除 `src/**/*.test.ts`，避免 `bun:test` 类型未安装时 `tsc` 报错。
+
+### 调试：`execute_project_team_skill` / 团队 JSON 解析增强日志
+
+- **目的**：Claude 非零退出（如 403 配额）时 stdout 里可能仍有可解析 JSON，但缺少 `members` 等，需从日志快速区分「API/CLI 失败」与「解析到哪一步失败」。
+- **内容**：
+  - 非零退出：`[project-team]` 记录 **exit code**、**stderr 长度与预览**、**stdout 长度与预览**（仍会继续尝试解析）。
+  - 成功但 stderr 非空：debug 级别记录 stderr 摘要。
+  - `parse_team_skill_output`：记录 JSON 来自 **stdout** 还是 **`~/.claude/teams` 回退**、**project_id**、**顶层键**；解析失败时打 **json_preview**。
+  - `try_extract_valid_team_json`：记录来自 **markdown fence** 或 **`{`…`}` 切片**、切片被拒原因。
+  - `team_members_from_parsed_json`：缺 `members` 或 **类型不是数组** 时 **error** 打出顶层键与片段。
+  - 后台任务失败时单行 **project_id / project_name / work_dir / error**。
+- **涉及文件**：`src-tauri/src/commands/storage.rs`。
+
+### 修复：创建项目时群成员初始化失败须在前端可见且中止完成流程
+
+- **原因**：此前 Claude/解析失败时或静默回退或仅打日志，用户看不到原因，且仍可能标记初始化完成。
+- **行为**：
+  - `execute_project_team_skill` 在超时、无法启动 Claude、非零退出且无法解析团队 JSON、或解析失败时 **`return Err`**（不再静默用默认成员顶替）。
+  - 后台任务失败时：写入 **`projects.init_error`**、**`initializing = 0`**，发出 **`project-initialization-failed`**（`project_id` + `error`）与 **`project-progress`**（`step: failed`），**不**再执行保存成员后的「完成」逻辑，**不**发 **`project-initialized` / `gsdt-auto-start`**。
+  - 成功完成时：`UPDATE` 清除 **`init_error`**。
+- **数据库**：`projects` 表新增 **`init_error TEXT`**（迁移 `ALTER TABLE`）；**`storage_list_projects`** 返回该字段。
+- **前端**：监听 **`project-initialization-failed`**，**Toast** 提示；**`DbProject` / `ProjectInfo`** 增加 **`init_error`**；侧栏项目卡片展示错误摘要（红框）。
+- **文案**：创建请求立即返回后提示 **「项目已添加，正在后台创建群成员…」**（info），避免与后台失败混淆。
+- **解析**：成员 JSON 仍支持 **`roleType`** 与 **`role_type`**。
+- **涉及文件**：`src-tauri/src/commands/storage.rs`、`src-tauri/src/commands/agents.rs`、`src/App.tsx`、`src/components/ProjectChatView.tsx`、`src/components/ThreeLevelLayout.tsx`。
+
+### GSDT：简化阶段横幅（工作流 + CLI Transport）
+
+- **工作流**：`gsdt/workflows/*.md` 中三行长横线横幅统一为单行 **`── GSDT ► … ──`**；`health.md`、`profile-user.md` 等非 `►` 文案已对齐；`manager.md` 中仪表盘代码块底部多余分隔线已移除。
+- **规范文档**：`gsdt/references/ui-brand.md`、`docs/zh-CN/references/ui-brand.md` 示例与上述一致。
+- **SDK**：`sdk/src/cli-transport.ts` 中 **PhaseStart**、**MilestoneStart**、**MilestoneComplete** 输出改为同一风格的短横线单行；`cli-transport.test.ts` 已更新。
+
+### 调试：创建项目时 `execute_project_team_skill` 可选分阶段耗时日志
+
+- **开关**：设置环境变量 **`VIBE_PROJECT_SKILL_TIMING=1`**（或 **`true`** / **`TRUE`**）后，在日志中输出 **`[project-skill-timing]`** 行，便于对比各阶段耗时（写入 Skill、`find_claude`、**Claude 子进程**、解析与后处理、GSDT 安装、`total_ms`）。Claude 阶段含 **`timed_out`** 布尔值（与 120s 超时一致）。
+- **默认**：未设置该变量时不增加上述日志。
+- **涉及文件**：`src-tauri/src/commands/storage.rs`。
+
+### 开发：TAURI_DEV=1 时从仓库根目录 `llm-providers.dev.json` 导入 Provider 到 SQLite
+
+- **行为**：当环境变量 **`TAURI_DEV=1`**（或 `true`）且存在 **`llm-providers.dev.json`** 时，启动时将该 JSON 中的条目 **upsert** 到 **`providers`** 表（与界面保存逻辑一致）。文件可加入 **`.gitignore`**，密钥不进入 Git。
+- **路径**：默认 **`{repo}/llm-providers.dev.json`**（相对 `src-tauri` 的上一级即仓库根）；可通过 **`VIBE_DEV_PROVIDERS_JSON`** 指向任意绝对路径。
+- **去重**：同一进程内若多次初始化数据库，仅执行一次导入，避免重复日志与写入。
+- **示例**：仓库内提交 **`llm-providers.dev.example.json`** 供复制改名使用。
+- **涉及文件**：`src-tauri/src/commands/providers.rs`、`src-tauri/src/commands/agents.rs`、`.gitignore`、`llm-providers.dev.example.json`、`src/components/ProviderConfigPage.tsx`。
+
+### GSDT：规划产物默认目录改为项目根下 `.gsdt-planning/`（避免写入 `.claude/` 触发 IDE 权限确认）
+
+- **默认路径**：CLI/SDK 与 `resolvePlanningDirName` 默认使用项目 **`working_dir/.gsdt-planning/`**，不再默认放在 **`.claude/.gsdt-planning/`**（减少 Cursor 等对 `.claude` 写入的权限弹窗）。
+- **兼容**：若仅存在旧目录 **`.claude/.gsdt-planning/`**，仍会自动识别并继续使用其中数据；若同时存在两者，优先 **`.gsdt-planning/`**。
+- **其它**：修正 `buildNewProjectConfig` 中 API Key 与 `defaults.json` 的路径为 **`~/.gsd/`**（与 `init` 及测试一致）；同步更新 GSDT 子树内工作流/文档/测试中的路径描述。
+- **范围**：`third/cli-tools/get-shit-done-team/gsdt/bin/lib/core.cjs`、`init.cjs`、`config.cjs` 等；`sdk/src/path-config.ts`；全量测试与 Markdown 引用已对齐。
+
+### 命名：GSDT 安装器将 OpenCode 运行时更名为 Vibe Agent Team（`vibeAgentTeam`）
+
+- **运行时标识**：`opencode` → **`vibeAgentTeam`**（常量 `RUNTIME_VIBE_AGENT_TEAM`）；布尔分支 **`isOpencode` → `isVibeAgentTeam`**；配置解析 **`resolveOpencodeConfigPath` → `resolveVibeAgentTeamConfigPath`**，全局目录 **`getOpencodeGlobalDir` → `getVibeAgentTeamGlobalDir`**，权限 **`configureOpencodePermissions` → `configureVibeAgentTeamPermissions`**。
+- **CLI**：新增 **`--vibe-agent-team`**，保留 **`--opencode`** 作为别名；交互菜单与 banner 文案改为 **Vibe Agent Team**（磁盘路径仍为 `~/.config/opencode`、`.opencode`，与 OpenCode 兼容）。
+- **涉及文件**：`third/cli-tools/get-shit-done-team/bin/install.js`；测试 `tests/copilot-install.test.cjs`、`tests/multi-runtime-select.test.cjs`、`tests/antigravity-install.test.cjs`。
+
+### 命名（续）：前端 matter / 工具映射 API 同步为 Vibe Agent Team
+
+- **`convertClaudeToOpencodeFrontmatter` → `convertClaudeToVibeAgentTeamFrontmatter`**；**`claudeToOpencodeTools` → `claudeToVibeAgentTeamTools`**；**`convertToolName`（Vibe 路径专用）→ `convertVibeAgentTeamToolName`**；`module.exports`（`GSD_TEST_MODE`）与 **`tests/runtime-converters.test.cjs`** 已对齐。
+
+### 文案：`install.js` / hook 注释统一为「Vibe Agent Team」表述
+
+- 注释与 `--help` / 交互菜单中减少「OpenCode-compatible」等第三方品牌用语；**磁盘路径**（`~/.config/opencode`、`opencode.json` 等）保持不变。
+- **`hooks/gsdt-check-update.js`** 顶部说明已同步。
+
+### 文案（续）：GSDT 上游文档与多语言 README 将用户向「OpenCode」表述统一为 Vibe Agent Team
+
+- **范围**：`third/cli-tools/get-shit-done-team` 下 **`README.md`**、**`README.zh-CN.md`** / **`README.pt-BR.md`** / **`README.ko-KR.md`** / **`README.ja-JP.md`**，**`docs/`**（含 **`ARCHITECTURE.md`**、**`USER-GUIDE.md`**、**`CONFIGURATION.md`**、**`FEATURES.md`**、**`COMMANDS.md`** 及 **ko-KR / ja-JP / zh-CN** 子目录对应文件）、**`.github/pull_request_template.md`**、**`package.json` 的 description**。
+- **约定**：产品名用 **Vibe Agent Team**；**`--opencode`**、**`~/.config/opencode`**、**`opencode.json`** 等路径与 CLI 别名保留；社区仓库 **gsdt-opencode** 在表格中注明历史仓库名。
+- **测试**：**`tests/init.test.cjs`** 中 map-codebase 断言改为确保 **「无 Task 工具」场景下列表不含 Vibe Agent Team**（与 #1316 一致）。
+
+### 文案（全库收口）：主仓库 docs、GSDT 历史 CHANGELOG、Issue 模板与摘录 `命令.txt`
+
+- **主仓库 `docs/`**：**`gsdt-from-idea-to-feature.md`** FAQ 运行时列表；**`liteagents-main-directory-analysis.md`**、**`1-create-prd-analysis.md`** 在保留 liteagents **`packages/opencode/`** 目录名的前提下，标明与 **Vibe Agent Team** 的对应关系。
+- **GSDT 子树**：**`third/cli-tools/get-shit-done-team/CHANGELOG.md`** 中用户可读历史条目已将 **OpenCode** 改为 **Vibe Agent Team**（或 **opencode 兼容**表述）；**`.github/ISSUE_TEMPLATE/bug_report.yml`**、**`feature_request.yml`**；**`命令.txt`** 摘录两处。
+
+---
+
+### 变更：GSDT 安装脚本屏蔽 SessionStart 升级检查钩子，并修复无 `hooks/dist` 时钩子未复制
+
+- **现象**：`settings.json` 注册了 `node .claude/hooks/gsdt-check-update.js`，但安装器只从 `hooks/dist` 复制钩子；开发/打包树中常无 `dist`，导致 `.claude/hooks/` 为空，Claude 会话启动报 `Cannot find module ... gsdt-check-update.js`。
+- **处理**：① 安装时若不存在 `hooks/dist` 则回退从 `hooks/` 复制 bundled 钩子；② 不再向 Claude `settings.json` 与 Codex `config.toml` 注册 SessionStart 的 `gsdt-check-update`；③ `cleanupOrphanedHooks` 会移除已写入的 `gsdt-check-update` 相关条目，便于下次安装清理。
+- **涉及文件**：`third/cli-tools/get-shit-done-team/bin/install.js`；测试 `tests/codex-config.test.cjs`、`tests/core.test.cjs`。
+
+---
+
+### 修复：GSDT 自动安装优先使用本地 `install.js`，避免误走 `npx gsdt@latest` 404
+
+- **原因**：`tauri dev` 下 `BaseDirectory::Resource` 往往解析不到已打包的 `gsdt/bin/install.js`，逻辑直接回退 `npx gsdt@latest`；若 npm 上无该包或网络/registry 异常，会出现 `E404`。
+- **行为**：按顺序尝试 **Resource 内 `install.js`** → 环境变量 **`VIBE_GSDT_INSTALL_JS`** → **debug 构建** 下仓库内 **`third/cli-tools/get-shit-done-team/bin/install.js`**；全部失败后再 `npx`。
+- **涉及文件**：`src-tauri/src/commands/storage.rs`
+
+---
+
+### 修复：`storage_set_project_gsdt_enabled` 调用参数名与 Tauri 不一致
+
+- **原因**：`invoke` 需与 Rust 命令参数的 **camelCase** 序列化一致（`projectId`、`gsdtEnabled`）；此前误传 `project_id` / `gsdt_enabled`，导致桌面端报 `missing required key projectId`，Web 端再走未知命令回退失败。
+- **修改**：`api.ts` 中 `setProjectGsdtEnabled` 传入 `projectId`、`gsdtEnabled`。
+
+**涉及文件**：`src/lib/api.ts`
+
+---
+
+### create-project-team：stdout 无 JSON 时从 `~/.claude/teams` 回退解析
+
+- **原因**：Claude 有时只输出「团队创建成功」等 Markdown 表格，未在 stdout 打印 config JSON，导致 `Could not find JSON in skill output` 且 `Saved 0/0 team members`。
+- **后端**：`parse_team_skill_output` 在无法从 stdout 提取合法 JSON 时，按项目名匹配 **`~/.claude/teams/*/config.json`** 的 `name` 字段（取最新修改时间）；支持从 **Markdown \`\`\`json** 代码块提取 JSON；`configPath` 来自成功解析的同一份 JSON，供替换预置 Team Lead/PM 时写回文件。
+- **模板**：`templates/create-project-team/SKILL.md` 输出格式一节加强为必须向 stdout 输出可解析 JSON（或代码块），并说明与桌面端注册的关系。
+
+**涉及文件**：`src-tauri/src/commands/storage.rs`、`src-tauri/src/commands/templates/create-project-team/SKILL.md`
+
+---
+
+### 命名：`gsd_enabled` → `gsdt_enabled`（库表、API、前端）
+
+- **数据库**：`projects` 列由 `gsd_enabled` 迁移为 **`gsdt_enabled`**（启动时 `RENAME COLUMN`，失败则 `ADD COLUMN`）。
+- **Rust / TS**：`CreateProjectInput`、`ProjectWithWorkspace`、预置 JSON、`storage_set_project_gsdt_enabled`、`gsdt_auto_start` 等与 GSDT 相关的字段/命令名统一为 **`gsdt_*`**。
+- **前端**：`gsdtEnabled` / `gsdtAutoStart` / `setProjectGsdtEnabled` / `ProjectInfo.gsdt_enabled`。
+
+---
+
+### 自定义项目 GSDT：默认不自动立项 + `gsdt_auto_start`
+
+- **原因**：`CreateProjectDialog` 曾写死 `gsdtEnabled: true`，项目初始化一结束就发 `gsdt-auto-start`，用户在聊天里尚未输入也会触发 `/gsdt:new-project --auto`。
+- **行为**：自定义项目默认 **不** 勾选「启用 GSDT」；若启用，可再选「创建完成后自动启动 GSDT 立项」才会在初始化完成后发出 `gsdt-auto-start`。
+- **后端**：`CreateProjectInput` 新增可选字段 `gsdt_auto_start`；仅当 `gsdt_enabled && gsdt_auto_start` 时 `emit("gsdt-auto-start")`。
+- **提示**：`role-prompts/pm.md` 与 `message_middleware` 中补充 **GSDT（`gsdt:*`）与旧版 GSD（`gsd:*`）** 的区分，引导使用 SlashCommand **`/gsdt:new-project`**，避免模型仅因全局插件列表里有 `gsd:new-project` 而误用旧 Skill。
+
+**涉及文件**：`src/components/CreateProjectDialog.tsx`、`src/components/ThreeLevelLayout.tsx`、`src/App.tsx`、`src-tauri/src/commands/storage.rs`、`src-tauri/src/commands/message_middleware.rs`、`src-tauri/src/commands/templates/role-prompts/pm.md`
+
+---
+
+### GSDT：`gsdt_enabled == false` 时不调用任何 GSDT 安装/CLI
+
+- **行为**：`execute_project_team_skill` 中仅在 **`gsdt_enabled`** 为 true 时调用 `install_gsdt_in_workspace`（`current_dir` = 用户所选 `work_dir`）；为 false 时不执行 `npx gsdt`、bundled `install.js` 或其它 GSDT 相关命令。
+- **前端**：创建对话框文案与上述一致（未勾选则不安装、不跑 GSDT）。
+- **可观测性**：启用安装时仍记录 `GSDT install: target cwd = ...` 便于核对目录。
+
+**涉及文件**：`src-tauri/src/commands/storage.rs`、`src/components/CreateProjectDialog.tsx`
+
+---
+
+### 项目创建后可开关 GSDT（`storage_set_project_gsdt_enabled`）
+
+- **需求**：新建项目时可不启用 GSDT；初始化完成后仍可在项目顶栏打开/关闭 GSDT。
+- **后端**：新增命令 **`storage_set_project_gsdt_enabled`**，更新 `projects.gsdt_enabled`；开启时在后台对 **`working_dir`** 调用 `install_gsdt_in_workspace`，并发出 **`gsdt-install-result`**（含 `success` / `detail`）。
+- **列表**：`storage_list_projects` / `ProjectWithWorkspace` 增加 **`gsdt_enabled`** 字段。
+- **前端**：主界面项目标题旁 **GSDT** 开关（预置模板项目不显示）；`App` 通过 **`onProjectPatch`** 同步 `dbProjects`。
+
+**涉及文件**：`src-tauri/src/commands/storage.rs`、`src-tauri/src/main.rs`、`src/lib/api.ts`、`src/App.tsx`、`src/components/ThreeLevelLayout.tsx`、`src/components/ProjectChatView.tsx`（`ProjectInfo`）
+
+---
+
+### Provider 配置页（结构化表单 + `providers` 表）
+
+- 左侧一级菜单 **Provider**：表单字段与运行时环境变量对应关系为  
+  **BASE_URL** → `ANTHROPIC_BASE_URL`，**AUTH_TOKEN** → `ANTHROPIC_AUTH_TOKEN`，**MODEL** → `ANTHROPIC_MODEL`（必填）；  
+  **SMALL_FAST_MODEL** / **DEFAULT_HAIKU_MODEL** / **DEFAULT_SONNET_MODEL** / **DEFAULT_OPUS_MODEL** → 对应 `ANTHROPIC_*`（可选，空则使用 MODEL）。
+- 新建 SQLite 表 **`providers`**（`id`, `name`, `config_json`, `created_at`, `updated_at`），所有表单字段序列化进 **`config_json`**；Tauri 命令 `list_providers` / `upsert_provider` / `delete_provider`。
+- 前端 `api.listProviders` / `upsertProvider` / `deleteProvider`；`src/lib/llmProviderConfig.ts` 提供 `resolveAnthropicEnv`（可选字段回退到 MODEL），供后续启动子进程时使用。
+- 数据库重置时会 `DROP` **`providers`** 表；页面布局仍与 MCP / Settings / Members 一致。
+- **涉及文件**：`src-tauri/src/commands/agents.rs`（建表）、`src-tauri/src/commands/providers.rs`、`src-tauri/src/main.rs`、`src-tauri/src/commands/mod.rs`、`src-tauri/src/commands/storage.rs`、`src/lib/api.ts`、`src/lib/llmProviderConfig.ts`、`src/components/ProviderConfigPage.tsx`、`src/components/ThreeLevelLayout.tsx`
+
+---
+
+### GSDT 项目初始化安装路径调整
+
+创建普通项目且启用 GSDT 时，自动安装不再仅依赖 `npx get-shit-done-cc@latest`：
+
+- **优先**：使用 Tauri 资源中的 `gsdt/bin/install.js`（与 `tauri.conf.json` 打包的 `third/cli-tools/get-shit-done-team/bin/*` 一致），在工作目录执行 `node <bundled>/install.js --claude --local`。
+- **回退**：bundled 不存在、或 `node` 执行失败、或脚本非零退出时，执行 `npx gsdt@latest --claude --local`。
+- 前端进度提示文案同步为上述两种方式；失败仍不阻塞项目创建。
+
+**涉及文件**：`src-tauri/src/commands/storage.rs`
+
+---
+
+### 🧩 接口层命名统一为 GSDT
+
+进一步完成前后端接口层改名，去掉 `gsd_*` 命令/类型暴露，统一为 `gsdt_*`。
+
+**后端（Tauri commands）**
+- `list_gsd_plans` → `list_gsdt_plans`
+- `gsd_execute_phase` → `gsdt_execute_phase`
+- `get_unfinished_gsd_sessions` → `get_unfinished_gsdt_sessions`
+- `clear_gsd_session` → `clear_gsdt_session`
+- 同步更新 `src-tauri/src/main.rs` 的 import 与 `generate_handler!` 注册
+- 后端模块入口统一为 `commands::gsdt`
+- 模块文件物理迁移：`src-tauri/src/commands/gsd.rs` → `src-tauri/src/commands/gsdt.rs`，并移除 `#[path = "gsd.rs"]` 过渡声明
+- `task_scheduler.rs` 调度调用更新为 `crate::commands::gsdt::try_assign_one_gsdt_plan`
+
+**后端（Rust 类型与函数符号）**
+- `GsdPlanInfo` → `GsdtPlanInfo`
+- `GsdPlanWithAssignment` → `GsdtPlanWithAssignment`
+- `GsdExecutePhaseResult` → `GsdtExecutePhaseResult`
+- `UnfinishedGsdSession` → `UnfinishedGsdtSession`
+- `build_gsd_plan_task_message` → `build_gsdt_plan_task_message`
+- `try_assign_one_gsd_plan` → `try_assign_one_gsdt_plan`
+
+**前端（API / TypeScript）**
+- 类型统一：`Gsd*` / `UnfinishedGsdSession` → `Gsdt*` / `UnfinishedGsdtSession`
+- API 方法统一：只保留 `listGsdtPlans`、`gsdtExecutePhase`、`getUnfinishedGsdtSessions`、`clearGsdtSession`
+- 同步更新调用处：`TaskBoard.tsx`、`GsdSessionResumeDialog.tsx`
+- 组件符号名统一：`GsdSessionResumeDialog`/`useGsdSessionResume` → `GsdtSessionResumeDialog`/`useGsdtSessionResume`
+- `TaskBoard.tsx` 内部标识统一：`kind: 'gsdt'`、`GsdtPlanCard`、`gsdtPlans`
+- 清理 `TaskBoard.tsx` 中未使用的 `getBoardItemWave`，避免 TS unused 诊断
+- 文件名统一：`src/components/GsdSessionResumeDialog.tsx` → `src/components/GsdtSessionResumeDialog.tsx`
+
+**文档同步**
+- `docs/gsdt-frontend-usage.md` 中类型名与示例全部更新为 `Gsdt*`
+
+**打包配置修复（tauri resources）**
+- 修复 `src-tauri/tauri.conf.json` 中失效资源路径：
+  - 删除不存在的 `get-shit-done/*` 旧路径
+  - 改为实际存在的 `gsdt/bin|references|templates|workflows`
+  - `hooks/dist/*` 改为 `hooks/**/*`，并补充 `gsdt/hooks/**/*`
+- 目的：消除构建期 glob path not found 错误
+
+---
+
+### 🚫 移除旧客户端兼容分支（仅保留 GSDT）
+
+按最新约束移除了 `gsd` 兼容通道与旧命令兜底，项目进入 `gsdt` 单轨模式。
+
+**本次改动：**
+- 事件单轨：移除旧事件通道 `gsd-auto-start` 与 `gsd-assignment:*` 的发送/监听，仅保留 `gsdt-auto-start` 与 `gsdt-assignment:*`
+- 命令识别单轨：`message_middleware` 仅识别 `/gsdt:new-project` 与 `gsdt` 自然语言关键词，不再兼容 `/gsd:*` 与旧关键词
+- 前后端同步收口：
+  - `src/App.tsx` 删除旧 `gsd-auto-start` 监听
+  - `src/components/TaskBoard.tsx` 删除旧 `gsd-assignment` 监听
+  - `src-tauri/src/commands/storage.rs`、`gsd.rs`、`teammate.rs` 删除旧事件发射
+  - `src-tauri/src/commands/message_middleware.rs` 删除旧命令兼容判断
+
+---
+
+### 🔧 继续推进 GSDT 命名迁移（代码侧）
+
+在已完成文档与资源路径迁移的基础上，继续将代码中的用户可见命名统一到 GSDT，并保留旧通道兼容。
+
+**本次改动：**
+- `src-tauri/src/commands/message_middleware.rs`：用户引导命令统一为 `/gsdt:*`，并保留 `/gsd:*` 兼容识别（自然语言与显式命令都支持）
+- `src-tauri/src/commands/storage.rs`：项目初始化事件新增 `gsdt-auto-start`，并同时继续发 `gsd-auto-start` 兼容旧前端监听；安装提示文案统一为 GSDT
+- `src-tauri/src/commands/gsd.rs` 与 `src-tauri/src/commands/teammate.rs`：状态事件新增 `gsdt-assignment:{project_id}`，并保留 `gsd-assignment:{project_id}` 兼容通道
+- `src/lib/api.ts`：新增别名 API `listGsdtPlans`、`gsdtExecutePhase`、`getUnfinishedGsdtSessions`、`clearGsdtSession`，旧 API 继续可用
+- 前端同步：
+  - `src/App.tsx` 同时监听 `gsdt-auto-start` 与 `gsd-auto-start`
+  - `src/components/TaskBoard.tsx` 同时监听 `gsdt-assignment` 与 `gsd-assignment`
+  - `src/components/ProjectChatView.tsx` 与 `src/components/GsdSessionResumeDialog.tsx` 用户文案统一为 GSDT
+- 相关模板与提示词统一：`role-prompts/pm.md`、`role-prompts/teamlead.md`、`message-humanizer/SKILL.md`、`plan-to-tasks-bridge/SKILL.md`
+- 其余遗留文档统一：`docs/review-analysis-group-design.md`、`docs/multi-agent-auto-pipeline-design.md`、`docs/todo-requirement-gsd.md`、`docs/1-create-prd-analysis.md`、`docs/liteagents-main-directory-analysis.md`
+
+---
+
+### 🔁 GSD → GSDT 命名与路径同步
+
+根据项目现状完成两类同步：`docs/get-shit-done-team` 已迁移为 `third/cli-tools/get-shit-done-team`，文档中的 GSD 命名与命令统一为 GSDT（`/gsdt:*`）。
+
+**本次改动：**
+- `src-tauri/tauri.conf.json`：资源来源路径从 `../docs/get-shit-done-team/...` 更新到 `../third/cli-tools/get-shit-done-team/...`，资源目标目录从 `gsd/...` 统一为 `gsdt/...`
+- 文档同步更新：`docs/gsdt-from-idea-to-feature.md`、`docs/gsdt-frontend-usage.md`、`docs/gsdt-integration-suggestions.md`、`docs/gsdt-execute-phase-with-teammates.md`、`docs/gsdt-board-wave-design.md`、`docs/gsdt-tasks-table-interop-analysis.md`
+- `CHANGELOG.md` 历史条目中的旧路径引用同步改为 `third/cli-tools/get-shit-done-team`
+
+---
+
+### ♻️ 标注 Oneshot 老链路为已废弃（保留回退）
+
+在 `src-tauri/src/commands/message_middleware.rs` 中补充了明确注释：oneshot 老链路暂不删除，但已标记为 **DEPRECATED / legacy fallback**，当前默认采用常驻进程（resident process + stdin）方式。
+
+**本次仅做注释语义收口，不改动运行逻辑**：
+- `handle_preset_broadcast` 注释改为常驻进程主路径
+- `spawn_preset_agent_oneshot`、`trigger_preset_synthesis`、`trigger_cross_challenge`、`dispatch_cross_debate`、`trigger_final_report`、`run_context_distillation` 统一补充已废弃说明
+- synthesis 后的旧分支触发注释标注为“oneshot 时代遗留分支”
+
+---
+
 ### 📝 分析组角色 Prompt：常驻进程模式指引
 
 在 `src-tauri/src/commands/templates/analyser-role-prompts/` 下 23 个角色模板末尾追加「### 常驻进程模式」段落：组长角色（`review-lead`、`market-review-lead`、`startup-review-lead`）使用协调者版文案，其余成员角色使用含「组长和其他角色」与 subagent prompt 传共识说明的成员版文案。
@@ -711,7 +1075,7 @@ Preset agent 的 thinking（思考过程）现在会实时显示在项目聊天�
 将 GSD 流程从「用户手动勾选 + 手动执行命令」升级为「默认启用 + 自动触发」模式。
 
 **前端变更：**
-- 移除项目创建对话框中的「启用 GSD 流程」和「启用 BMAD 流程」开关，GSD 默认启用，BMAD 默认关闭
+- 移除项目创建对话框中的「启用 GSD 流程」开关，GSD 默认启用
 - 「项目描述」字段升级为「项目 Idea」，提示语引导用户输入任意粒度的想法
 - 新增 `gsd-auto-start` 事件监听，项目创建完成后自动发送 GSD 初始化消息
 - `CreateProjectDialog.tsx`：移除 `gsdEnabled` state，`gsdEnabled` 硬编码为 `true`
@@ -800,7 +1164,7 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 
 ### 📄 GSD 文档同步更新至 v1.25.1
 
-- **路径统一**：所有文档中 `docs/get-shit-done-main` 引用更新为 `docs/get-shit-done-team`（旧目录已删除，新目录为 GSD v1.25.1 完整克隆）。
+- **路径统一**：所有文档中 `docs/get-shit-done-main` 引用更新为 `third/cli-tools/get-shit-done-team`（旧目录已删除，新目录为 GSDT v1.25.1 完整克隆）。
 - **docs/gsd-integration-suggestions.md**：新增「§〇 GSD 当前版本与新增能力」章节，覆盖 v1.23-v1.25 新命令（autonomous/do/note/profile-user/ui-phase/ui-review/stats）、新 Agent（ui-researcher/ui-checker/ui-auditor/user-profiler）、Antigravity 运行时、Node repair、canonical_refs、UI Design Contract Gate 等特性。
 - **docs/gsd-from-idea-to-feature.md**：新增「快捷方式」章节（quick/do/autonomous），补充 UI 工作流（ui-phase/ui-review）到流程图，新增 FAQ（UI 阶段、小改动、笔记、运行时支持），新增「§六 GSD 版本说明」。
 - **docs/gsd-frontend-usage.md**：新增「§5 GSD v1.25+ 新增能力」前端集成建议表（autonomous/quick/stats/ui-phase/ui-review/profile-user/note/node repair）。
@@ -814,7 +1178,7 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 
 - **位置**: `.cursor/skills/message-humanizer/SKILL.md`
 - **作用**: 将 GSD 流程中的技术性/系统性消息转换为自然的用户友好语言。
-- **分析基础**: 基于 `docs/get-shit-done-team` 全量 GSD 代码分析（v1.25.1），覆盖 Stage Banners（~25条）、Agent Spawning（~10条）、Checkpoint 提示（~8条）、进度状态（~15条）、CLI 错误（~80条）、健康检查（~15条）、Context 警告等全部消息类型。
+- **分析基础**: 基于 `third/cli-tools/get-shit-done-team` 全量 GSDT 代码分析（v1.25.1），覆盖 Stage Banners（~25条）、Agent Spawning（~10条）、Checkpoint 提示（~8条）、进度状态（~15条）、CLI 错误（~80条）、健康检查（~15条）、Context 警告等全部消息类型。
 - **内容**: 8 大转换规则表（Stage Banners / Agent Spawning / Checkpoint / 进度状态 / Context 警告 / 错误消息 / 通用术语 / 应移除内容）+ 3 个完整转换示例。
 
 ### 🔧 项目初始化自动安装 message-humanizer skill
@@ -875,7 +1239,7 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
   - 新增 `list_project_teammates(conn, project_id)`：查询该项目下所有 `role_type = 'teammate'` 的 (agent_id, project_agent_id)。
   - `send_message` 在无 @ 时先取 teammate 列表；若列表非空则走**广播**分支：对每个 teammate 发送带「群聊讨论」前缀的提示（请从角色出发给出建议、其他成员也会参与），保存一条用户消息，`target_name` 为「全体成员」。
   - 不设固定延迟自动综合：讨论可多轮进行，由用户根据需要再 @ Team Lead 等请求综合建议。
-  - 若项目下没有 teammate，则保持原逻辑：按 BMAD/GSD 是否未完成路由到 PM 或 Team Lead。
+  - 若项目下没有 teammate，则保持原逻辑：按 GSD 等流程完成状态路由到 PM 或 Team Lead。
 
 ### ✨ 群聊讨论中 agent 回复自动转发给其他成员（未运行则自动 start）
 
@@ -1022,8 +1386,8 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 - **需求**：在项目聊天窗口里通过自然语言或一键入口触发「执行 /gsd:new-project」的引导，而不必记住命令。
 - **实现**：
   - **后端 message_middleware**：新增 `is_gsd_incomplete(project_path)`（.planning 存在但缺 PROJECT.md 或 ROADMAP.md）；新增 `wants_gsd_new_project(content)`，识别显式 `/gsd:new-project` 或自然语言（如「新建项目」「初始化新项目」「gsd 流程」「想用 gsd 立项」等）。当项目 `gsd_enabled` 且（GSD 未完成或用户表达想跑 new-project）时，向发往 PM/Team Lead 的消息注入系统提示：建议用户在 Cursor 的 Composer/Chat 中执行 `/gsd:new-project`。
-  - **路由**：无 @ 时，若 GSD 未完成（与 BMAD 对称）优先路由到 PM，由 PM 给出 /gsd:new-project 建议。`message.rs` 的 `send_message` 与 `message_middleware` 均读取 `gsd_enabled` 并据此做 PM 路由与提示注入。
-  - **前端 ProjectChatView**：在「BMAD 引导」旁新增「GSD 引导」按钮（Sparkles 图标、琥珀色），点击发送「请按 GSD 流程帮我初始化新项目，下一步该执行什么命令？」，走上述路由与提示，PM/Team Lead 会回复建议执行 `/gsd:new-project`。
+  - **路由**：无 @ 时，若 GSD 未完成则优先路由到 PM，由 PM 给出 /gsd:new-project 建议。`message.rs` 的 `send_message` 与 `message_middleware` 均读取 `gsd_enabled` 并据此做 PM 路由与提示注入。
+  - **前端 ProjectChatView**：新增「GSD 引导」按钮（Sparkles 图标、琥珀色），点击发送「请按 GSD 流程帮我初始化新项目，下一步该执行什么命令？」，走上述路由与提示，PM/Team Lead 会回复建议执行 `/gsd:new-project`。
   - **Skill 实现（更易维护）**：新增 **gsd-next-step-guide** skill 模板（`templates/gsd-next-step-guide/SKILL.md`），创建项目且勾选「启用 GSD 流程」时自动安装到 `项目/.claude/skills/gsd-next-step-guide/`。中间件注入的提示改为「请参考并遵循已安装的 skill gsd-next-step-guide 回复」，PM/Team Lead 按 skill 内说明统一给出「在 Cursor 中执行 /gsd:new-project 或其它合适的下一步命令」的引导；话术与示例集中在 skill 文件中，后续只需改 skill 即可，无需改 Rust。
 - **使用方式**：① 点击「GSD 引导」；② 或输入「我想新建项目」「帮我初始化 GSD」「/gsd:new-project」等，系统会引导到 PM 并给出在 Cursor 中执行该命令的说明。
 
@@ -1050,8 +1414,8 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 
 ### ✨ 创建项目时可勾选「启用 GSD 流程」并自动安装 GSD
 
-- **后端**：`projects` 表新增 `gsd_enabled` 字段（与 `bmad_enabled` 并列）；`CreateProjectInput` 增加 `gsd_enabled: Option<bool>`，默认 `false`。创建项目后台任务中，在 BMAD 安装步骤之后若 `gsd_enabled == true`，在 workspace 下执行 `npx get-shit-done-cc@latest --claude --local` 自动安装 GSD；安装失败不阻塞项目创建，仅打日志并向前端 progress 提示可稍后手动安装。
-- **前端**：创建项目弹窗中与「启用 BMAD 流程」并列增加「启用 GSD 流程」勾选项；进度条增加 `installing_gsd` 步骤展示。
+- **后端**：`projects` 表新增 `gsd_enabled` 字段；`CreateProjectInput` 增加 `gsd_enabled: Option<bool>`，默认 `false`。创建项目后台任务中若 `gsd_enabled == true`，在 workspace 下执行 `npx get-shit-done-cc@latest --claude --local` 自动安装 GSD；安装失败不阻塞项目创建，仅打日志并向前端 progress 提示可稍后手动安装。
+- **前端**：创建项目弹窗增加「启用 GSD 流程」勾选项；进度条增加 `installing_gsd` 步骤展示。
 
 ### ✨ GSD 集成实现（任务源为 GSD 文件 + 最小运行时分配表）
 
@@ -1073,17 +1437,17 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 
 ### 📋 从模糊主意到完整功能：GSD 安装与使用指引
 
-- **文档**：新增 `docs/gsd-from-idea-to-feature.md`，面向「只有一个模糊主意、想用 GSD 引导成完整功能」的场景：安装 GSD（npx 或本仓库 docs/get-shit-done-team）、用 Claude 的注意事项、从 `/gsd:new-project` 到 discuss/plan/execute/verify 的完整流程与常见问题。已更新补充 v1.25.1 新特性（quick/autonomous/do/ui-phase/ui-review/stats/note 等命令）。
+- **文档**：新增 `docs/gsdt-from-idea-to-feature.md`，面向「只有一个模糊主意、想用 GSDT 引导成完整功能」的场景：安装 GSDT（npx 或本仓库 `third/cli-tools/get-shit-done-team`）、用 Claude 的注意事项、从 `/gsdt:new-project` 到 discuss/plan/execute/verify 的完整流程与常见问题。已更新补充 v1.25.1 新特性（quick/autonomous/do/ui-phase/ui-review/stats/note 等命令）。
 
 ### 📋 GSD 集成到本项目的建议
 
-- **文档**：新增 `docs/gsd-integration-suggestions.md`，给出三种集成深度（仅文档 / 推荐：可选安装+引导+角色 prompt / 完整：与 BMAD 并列路由），推荐在创建项目时增加「启用 GSD 流程」、项目本地安装 GSD、聊天「GSD 引导」按钮、PM/Team Lead 的 GSD 阶段与命令说明；并说明安装实现要点与实施顺序。
+- **文档**：新增 `docs/gsd-integration-suggestions.md`，给出三种集成深度（仅文档 / 推荐：可选安装+引导+角色 prompt / 完整：路由增强），推荐在创建项目时增加「启用 GSD 流程」、项目本地安装 GSD、聊天「GSD 引导」按钮、PM/Team Lead 的 GSD 阶段与命令说明；并说明安装实现要点与实施顺序。
 
 ### 📋 Get Shit Done (GSD) 项目代码与原理分析
 
-- **文档**：GSD 项目分析文档（原 `docs/get-shit-done-main/ANALYSIS.md`，该目录已移除，完整 GSD 参考源现为 `docs/get-shit-done-team/`）。
+- **文档**：GSDT 项目分析文档（原 `docs/get-shit-done-main/ANALYSIS.md`，该目录已移除，完整 GSDT 参考源现为 `third/cli-tools/get-shit-done-team/`）。
 - **内容**：梳理 GSD 定位（元提示 + 上下文工程 + 规格驱动）、五层架构（命令→工作流→工具→Agent）、核心原理（上下文工程、多 Agent 编排、Wave 执行、原子提交、XML Plan）、以及代码结构（install.js、gsd-tools.cjs、lib/*.cjs、workflows、agents、templates）。
-- **用途**：便于在 vibe-agent-team 中借鉴 GSD 的流程与设计，或与 BMAD/消息路由等文档结合使用。
+- **用途**：便于在 vibe-agent-team 中借鉴 GSD 的流程与设计，或与消息路由等文档结合使用。
 
 ### 📋 Teammate 主进程 + Subagent 机制实现
 
@@ -1126,16 +1490,6 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 - **storage.rs**：`create_workspace_marker` 创建目录 `.vibe-team-workspace` 并创建子目录 `docs`（`create_dir_all(.vibe-team-workspace/docs)`）；若该路径已存在且为文件则先删除再创建目录。
 - **storage.rs**：`storage_create_project` 在写入数据库后确保存在 `.vibe-team-workspace` 目录及 `.vibe-team-workspace/docs`；若已存在为文件则先删除再创建目录结构。
 
-### 📋 BMAD 改为可选项，默认不启用
-
-- **需求**：BMAD 仅当用户配置启用时使用，默认不开启。
-- **agents.rs**：`projects` 表新增 `bmad_enabled INTEGER NOT NULL DEFAULT 0`（CREATE 与 ALTER 迁移）。
-- **storage.rs**：`CreateProjectInput` 新增可选字段 `bmad_enabled: Option<bool>`（默认 false）；创建项目 INSERT 时写入 `bmad_enabled`；后台任务与 `execute_project_team_skill` 增加参数 `bmad_enabled`，仅当为 true 时执行 BMAD 安装/升级步骤，否则跳过并发送进度「未启用 BMAD，跳过」。
-- **message_middleware.rs**：解析目标时从 `projects` 读取 `working_dir, bmad_enabled`；仅当 `bmad_enabled` 为真时才做「BMAD 未完成 → 路由到 PM、注入 PRD 引导提示」逻辑，否则无 @ 时一律路由到 Team Lead。
-- **message.rs**：`get_project_path_and_bmad` 返回 `(path, bmad_enabled)`；无 @ 时仅当 `bmad_enabled && is_bmad_incomplete` 时路由到 PM，否则 Team Lead。
-- **前端**：`CreateProjectDialog` 增加「启用 BMAD 流程」开关（Switch），默认关闭；创建时传入 `bmad_enabled`；`ThreeLevelLayout` / `App.tsx` 将 `project.bmadEnabled` 传给 `storage_create_project` 的 `input.bmad_enabled`。
-- **文档**：`create-project-team/SKILL.md`、`docs/bmad-pm-integration.md` 更新为「BMAD 为可选项，默认不启用；仅勾选时安装并参与路由」。
-
 ### 📋 界面隐藏 call_function / tool 消息，日志保留
 
 - **ClaudeCodeSession.tsx / AgentExecution.tsx / AgentRunOutputViewer.tsx / SessionOutputViewer.tsx**：在 `displayableMessages` 中过滤：仅含 `tool_use` 的 assistant 消息（call_function）、仅含 `tool_result` 的 user 消息（tool）不再在界面展示；`messages` 与 raw JSONL、checkpoint 等仍完整保留，日志不受影响。
@@ -1145,11 +1499,6 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 - **message_middleware.rs**：对 agent 输出的 `type: "assistant"` 且带 `message.id` 的 JSON，使用 payload 中的 `message.id` 作为入库消息的 `id`，避免同一条 stdout 被处理两次时产生两条展示。`save_message` 改为 `INSERT OR IGNORE` 并返回是否插入；仅当实际插入时才向前端 `emit("new-message")`，重复 id 不再推送。
 - **ProjectChatView.tsx**：监听 `new-message` 时按 `message.id` 去重，已存在相同 id 则不追加，防止重复事件或重复展示。
 
-### 📋 创建项目时：若目录已有 BMAD 则只做检查/升级
-
-- **storage.rs**：执行 BMad 步骤前检测工作目录是否已存在 `_bmad/` 或 `_bmad-output/`；若存在则只运行 `npx bmad-method install --action quick-update --yes`（检查升级），否则执行完整安装（`--modules bmm,bmb,cis,gds,tea --tools claude-code,cursor --yes`）。进度文案区分「正在安装」与「正在检查/升级 BMad Method...」。
-- **create-project-team/SKILL.md**：「BMAD 自动安装」改为「BMAD 自动安装或升级」，说明已有 BMAD 时仅 quick-update。
-
 ### 📋 创建项目时同时创建 PM 与 Team Lead 并加入项目
 
 - **storage.rs**：解析 skill 输出后增加 `ensure_teamlead_and_pm()`，若成员列表中缺少 `teamlead` 或 `pm` 则补全默认成员（使用 `templates/role-prompts/teamlead.md`、`pm.md` 作为 prompt），保证新建项目必有 PM 与 Team Lead；并为此逻辑增加单元测试。
@@ -1158,11 +1507,6 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 ### 📋 Teammate 恢复会话：使用 Claude 的 session_id 而非 project_agent_id
 
 - **teammate.rs**：修复 “No conversation found with session ID” 问题。`--resume` 改为使用 `project_agents.session_id` 中存储的 **Claude 返回的会话 ID**；若无则不再传 `--resume`（新会话）。启动后从 teammate 进程 stdout 解析首条含 `session_id` 的 JSON 并写回 `project_agents.session_id`，供下次恢复使用。
-
-### 📋 BMAD 安装改为最全面：安装全部官方模块
-
-- **storage.rs**：创建项目时 BMAD 安装由 `--modules bmm` 改为 `--modules bmm,bmb,cis,gds,tea`，即安装 BMad Method 主模块(bmm)、BMad Builder(bmb)、Creative Intelligence Suite(cis)、Game Dev Studio(gds)、Test Architect(tea)，功能最全。
-- **docs/bmad-pm-integration.md**、**create-project-team/SKILL.md**：同步更新安装命令与说明。
 
 ### 📋 approvals::manager 测试：避免在 runtime 内阻塞
 
@@ -1189,42 +1533,15 @@ cd src-tauri && cargo test --test pipeline test_real_claude -- --ignored --nocap
 - **tests/integration/project_creation_test.rs**：`test_real_claude_skill_execution` 使用临时目录并在其下创建测试 DB、设置 `VIBE_AGENT_TEAM_TEST_DB`，测试结束由 `TestRunCleanupGuard` 恢复环境变量并随 `TempDir` 删除临时目录（含测试 DB）；可真实调用 LLM/API，跑完即清理。
 - **docs/project-creation-testing.md**：新增 §3 测试环境（测试 DB 与真实 LLM 调用后清理），并顺延原 §4–§6 为 §5–§7。
 
-### 📋 BMAD 安装时 communication_language 固定为中文
-
-- **storage.rs**：创建项目时自动安装/升级 BMAD 的 npx 命令增加 `--communication-language Chinese`（全新安装与 quick-update 均生效），BMAD 智能体与工作流对话一律使用中文。
-
 ### 📋 无 PM 时回退到 Team Lead，修复发消息后无响应
 
-- **message.rs**：当 bmad_incomplete 且 find_pm 返回 None 时，不再返回 Err，改为回退到 find_teamlead 并打日志「no PM in project, falling back to Team Lead」，保证消息有去处。
-- **message_middleware.rs**：无 @ 且 BMAD 未完成时先查 PM，若无 PM 再查 Team Lead；无 PM 时打日志「no PM in project, using Team Lead as default target」。
+- **message.rs**：当需要路由到 PM 但 `find_pm` 返回 None 时，不再返回 Err，改为回退到 `find_teamlead` 并打日志「no PM in project, falling back to Team Lead」，保证消息有去处。
+- **message_middleware.rs**：无 @ 时先查 PM，若无 PM 再查 Team Lead；无 PM 时打日志「no PM in project, using Team Lead as default target」。
 
-### 📋 新建项目默认 BMAD 优先 + 按意图分流
+### 📋 新建项目后 PM 引导需求文档（按意图分流）
 
 - **message_middleware.rs**：注入 PM 的系统提示改为：用简洁话术引导用户从「头脑风暴 / 市场与竞争 / 行业与领域 / 敲定产品想法」中选一步，再过渡到需求文档，全程勿提及任何方法论或工具名称。
-- **role-prompts/pm.md**：「未产出需求文档时的引导规则」：提供口语化选项（引导式头脑风暴、市场与竞争、行业与领域、敲定产品想法），简短问用户想先做哪一块，不提及 BMAD 或任何工具名。
-- **docs/bmad-pm-integration.md**：新增 §4「新建项目后默认 BMAD 优先（按意图分流）」；章节号顺延。
-
-### 📋 项目聊天窗口启动 BMAD 引导
-
-- **ProjectChatView.tsx**：在项目聊天输入栏上方工具栏增加「BMAD 引导」按钮（绿色，ListChecks 图标）；点击后自动发送「请按 BMAD 阶段告诉我下一步该执行什么命令」，由后端路由到 PM，PM 按 BMAD 阶段回复建议命令。发送中按钮禁用。
-- **docs/bmad-pm-integration.md**：新增 §4「在项目聊天窗口启动 BMAD 引导」，说明通过「BMAD 引导」按钮或手动输入相同/类似文案两种方式启动。
-
-### 📋 BMAD 创建项目时全自动安装
-
-- **storage.rs**：在 `execute_project_team_skill` 中，团队解析完成后增加步骤 8：在项目工作目录自动执行 `npx bmad-method@6.0.4 install --directory . --modules bmm --tools claude-code,cursor --yes`；失败仅打日志，不导致项目创建失败。
-- **ThreeLevelLayout.tsx**：进度条增加 `installing_bmad` 步骤（75%），并调整 saving_agents 为 85%。
-- **create-project-team/SKILL.md**：将「可选：安装 BMAD」改为「BMAD 自动安装」，说明创建时自动执行及失败可手动安装。
-- **docs/bmad-pm-integration.md**：§2 改为「创建项目时自动执行」；§4 动线去掉手动安装步骤。
-
-### 📋 PM + BMAD：去掉引导询问，按阶段直接使用命令
-
-- **role-prompts/pm.md**：「当项目已安装 BMad Method 时」改为仅保留阶段→命令表，去掉「推荐第一步 /bmad-help」与「你可以这样说」示例；明确「无需先做引导性询问」，未安装时仅告知 `npx bmad-method install`。
-- **docs/bmad-pm-integration.md**：标题与正文去掉「引导」表述；§3 改为阶段命令对应表，不再写「PM 会建议先运行 /bmad-help」；§4 动线改为按阶段直接运行命令。
-- **create-project-team/SKILL.md**：「可选：安装 BMAD 并由 PM 引导」改为「可选：安装 BMAD 并由 PM 按阶段使用」，去掉引导询问描述。
-
-### 📋 Doc — BMAD-METHOD 参考项目分析
-
-- **docs/reference-bmad-method-analysis.md**：新增对 `reference/BMAD-METHOD-main` 的完整分析。涵盖：项目定位（AI 驱动敏捷框架、免费开源）；技术栈与入口（Node/npx、CLI、Astro 文档）；核心架构（Module/Agent/Workflow/Skill、module-help.csv、Party Mode）；安装与 IDE 集成（Installer、BaseIdeSetup、配置与路径）；工作流设计模式（步骤文件、配置驱动、阶段顺序、Skill 引用）；与 Vibe Agent Team 的对照及可借鉴点（Agent 元数据与 persona、Menu/Trigger、阶段顺序、步骤状态、Skill manifest）；文件结构速览与小结。
+- **role-prompts/pm.md**：「未产出需求文档时的引导规则」：提供口语化选项（引导式头脑风暴、市场与竞争、行业与领域、敲定产品想法），简短问用户想先做哪一块，不提及具体工具名。
 
 ### 📋 Doc — 消息路由三文档遗漏/疏忽/不清晰点分析
 

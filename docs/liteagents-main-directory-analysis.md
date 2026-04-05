@@ -8,10 +8,10 @@
 
 - **11 个专用 Agent**：产品/架构/开发/QA/UX 等角色
 - **22 条工作流命令**：每套工具 22 条（含 3 条自动触发技能 + 19 条手动命令/技能）
-- **4 套工具支持**：Claude Code、Opencode、Ampcode、Droid
+- **4 套工具支持**：Claude Code、Vibe Agent Team（liteagents 包目录名仍为 `opencode`）、Ampcode、Droid
 - **一键安装**：交互式 CLI 安装到各工具配置目录
 
-与当前 **vibe-agent-team** 的关系：本目录是 **liteagents 的参考快照**，放在 `docs/` 下用于对照 GSD、Agent 设计或安装逻辑，并非本仓库的运行时代码。
+与当前 **vibe-agent-team** 的关系：本目录是 **liteagents 的参考快照**，放在 `docs/` 下用于对照 GSDT、Agent 设计或安装逻辑，并非本仓库的运行时代码。
 
 ---
 
@@ -37,8 +37,8 @@
 ### 1. installer/（安装器）
 
 - **cli.js**：交互式安装主入口  
-  - 步骤：安装/卸载选择 → 包 variant（如 pro）→ 选择工具（Claude/Opencode/Ampcode/Droid）→ 路径配置 → 安装执行  
-  - 工具与默认路径：Claude `~/.claude`，Opencode `~/.config/opencode`，Ampcode `~/.config/amp`，Droid `~/.factory`
+  - 步骤：安装/卸载选择 → 包 variant（如 pro）→ 选择工具（Claude / Vibe Agent Team（包名 `opencode`）/ Ampcode / Droid）→ 路径配置 → 安装执行  
+  - 工具与默认路径：Claude `~/.claude`，Vibe Agent Team `~/.config/opencode`，Ampcode `~/.config/amp`，Droid `~/.factory`
 - **package-manager.js**：按工具加载 `packages/<tool>/variants.json`，做安全校验（大小、null 字节等），管理要安装的文件
 - **path-manager.js**：解析、规范化各工具安装路径（含 ~ 与平台差异）
 - **installation-engine.js**：执行拷贝/写入等实际安装步骤
@@ -53,7 +53,7 @@
 |------|----------|-------------|----------------|------|
 | **claude** | 使用 Claude Code 约定 | `agents/*.md` | `commands/*.md` + `skills/*/SKILL.md` | 完整 subagent + 自动触发技能 |
 | **ampcode** | `AGENT.md` | `agents/*.md` | `commands/*.md` | 11 subagents + 22 命令，与 Claude 能力对齐 |
-| **opencode** | 使用 Opencode 约定 | `agent/*.md`（单数） | `command/*.md`（单数） | 仅命令 + agent 参考文档 |
+| **opencode**（包名） | 与 Vibe Agent Team / `opencode` 工具链目录约定一致 | `agent/*.md`（单数） | `command/*.md`（单数） | 仅命令 + agent 参考文档 |
 | **droid** | 使用 Droid 约定 | `droids/*.md` | `commands/*.md` | 仅命令 + droids 参考文档 |
 
 **11 个 Agent（各包名称/路径一致）：**
@@ -112,7 +112,7 @@
 
 若要在本项目中参考 liteagents：
 
-- **GSD/工作流**：可对照 `1-create-prd` / `2-generate-tasks` / `3-process-task-list` 与 `orchestrator` 的职责划分。  
+- **GSDT/工作流**：可对照 `1-create-prd` / `2-generate-tasks` / `3-process-task-list` 与 `orchestrator` 的职责划分。  
 - **Agent 与命令列表**：可参考 `packages/ampcode/AGENT.md` 或 `packages/claude` 的 agents + commands + skills。  
 - **安装与路径**：可参考 `installer/` 的交互流程与 `tools/*/manifest-template.json` 的路径与 variant 设计。
 
