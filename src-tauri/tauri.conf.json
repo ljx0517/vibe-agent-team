@@ -73,7 +73,20 @@
       "icons/icon.ico",
       "icons/icon.icns"
     ],
-    "resources": [],
+    "resources": {
+      "../third/cli-tools/get-shit-done-team/bin/*": "gsdt/bin/",
+      "../third/cli-tools/get-shit-done-team/commands/**": "gsdt/commands/",
+      "../third/cli-tools/get-shit-done-team/gsdt/bin/**/*": "gsdt/bin/",
+      "../third/cli-tools/get-shit-done-team/gsdt/references/**/*": "gsdt/references/",
+      "../third/cli-tools/get-shit-done-team/gsdt/templates/**/*": "gsdt/templates/",
+      "../third/cli-tools/get-shit-done-team/gsdt/workflows/**/*": "gsdt/workflows/",
+      "../third/cli-tools/get-shit-done-team/agents/*": "gsdt/agents/",
+      "../third/cli-tools/get-shit-done-team/hooks/**/*": "gsdt/hooks/",
+      "../third/cli-tools/get-shit-done-team/gsdt/hooks/**/*": "gsdt/hooks/",
+      "../third/cli-tools/get-shit-done-team/scripts/*": "gsdt/scripts/",
+      "../third/cli-tools/get-shit-done-team/package.json": "gsdt/package.json",
+      "../third/cli-tools/get-shit-done-team/CHANGELOG.md": "gsdt/CHANGELOG.md"
+    },
     "externalBin": [],
     "copyright": "© 2025 Asterisk. All rights reserved.",
     "category": "DeveloperTool",
@@ -84,7 +97,10 @@
         "bundleMediaFramework": true
       },
       "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0"
+        ]
       }
     },
     "macOS": {
@@ -95,9 +111,18 @@
       "providerShortName": null,
       "entitlements": "entitlements.plist",
       "dmg": {
-        "windowSize": { "width": 540, "height": 380 },
-        "appPosition": { "x": 140, "y": 200 },
-        "applicationFolderPosition": { "x": 400, "y": 200 }
+        "windowSize": {
+          "width": 540,
+          "height": 380
+        },
+        "appPosition": {
+          "x": 140,
+          "y": 200
+        },
+        "applicationFolderPosition": {
+          "x": 400,
+          "y": 200
+        }
       }
     }
   }

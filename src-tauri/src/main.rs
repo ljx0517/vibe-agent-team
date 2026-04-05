@@ -37,9 +37,10 @@ use commands::mcp::{
     mcp_serve, mcp_test_connection,
 };
 
+use commands::providers::{delete_provider, list_providers, upsert_provider};
 use commands::proxy::{apply_proxy_settings, get_proxy_settings, save_proxy_settings};
 use commands::storage::{
-    check_directory_status, storage_create_project, storage_list_projects,
+    check_directory_status, storage_create_project, storage_list_projects, storage_set_project_gsdt_enabled,
     create_workspace_marker, storage_delete_row, storage_delete_rows, storage_execute_sql, storage_insert_row,
     storage_list_tables, storage_read_table, storage_reset_database, storage_update_row,
     create_project_team_skill, complete_project_initialization,
@@ -49,7 +50,8 @@ use commands::usage::{
     get_session_stats, get_usage_by_date_range, get_usage_details, get_usage_stats,
 };
 use commands::teammate::{
-    get_project_member_statuses, get_teammate_status, send_to_teammate, start_teammate_agent, stop_teammate_agent,
+    get_project_member_statuses, get_teammate_status, send_to_teammate, start_teammate_agent,
+    stop_teammate_agent, submit_teammate_tool_result,
 };
 use commands::message::{
     get_messages, get_preset_project_token_usage, save_message_response, send_message,
@@ -59,7 +61,7 @@ use commands::tasks::{
     confirm_task, interrupt_task, move_task, complete_testing, trigger_parse_tasks,
     batch_confirm_tasks, assign_task,
 };
-use commands::gsd::{list_gsd_plans, gsd_execute_phase, get_unfinished_gsd_sessions, clear_gsd_session};
+use commands::gsdt::{list_gsdt_plans, gsdt_execute_phase, get_unfinished_gsdt_sessions, clear_gsdt_session};
 use commands::gsd_evaluation::{
     start_gsd_evaluation, get_gsd_evaluation, get_latest_gsd_evaluation,
     add_gsd_evaluation_review, get_gsd_evaluation_reviews,
@@ -359,6 +361,7 @@ fn main() {
             create_workspace_marker,
             storage_create_project,
             storage_list_projects,
+            storage_set_project_gsdt_enabled,
             storage_list_preset_projects,
             storage_create_preset_project,
             complete_project_initialization,
@@ -368,12 +371,17 @@ fn main() {
             commands::slash_commands::slash_command_get,
             commands::slash_commands::slash_command_save,
             commands::slash_commands::slash_command_delete,
+            // LLM Providers
+            list_providers,
+            upsert_provider,
+            delete_provider,
             // Proxy Settings
             get_proxy_settings,
             save_proxy_settings,
             // Teammate Agent
             start_teammate_agent,
             send_to_teammate,
+            submit_teammate_tool_result,
             stop_teammate_agent,
             get_teammate_status,
             get_project_member_statuses,
@@ -394,10 +402,10 @@ fn main() {
             trigger_parse_tasks,
             batch_confirm_tasks,
             assign_task,
-            list_gsd_plans,
-            gsd_execute_phase,
-            get_unfinished_gsd_sessions,
-            clear_gsd_session,
+            list_gsdt_plans,
+            gsdt_execute_phase,
+            get_unfinished_gsdt_sessions,
+            clear_gsdt_session,
             // GSD Evaluation
             start_gsd_evaluation,
             get_gsd_evaluation,

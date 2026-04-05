@@ -1,16 +1,16 @@
 ---
 name: plan-to-tasks-bridge
 description: >
-  将 GSD 规划产出（PLAN.md / ROADMAP.md）转换为 Vibe Agent Team 的任务系统可执行的
+  将 GSDT 规划产出（PLAN.md / ROADMAP.md）转换为 Vibe Agent Team 的任务系统可执行的
   结构化任务列表。支持跨 repo 多 Agent 并行执行。当 PM/TeamLead Agent 需要将规划拆分
   为多个子项目任务、或用户要求"把规划变成任务"、"开始执行"、"派发任务"时使用。
-  Use when converting GSD planning outputs into structured tasks for multi-agent
+  Use when converting GSDT planning outputs into structured tasks for multi-agent
   parallel execution across multiple repos.
 ---
 
 # Plan-to-Tasks 桥接器
 
-将 GSD 的规划产出转换为 Vibe Agent Team 任务系统的可执行任务，实现从规划到多 Agent 并行执行的自动化桥接。
+将 GSDT 的规划产出转换为 Vibe Agent Team 任务系统的可执行任务，实现从规划到多 Agent 并行执行的自动化桥接。
 
 ## 触发条件
 
@@ -18,7 +18,7 @@ description: >
 
 - 用户说"把规划拆成任务"、"开始执行"、"派发任务给团队"
 - PM/TeamLead Agent 需要将 PLAN.md 分配给开发 Agent
-- 完成 `/gsd:plan-phase` 后需要进入执行阶段
+- 完成 `/gsdt:plan-phase` 后需要进入执行阶段
 - 用户提供了产品需求，需要自动生成跨 repo 任务
 
 ## 前置条件
@@ -30,7 +30,7 @@ description: >
 | 产品目标 / 功能需求 | 用户输入 或 `.planning/ROADMAP.md` | 是 | 要做什么 |
 | 子项目清单 | 用户指定 或 `sub-project-profiles.yaml` | 是 | 有哪些 repo、每个的技术栈和职责 |
 | 接口契约 | `contracts.md` 或本 Skill 自动生成 | 跨 repo 时必需 | 前后端接口约定 |
-| PLAN.md | `.planning/phases/XX/` | 可选 | 如有 GSD 规划产出则读取；无则根据需求直接生成任务 |
+| PLAN.md | `.planning/phases/XX/` | 可选 | 如有 GSDT 规划产出则读取；无则根据需求直接生成任务 |
 
 ## 执行流程
 

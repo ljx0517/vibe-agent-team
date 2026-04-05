@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { motion } from "framer-motion";
 import { Bot, FolderCode, Layout } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
@@ -29,7 +29,7 @@ import { TabContent } from "@/components/TabContent";
 import { useTabState } from "@/hooks/useTabState";
 import { useAppLifecycle, useTrackEvent } from "@/hooks";
 import { StartupIntro } from "@/components/StartupIntro";
-import { useGsdSessionResume } from "@/components/GsdSessionResumeDialog";
+import { useGsdtSessionResume } from "@/components/GsdtSessionResumeDialog";
 
 type View =
   | "welcome"
@@ -61,6 +61,10 @@ interface DbProject {
   workspace_path: string;
   initializing?: boolean;
   preset_id?: string | null;
+  /** 与 DB `gsdt_enabled` 一致 */
+  gsdt_enabled?: boolean;
+  /** 后台创建群成员失败时的错误（成功为 undefined） */
+  init_error?: string | null;
   progress?: {
     step: string;
     message: string;
@@ -74,12 +78,12 @@ function AppContent() {
   const [dbProjects, setDbProjects] = useState<DbProject[]>([]);
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
 
-  // GSD 会话恢复
+  // GSDT 会话恢复
   const {
     ResumeDialog: GsdResumeDialog,
-  } = useGsdSessionResume((session) => {
-    // 恢复 GSD 会话：切换到对应项目
-    console.log('[GSD Resume] Restoring session:', session);
+  } = useGsdtSessionResume((session) => {
+    // 恢复 GSDT 会话：切换到对应项目
+    console.log('[GSDT Resume] Restoring session:', session);
     // 找到对应的项目并选中
     const project = dbProjects.find(p => p.project_id === session.project_id);
     if (project) {
@@ -105,6 +109,16 @@ function AppContent() {
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
   const [projectForSettings, setProjectForSettings] = useState<Project | null>(null);
   const [previousView] = useState<View>("welcome");
+
+  const patchDbProject = useCallback((projectId: string, patch: Partial<DbProject>) => {
+    setDbProjects((prev) =>
+      prev.map((p) => (p.project_id === projectId ? { ...p, ...patch } : p))
+    );
+  }, []);
+
+  const notifyFromLayout = useCallback((message: string, type: "success" | "error" | "info") => {
+    setToast({ message, type });
+  }, []);
   
   // Initialize analytics lifecycle tracking
   useAppLifecycle();
@@ -195,24 +209,54 @@ function AppContent() {
       }));
     });
 
-    const unlistenGsdAutoStart = listen<{project_id: string; description: string; project_name: string}>("gsd-auto-start", async (event) => {
+    const unlistenInitFailed = listen<{ project_id: string; error: string }>(
+      "project-initialization-failed",
+      (event) => {
+        const { project_id, error } = event.payload;
+        setToast({
+          message: `群成员初始化失败：${error}`,
+          type: "error",
+        });
+        setDbProjects((prev) =>
+          prev.map((p) =>
+            p.project_id === project_id
+              ? {
+                  ...p,
+                  initializing: false,
+                  init_error: error,
+                  progress: { step: "failed", message: `创建失败：${error}` },
+                }
+              : p
+          )
+        );
+      }
+    );
+
+    const handleGsdtAutoStart = async (
+      event: { payload: { project_id: string; description: string; project_name: string } }
+    ) => {
       const { project_id, description, project_name } = event.payload;
-      console.log("[GSD-AUTO] Received gsd-auto-start:", project_id, project_name);
+      console.log("[GSDT-AUTO] Received auto-start:", project_id, project_name);
       try {
         const gsdPrompt = description?.trim()
-          ? `请自动开始 GSD 流程。项目名称：${project_name}。用户的 idea 如下：\n\n${description}\n\n请在项目工作目录中执行 /gsd:new-project --auto 命令来初始化项目规划。不需要询问用户任何问题，直接根据上述 idea 进行自动化 research 和规划。`
-          : `请自动开始 GSD 流程。项目名称：${project_name}。请在项目工作目录中执行 /gsd:new-project --auto 命令来初始化项目规划。`;
+          ? `请自动开始 GSDT 流程。项目名称：${project_name}。用户的 idea 如下：\n\n${description}\n\n请在项目工作目录中执行 /gsdt:new-project --auto 命令来初始化项目规划。不需要询问用户任何问题，直接根据上述 idea 进行自动化 research 和规划。`
+          : `请自动开始 GSDT 流程。项目名称：${project_name}。请在项目工作目录中执行 /gsdt:new-project --auto 命令来初始化项目规划。`;
         await api.sendMessage(project_id, gsdPrompt, "system", "System");
-        console.log("[GSD-AUTO] Auto-start message sent successfully");
+        console.log("[GSDT-AUTO] Auto-start message sent successfully");
       } catch (error) {
-        console.error("[GSD-AUTO] Failed to send auto-start message:", error);
+        console.error("[GSDT-AUTO] Failed to send auto-start message:", error);
       }
-    });
+    };
+    const unlistenGsdtAutoStart = listen<{project_id: string; description: string; project_name: string}>(
+      "gsdt-auto-start",
+      handleGsdtAutoStart
+    );
 
     return () => {
       unlistenInitialized.then(fn => fn());
       unlistenProgress.then(fn => fn());
-      unlistenGsdAutoStart.then(fn => fn());
+      unlistenInitFailed.then(fn => fn());
+      unlistenGsdtAutoStart.then(fn => fn());
     };
   }, [view]);
 
@@ -512,6 +556,8 @@ function AppContent() {
             members={[]}
             isCreatingProject={isCreatingProject}
             onCreatingProjectChange={setIsCreatingProject}
+            onProjectPatch={patchDbProject}
+            onNotify={notifyFromLayout}
             onAddClick={async (project) => {
               console.log("新建项目:", project);
               try {
@@ -541,8 +587,8 @@ function AppContent() {
                         model: project.pm.model,
                         color: project.pm.color,
                       } : undefined,
-                      bmad_enabled: project.bmadEnabled ?? false,
-                      gsd_enabled: project.gsdEnabled ?? false,
+                      gsdt_enabled: project.gsdtEnabled ?? false,
+                      gsdt_auto_start: project.gsdtAutoStart ?? false,
                     },
                   }
                 ).catch(err => {
@@ -557,14 +603,15 @@ function AppContent() {
                   workspace_id: result.workspace_id,
                   workspace_path: project.workDir,
                   initializing: true,
+                  gsdt_enabled: project.gsdtEnabled ?? false,
                   progress: { step: 'starting', message: '启动后台任务...' }
                 };
                 setDbProjects(prev => [newProject, ...prev]);
                 setIsCreatingProject(false);
 
                 setToast({
-                  message: `项目创建成功！`,
-                  type: "success"
+                  message: `项目已添加，正在后台创建群成员…`,
+                  type: "info"
                 });
               } catch (error: any) {
                 console.error("创建项目失败:", error);
@@ -596,6 +643,7 @@ function AppContent() {
                   workspace_path: preset.workDir,
                   initializing: false,
                   preset_id: preset.presetId,
+                  gsdt_enabled: false,
                 };
                 setDbProjects(prev => [newProject, ...prev]);
                 setIsCreatingProject(false);
@@ -654,7 +702,7 @@ function AppContent() {
       {/* NFO Credits Modal */}
       {showNFO && <NFOCredits onClose={() => setShowNFO(false)} />}
 
-      {/* GSD 会话恢复对话框 */}
+      {/* GSDT 会话恢复对话框 */}
       <GsdResumeDialog />
       
       

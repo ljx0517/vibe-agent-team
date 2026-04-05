@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { listen } from '@tauri-apps/api/event';
 import {
   MessageSquare, Smile, Scissors, Image, FileVideo,
-  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, ListChecks, Sparkles, Info,
+  ListTodo, FolderPlus, MoreHorizontal, Zap, BookOpen, Sparkles, Info,
   AlertCircle, ChevronDown, ChevronUp, Coins, ArrowDownUp,
 } from 'lucide-react';
 import { Loader2 } from 'lucide-react';
@@ -20,12 +20,16 @@ import {
   type PresetProjectTokenUsage,
   parseClaudeContent,
 } from '@/lib/api';
+import { buildAskUserQuestionPayload, normalizeAskUserQuestions } from '@/lib/askUserQuestion';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { getClaudeSyntaxTheme } from '@/lib/claudeSyntaxTheme';
 import { useTheme } from '@/hooks';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 
 /** 用于列表展示的消息，可带前端仅有的「发送中」「发送失败」状态 */
 type DisplayMessage = Message & { _sending?: boolean; _error?: string };
@@ -44,6 +48,142 @@ interface ToolUseCardProps {
   onReject?: (toolId: string) => void;
   status?: 'pending' | 'executing' | 'completed' | 'rejected';
 }
+
+/** 项目聊天：等价于 Agent SDK `canUseTool` 里对 AskUserQuestion 返回 `updatedInput: { questions, answers }`；此处通过 stdin 发送 tool_result JSON。 */
+const AskUserQuestionBlock: React.FC<{
+  tool: ClaudeToolUseBlock;
+  projectAgentId: string;
+  onAnswered: (toolUseId: string) => void;
+}> = ({ tool, projectAgentId, onAnswered }) => {
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const questions = normalizeAskUserQuestions(tool.input?.questions);
+  const [selections, setSelections] = useState<Record<number, string | string[]>>({});
+
+  const setSingle = (qIdx: number, label: string) => {
+    setSelections((prev) => ({ ...prev, [qIdx]: label }));
+  };
+
+  const toggleMulti = (qIdx: number, label: string, checked: boolean) => {
+    setSelections((prev) => {
+      const cur = prev[qIdx];
+      const arr = Array.isArray(cur) ? [...cur] : cur ? [cur as string] : [];
+      if (checked) {
+        if (!arr.includes(label)) arr.push(label);
+      } else {
+        const i = arr.indexOf(label);
+        if (i >= 0) arr.splice(i, 1);
+      }
+      return { ...prev, [qIdx]: arr };
+    });
+  };
+
+  const submit = async () => {
+    setErr(null);
+    const built = buildAskUserQuestionPayload(questions, selections);
+    if (!built.ok) {
+      setErr(built.error);
+      return;
+    }
+    const payload = built.payload;
+    setSubmitting(true);
+    try {
+      await api.submitTeammateToolResult(projectAgentId, tool.id, payload, false);
+      onAnswered(tool.id);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (questions.length === 0) {
+    return (
+      <ToolUseCard tool={tool} />
+    );
+  }
+
+  return (
+    <div className="rounded-lg border border-violet-200 bg-violet-50/80 px-3 py-3 space-y-4 text-left">
+      <div className="flex items-center gap-2 text-sm font-medium text-violet-900">
+        <span aria-hidden>❓</span>
+        <span>需要你的选择</span>
+      </div>
+      {questions.map((q, qIdx) => (
+        <div key={qIdx} className="space-y-2">
+          {q.header && (
+            <div className="text-xs font-semibold text-violet-800 uppercase tracking-wide">{q.header}</div>
+          )}
+          <p className="text-sm text-gray-800">{q.question}</p>
+          {q.multiSelect ? (
+            <div className="space-y-2 pl-0.5">
+              {q.options.map((opt) => {
+                const arr = Array.isArray(selections[qIdx]) ? (selections[qIdx] as string[]) : [];
+                const checked = arr.includes(opt.label);
+                return (
+                  <div key={opt.label} className="flex items-start gap-2">
+                    <input
+                      type="checkbox"
+                      id={`${tool.id}-q${qIdx}-${opt.label}`}
+                      className="mt-1 h-4 w-4 rounded border-gray-300"
+                      checked={checked}
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                        toggleMulti(qIdx, opt.label, e.target.checked)
+                      }
+                    />
+                    <Label htmlFor={`${tool.id}-q${qIdx}-${opt.label}`} className="text-sm font-normal cursor-pointer leading-snug">
+                      <span className="font-medium text-gray-900">{opt.label}</span>
+                      {opt.description && (
+                        <span className="block text-xs text-gray-500 mt-0.5">{opt.description}</span>
+                      )}
+                    </Label>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <RadioGroup
+              value={(selections[qIdx] as string) || ''}
+              onValueChange={(v) => setSingle(qIdx, v)}
+              className="space-y-2"
+            >
+              {q.options.map((opt) => (
+                <div key={opt.label} className="flex items-start gap-2">
+                  <RadioGroupItem value={opt.label} id={`${tool.id}-q${qIdx}-${opt.label}`} className="mt-1" />
+                  <Label htmlFor={`${tool.id}-q${qIdx}-${opt.label}`} className="text-sm font-normal cursor-pointer leading-snug">
+                    <span className="font-medium text-gray-900">{opt.label}</span>
+                    {opt.description && (
+                      <span className="block text-xs text-gray-500 mt-0.5">{opt.description}</span>
+                    )}
+                  </Label>
+                </div>
+              ))}
+            </RadioGroup>
+          )}
+        </div>
+      ))}
+      {err && (
+        <p className="text-xs text-red-600">{err}</p>
+      )}
+      <Button
+        type="button"
+        size="sm"
+        className="w-full sm:w-auto bg-violet-600 hover:bg-violet-700"
+        disabled={submitting}
+        onClick={() => void submit()}
+      >
+        {submitting ? (
+          <>
+            <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin inline" />
+            提交中…
+          </>
+        ) : (
+          '提交答案'
+        )}
+      </Button>
+    </div>
+  );
+};
 
 const ToolUseCard: React.FC<ToolUseCardProps> = ({ tool, status = 'pending' }) => {
   const toolIcon = {
@@ -87,12 +227,20 @@ const ToolUseCard: React.FC<ToolUseCardProps> = ({ tool, status = 'pending' }) =
   );
 };
 
+/** 用于在项目聊天中把 AskUserQuestion 渲染为可点击表单 */
+interface AskUserQuestionHandlerProps {
+  projectAgentId: string;
+  answeredToolUseIds: Record<string, boolean>;
+  onToolAnswered: (toolUseId: string) => void;
+}
+
 // 渲染单个 content block
 interface ContentBlockRendererProps {
   block: ClaudeContentBlock;
+  askUserHandler?: AskUserQuestionHandlerProps;
 }
 
-const ContentBlockRenderer: React.FC<ContentBlockRendererProps> = ({ block }) => {
+const ContentBlockRenderer: React.FC<ContentBlockRendererProps> = ({ block, askUserHandler }) => {
   const syntaxTheme = getClaudeSyntaxTheme(useTheme().theme);
 
   switch (block.type) {
@@ -126,8 +274,30 @@ const ContentBlockRenderer: React.FC<ContentBlockRendererProps> = ({ block }) =>
         </ReactMarkdown>
       ) : null;
 
-    case 'tool_use':
-      return <ToolUseCard tool={block} />;
+    case 'tool_use': {
+      const tu = block as ClaudeToolUseBlock;
+      if (
+        tu.name === 'AskUserQuestion' &&
+        askUserHandler &&
+        !askUserHandler.answeredToolUseIds[tu.id]
+      ) {
+        return (
+          <AskUserQuestionBlock
+            tool={tu}
+            projectAgentId={askUserHandler.projectAgentId}
+            onAnswered={askUserHandler.onToolAnswered}
+          />
+        );
+      }
+      if (tu.name === 'AskUserQuestion' && askUserHandler?.answeredToolUseIds[tu.id]) {
+        return (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50/90 px-3 py-2 text-xs text-emerald-800">
+            已提交选择，Agent 正在继续处理…
+          </div>
+        );
+      }
+      return <ToolUseCard tool={tu} />;
+    }
 
     case 'thinking':
       return block.thinking ? (
@@ -168,11 +338,13 @@ const ContentBlockRenderer: React.FC<ContentBlockRendererProps> = ({ block }) =>
 interface ClaudeContentRendererProps {
   jsonContent?: string;
   fallbackContent?: string;
+  askUserHandler?: AskUserQuestionHandlerProps;
 }
 
 const ClaudeContentRenderer: React.FC<ClaudeContentRendererProps> = ({
   jsonContent,
   fallbackContent,
+  askUserHandler,
 }) => {
   const blocks = parseClaudeContent(jsonContent);
 
@@ -227,7 +399,11 @@ const ClaudeContentRenderer: React.FC<ClaudeContentRendererProps> = ({
   return (
     <div className="space-y-1">
       {blocks.map((block, index) => (
-        <ContentBlockRenderer key={block.type === 'tool_use' ? (block as ClaudeToolUseBlock).id : index} block={block} />
+        <ContentBlockRenderer
+          key={block.type === 'tool_use' ? (block as ClaudeToolUseBlock).id : index}
+          block={block}
+          askUserHandler={askUserHandler}
+        />
       ))}
     </div>
   );
@@ -242,6 +418,10 @@ export interface ProjectInfo {
   workspace_path: string;
   initializing?: boolean;
   preset_id?: string | null;
+  /** 与 DB `gsdt_enabled` 一致；未列出时视为 false */
+  gsdt_enabled?: boolean;
+  /** 后台创建群成员失败时的错误文案 */
+  init_error?: string | null;
   progress?: { step: string; message: string } | null;
 }
 
@@ -369,6 +549,9 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   // ── 拖拽分隔条 ────────────────────────────────────────────────────────────
   const [dividerPosition, setDividerPosition] = useState(70);
   const [isDragging, setIsDragging] = useState(false);
+
+  /** 已提交的 AskUserQuestion tool_use_id，避免重复提交 */
+  const [answeredAskToolUseIds, setAnsweredAskToolUseIds] = useState<Record<string, boolean>>({});
 
   // 从内容中解析第一个 @ 提及的展示名：@[project_agent_id]displayName → displayName，@name → name
   const parseTargetNameFromContent = (content: string): string | undefined => {
@@ -572,6 +755,10 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   // ── 重置 hasMore 状态（切换项目时） ─────────────────────────────────────────
   useEffect(() => {
     setHasMoreMessages(false);
+  }, [projectId]);
+
+  useEffect(() => {
+    setAnsweredAskToolUseIds({});
   }, [projectId]);
 
   // ── 格式化 token 数量 ────────────────────────────────────────────────────
@@ -801,6 +988,20 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                         const bubbleStyle = (bubbleColor && msg.message_type !== 'synthesis' && msg.message_type !== 'thinking')
                           ? { backgroundColor: `${bubbleColor}0A`, borderColor: `${bubbleColor}30` }
                           : undefined;
+                        const projectAgentIdForAsk =
+                          msg.sender_id !== 'user'
+                            ? projectMembers.find((m) => m.id === msg.sender_id)?.projectAgentId
+                            : undefined;
+                        const askUserHandlerForMsg: AskUserQuestionHandlerProps | undefined =
+                          projectAgentIdForAsk
+                            ? {
+                                projectAgentId: projectAgentIdForAsk,
+                                answeredToolUseIds: answeredAskToolUseIds,
+                                onToolAnswered: (toolUseId: string) => {
+                                  setAnsweredAskToolUseIds((prev) => ({ ...prev, [toolUseId]: true }));
+                                },
+                              }
+                            : undefined;
                         return (
                       <div
                         className={cn(
@@ -833,6 +1034,7 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                               <ClaudeContentRenderer
                                 jsonContent={msg.json_content}
                                 fallbackContent={msg.content}
+                                askUserHandler={askUserHandlerForMsg}
                               />
                             </div>
                           ) : (
@@ -944,24 +1146,13 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
             <motion.button
               whileHover={{ scale: 1.02 }}
               whileTap={{ scale: 0.98 }}
-              onClick={() => handleSendMessage('请按 BMAD 阶段告诉我下一步该执行什么命令', 'sonnet')}
-              disabled={isSending}
-              className="h-8 px-3 bg-emerald-600 text-white rounded-md flex items-center gap-1.5 text-sm hover:bg-emerald-700 disabled:opacity-50"
-              title="由 PM 按 BMAD 阶段给出下一步命令（如 /bmad-create-prd）"
-            >
-              <ListChecks className="w-3.5 h-3.5" />
-              BMAD 引导
-            </motion.button>
-            <motion.button
-              whileHover={{ scale: 1.02 }}
-              whileTap={{ scale: 0.98 }}
-              onClick={() => handleSendMessage('请按 GSD 流程帮我初始化新项目，下一步该执行什么命令？', 'sonnet')}
+              onClick={() => handleSendMessage('请按 GSDT 流程帮我初始化新项目，下一步该执行什么命令？', 'sonnet')}
               disabled={isSending}
               className="h-8 px-3 bg-amber-500 text-white rounded-md flex items-center gap-1.5 text-sm hover:bg-amber-600 disabled:opacity-50"
-              title="由 PM/Team Lead 建议在 Cursor 中执行 /gsd:new-project 初始化 GSD 项目"
+              title="由 PM/Team Lead 建议在 Cursor 中执行 /gsdt:new-project 初始化 GSDT 项目"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              GSD 引导
+              GSDT 引导
             </motion.button>
             <motion.button
               whileHover={{ scale: 1.02 }}

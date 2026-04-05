@@ -62,20 +62,8 @@ fn broadcast_max_rounds() -> u32 {
         .unwrap_or(6)
 }
 
-/// 项目是否处于「BMAD 未完成」状态：已安装 _bmad 且尚未产出 PRD。
-/// 用于无 @ 时优先路由到 PM 并在 PM 回复时注入 BMAD 优先引导。
-pub(crate) fn is_bmad_incomplete(project_path: &str) -> bool {
-    let root = Path::new(project_path);
-    let bmad_dir = root.join("_bmad");
-    let prd_path = root
-        .join("_bmad-output")
-        .join("planning-artifacts")
-        .join("PRD.md");
-    bmad_dir.exists() && !prd_path.exists()
-}
-
-/// 项目是否处于「GSD 未完成」状态：存在 .planning 目录但缺少 PROJECT.md 或 ROADMAP.md。
-/// 用于在回复时注入 GSD 引导提示，建议用户执行 /gsd:new-project。
+/// 项目是否处于「GSDT 未完成」状态：存在 .planning 目录但缺少 PROJECT.md 或 ROADMAP.md。
+/// 用于在回复时注入 GSDT 引导提示，建议用户执行 /gsdt:new-project。
 pub(crate) fn is_gsd_incomplete(project_path: &str) -> bool {
     let root = Path::new(project_path);
     let planning = root.join(".planning");
@@ -97,25 +85,25 @@ pub(crate) fn needs_gsd_new_milestone(project_path: &str) -> bool {
     planning.join("PROJECT.md").exists() && !planning.join("ROADMAP.md").exists()
 }
 
-/// 用户消息是否表达「想执行 /gsd:new-project」的意图（显式命令或自然语言）。
+/// 用户消息是否表达「想执行 /gsdt:new-project」的意图（显式命令或自然语言）。
 fn wants_gsd_new_project(content: &str) -> bool {
     let t = content.trim();
-    if t.starts_with("/gsd:new-project") || t.contains("/gsd:new-project") {
+    if t.starts_with("/gsdt:new-project") || t.contains("/gsdt:new-project") {
         return true;
     }
     let lower = t.to_lowercase();
     let keywords = [
         "新建项目",
         "初始化新项目",
-        "初始化 gsd",
-        "gsd new project",
-        "gsd new-project",
-        "想用 gsd 立项",
-        "用 gsd 新建",
-        "run gsd new",
-        "请执行 gsd:new-project",
-        "帮我跑一下 gsd new",
-        "gsd 流程",
+        "初始化 gsdt",
+        "gsdt new project",
+        "gsdt new-project",
+        "想用 gsdt 立项",
+        "用 gsdt 新建",
+        "run gsdt new",
+        "请执行 gsdt:new-project",
+        "帮我跑一下 gsdt new",
+        "gsdt 流程",
     ];
     keywords.iter().any(|k| lower.contains(*k))
 }
@@ -529,7 +517,8 @@ impl MessageMiddleware {
         sender_name: String,
     ) -> Result<Message, String> {
         let start_time = std::time::Instant::now();
-        let is_gsd_new_project = content.contains("/gsd:new-project") || content.contains("gsd:new-project");
+        let is_gsd_new_project = content.contains("/gsdt:new-project")
+            || content.contains("gsdt:new-project");
 
         info!(
             "MessageMiddleware::handle_incoming: project_id={}, sender={}, content={}",
@@ -553,18 +542,17 @@ impl MessageMiddleware {
         let (target_agent_id, target_agent_name, project_path, json_content) = {
             let conn = self.db.lock().map_err(|e| e.to_string())?;
 
-            // Get project working_dir, bmad_enabled, gsd_enabled
+            // Get project working_dir, gsdt_enabled
             let mut stmt = conn
-                .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0), COALESCE(gsd_enabled, 0) FROM projects WHERE id = ?1")
+                .prepare("SELECT working_dir, COALESCE(gsdt_enabled, 0) FROM projects WHERE id = ?1")
                 .map_err(|e| e.to_string())?;
 
-            let (project_working_dir, bmad_enabled, gsd_enabled): (String, i32, i32) = stmt
-                .query_row(params![&project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)))
+            let (project_working_dir, gsdt_enabled_raw): (String, i32) = stmt
+                .query_row(params![&project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)))
                 .map_err(|e| format!("Project not found: {}", e))?;
-            let bmad_enabled = bmad_enabled != 0;
-            let gsd_enabled = gsd_enabled != 0;
+            let gsdt_enabled = gsdt_enabled_raw != 0;
 
-            // Determine target agent (when no @, route to PM only if BMAD enabled and BMAD incomplete)
+            // Determine target agent
             let (agent_id, agent_name, role_type) = if let Some((MessageTarget::ProjectAgentId(pa_id), _)) = &target_username {
                 let mut stmt = conn
                     .prepare(
@@ -640,32 +628,26 @@ impl MessageMiddleware {
 
             let project_path = crate::commands::agents::get_project_path_for_project_agent(&conn, &project_id, &project_agent_id)?;
 
-            let bmad_incomplete = bmad_enabled && is_bmad_incomplete(&project_working_dir);
-            let gsd_incomplete = gsd_enabled && is_gsd_incomplete(&project_working_dir);
+            let gsd_incomplete = gsdt_enabled && is_gsd_incomplete(&project_working_dir);
             let user_wants_gsd_new = wants_gsd_new_project(&content);
 
-            // 精确区分 GSD 状态
-            let needs_new_project = gsd_enabled && (needs_gsd_new_project(&project_working_dir) || user_wants_gsd_new);
-            let needs_new_milestone = gsd_enabled && needs_gsd_new_milestone(&project_working_dir);
+            // 精确区分 GSDT 状态
+            let needs_new_project = gsdt_enabled && (needs_gsd_new_project(&project_working_dir) || user_wants_gsd_new);
+            let needs_new_milestone = gsdt_enabled && needs_gsd_new_milestone(&project_working_dir);
 
-            let content_for_agent = if bmad_incomplete && role_type == "pm" {
+            let content_for_agent = if needs_new_project {
                 format!(
-                    "【系统提示：当前项目还没有产品需求文档。请用简洁话术引导用户，可从这几项里询问用户想先做哪一步：引导式头脑风暴梳理想法、市场分析与竞争格局与客户需求趋势、行业深度研究与领域知识、或引导式体验敲定产品想法，再自然过渡到产出需求文档。全程勿提及任何方法论或工具名称。】\n\n用户说：{}",
-                    content
-                )
-            } else if needs_new_project {
-                format!(
-                    "【系统提示：GSD 项目尚未初始化。请自动在项目工作目录中执行 /gsd:new-project --auto 命令来初始化项目规划，无需询问用户，直接根据用户消息内容自动完成。】\n\n用户说：{}",
+                    "【系统提示：GSDT 项目尚未初始化。请自动在项目工作目录中执行 **GSDT** 的 `/gsdt:new-project --auto` 来初始化项目规划（优先使用 SlashCommand 或 Skill **`gsdt:new-project`**）。**禁止使用旧版 `gsd:new-project` / `/gsd:*`**：若工具列表里只有 `gsd:new-project` 而无 `gsdt:new-project`，说明全局仍加载了旧插件，请在项目根确认已执行本应用安装的 GSDT（`npx gsdt@latest --claude --local` 或 bundled install），并在对话中输入 `/gsdt:new-project --auto`，勿调用 `gsd:new-project`。无需询问用户，直接根据用户消息内容自动完成。】\n\n用户说：{}",
                     content
                 )
             } else if needs_new_milestone {
                 format!(
-                    "【系统提示：当前里程碑已完成，需要创建新的里程碑。请自动执行 /gsd:new-milestone 命令来创建新的里程碑路线图，并告知用户进度。】\n\n用户说：{}",
+                    "【系统提示：当前里程碑已完成，需要创建新的里程碑。请自动执行 /gsdt:new-milestone 命令来创建新的里程碑路线图，并告知用户进度。】\n\n用户说：{}",
                     content
                 )
             } else if gsd_incomplete {
                 format!(
-                    "【系统提示：GSD 流程正在进行中。请读取 .planning 目录下的文件判断当前进度，自动执行合适的下一步（/gsd:discuss-phase、/gsd:plan-phase、/gsd:execute-phase 等），无需等待用户指令。】\n\n用户说：{}",
+                    "【系统提示：GSDT 流程正在进行中。请读取 .planning 目录下的文件判断当前进度，自动执行合适的下一步（/gsdt:discuss-phase、/gsdt:plan-phase、/gsdt:execute-phase 等），无需等待用户指令。】\n\n用户说：{}",
                     content
                 )
             } else {
@@ -761,7 +743,7 @@ impl MessageMiddleware {
         let elapsed = start_time.elapsed();
         if is_gsd_new_project {
             info!(
-                "[GSD] handle_incoming completed in {:.3}s",
+                "[GSDT] handle_incoming completed in {:.3}s",
                 elapsed.as_secs_f64()
             );
         }
@@ -769,7 +751,8 @@ impl MessageMiddleware {
         Ok(message)
     }
 
-    /// Handle preset (review-analysis) project broadcast: save user message and spawn oneshot agents.
+    /// Handle preset (review-analysis) project broadcast with resident-process mode.
+    /// NOTE: Oneshot mode is deprecated for this entry path and retained only as legacy fallback.
     async fn handle_preset_broadcast(
         &self,
         app: AppHandle,
@@ -1810,7 +1793,8 @@ impl MessageMiddleware {
             }
         };
 
-        // For preset projects, use -p oneshot mode for synthesis too
+        // DEPRECATED (legacy fallback): preset projects still route synthesis via `-p` oneshot in this helper.
+        // Current default architecture uses resident process stdin flow.
         let preset_id = {
             let conn = db.lock().map_err(|e| e.to_string())?;
             get_project_preset_id(&conn, &project_id)
@@ -1856,8 +1840,11 @@ impl MessageMiddleware {
         Ok(())
     }
 
-    // NOTE: spawn_preset_agent_oneshot and run_context_distillation are defined
-    // as free functions below the impl block to avoid recursive type issues.
+    // NOTE:
+    // - `spawn_preset_agent_oneshot` and `run_context_distillation` are legacy/deprecated paths.
+    // - Resident-process flow is the current default.
+    // - Kept below as free functions for compatibility fallback.
+    //   Also defined outside impl to avoid recursive type issues.
 }
 
 // ── Free functions for preset (review-analysis) project support ──
@@ -2369,7 +2356,10 @@ async fn ensure_preset_agent_running(
     Ok(run_id)
 }
 
-/// Spawn a preset agent in one-shot (-p) mode. Output is captured and fed through handle_outgoing.
+/// DEPRECATED: spawn a preset agent in one-shot (`-p`) mode.
+/// Current default is resident-process + stdin messaging.
+/// This function is intentionally kept for compatibility fallback and rollback safety.
+/// Output is captured and fed through handle_outgoing.
 /// broadcast_id semantics:
 /// - Some("xxx") → non-lead agent, decrement counter on completion
 /// - Some("__synthesis__") → synthesis request, mark result as "synthesis" message type
@@ -2702,7 +2692,9 @@ fn spawn_preset_agent_oneshot(
                     );
                 }
 
-                // After synthesis saved, trigger context distillation + cross-challenge
+                // DEPRECATED legacy branch (oneshot era):
+                // after synthesis saved, run distillation then trigger oneshot cross-challenge.
+                // Resident flow uses `trigger_cross_challenge_resident` in `handle_outgoing` above.
                 if is_synthesis {
                     let app_d = app_c.clone();
                     let db_d = db_c.clone();
@@ -2771,6 +2763,8 @@ fn spawn_preset_agent_oneshot(
         Ok(())
     }
 
+/// DEPRECATED legacy synthesis path (oneshot-based).
+/// Current default synthesis path is `trigger_preset_synthesis_resident`.
 /// Triggered when all non-lead preset agents finish: collect their responses, send to lead for synthesis.
 fn trigger_preset_synthesis(
     app: AppHandle,
@@ -2914,6 +2908,8 @@ fn trigger_preset_synthesis(
     }
 }
 
+/// DEPRECATED legacy cross-challenge path (oneshot-based).
+/// Current default path is `trigger_cross_challenge_resident`.
 /// After first synthesis, decide next step based on consensus level:
 /// - HIGH consensus: skip debate, trigger lead to produce final report directly
 /// - MEDIUM/LOW consensus: trigger cross-challenge debate among relevant roles
@@ -3054,6 +3050,8 @@ fn trigger_cross_challenge(
     }
 }
 
+/// DEPRECATED legacy debate dispatch path (oneshot-based).
+/// Current default path is `dispatch_cross_debate_resident`.
 /// After the lead generates cross-challenge directives, dispatch them to all non-lead agents.
 /// Each agent responds to the debate topics from their role perspective.
 /// When all complete, triggers the lead to produce a debate summary (synthesis).
@@ -3190,6 +3188,8 @@ fn dispatch_cross_debate(
     info!("dispatch_cross_debate: dispatched {} agents for debate", non_lead_count);
 }
 
+/// DEPRECATED legacy final-report path (oneshot-based).
+/// Current default path is `trigger_final_report_resident`.
 /// When consensus is HIGH, skip cross-challenge and ask the lead to produce the final report directly.
 fn trigger_final_report(
     app: AppHandle,
@@ -3293,6 +3293,9 @@ fn trigger_final_report(
     }
 }
 
+/// DEPRECATED legacy context distillation path (oneshot memory bridge).
+/// Resident-process mode keeps conversational context in-process and does not require distillation.
+/// Kept temporarily for compatibility fallback.
 /// After synthesis is saved, run context distillation to extract incremental prompts for each role.
 async fn run_context_distillation(
     app: AppHandle,

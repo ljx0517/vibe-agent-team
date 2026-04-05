@@ -676,10 +676,10 @@ pub(crate) async fn try_auto_assign_tasks(
     }
 
     // -----------------------------------------------------------------------
-    // GSD: try to assign one open gsd_assignments plan to an idle teammate
+    // GSDT: try to assign one open gsd_assignments plan to an idle teammate
     // -----------------------------------------------------------------------
     let registry_state = crate::process::ProcessRegistryState(registry.clone());
-    if crate::commands::gsd::try_assign_one_gsd_plan(
+    if crate::commands::gsdt::try_assign_one_gsdt_plan(
         &project_id,
         &project_working_dir,
         &db,
@@ -688,7 +688,7 @@ pub(crate) async fn try_auto_assign_tasks(
     )
     .await
     {
-        info!("try_auto_assign_tasks: assigned one GSD plan for project_id={}", project_id);
+        info!("try_auto_assign_tasks: assigned one GSDT plan for project_id={}", project_id);
     }
 
     info!("[PIPELINE] ====== try_auto_assign_tasks END ====== project_id={}", project_id);

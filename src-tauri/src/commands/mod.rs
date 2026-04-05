@@ -1,11 +1,12 @@
 pub mod agents;
 pub mod claude;
-pub mod gsd;
+pub mod gsdt;
 pub mod gsd_evaluation;
 pub mod mcp;
 pub mod message;
 pub mod message_middleware;
 pub mod name_generator;
+pub mod providers;
 pub mod proxy;
 pub mod requirements;
 pub mod slash_commands;

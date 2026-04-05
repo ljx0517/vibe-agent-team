@@ -69,8 +69,7 @@ fn init_pipeline_tables(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             working_dir TEXT,
             prompt TEXT,
             initializing INTEGER NOT NULL DEFAULT 0,
-            bmad_enabled INTEGER NOT NULL DEFAULT 0,
-            gsd_enabled INTEGER NOT NULL DEFAULT 0,
+            gsdt_enabled INTEGER NOT NULL DEFAULT 0,
             remote_project_id TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

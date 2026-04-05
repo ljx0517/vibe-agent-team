@@ -1,0 +1,92 @@
+{
+  "id": "review-analysis-group",
+  "name": "开发评审组",
+  "description": "聚焦「怎么做」—— 帮你把想法变成可执行的开发方案，包括功能规划、需求分析、技术架构、用户体验和风险评估。",
+  "icon": "🛠️",
+  "gsdt_enabled": false,
+  "variants": [
+    {
+      "id": "standard",
+      "name": "完整模式（7人）",
+      "description": "7 位专家全面评审，覆盖功能规划、需求分析、技术架构、用户体验、风险评估等所有维度",
+      "member_keys": ["review_lead", "product_planner", "tech_architect", "ux_expert", "requirements_analyst", "risk_analyst", "devils_advocate"]
+    },
+    {
+      "id": "lite",
+      "name": "精简模式（4人）",
+      "description": "4 位核心专家快速评审，产品规划与需求分析合并，魔鬼代言人兼顾风险挑战",
+      "member_keys": ["review_lead", "product_planner_combo", "tech_architect", "devils_advocate"]
+    }
+  ],
+  "members": [
+    {
+      "key": "review_lead",
+      "name": "组长",
+      "role_type": "review_lead",
+      "prompt_template": "review-lead.md",
+      "model": "sonnet",
+      "is_lead": true,
+      "color": "#6366F1"
+    },
+    {
+      "key": "product_planner",
+      "name": "产品规划师",
+      "role_type": "product_planner",
+      "prompt_template": "product-planner.md",
+      "model": "sonnet",
+      "color": "#F59E0B"
+    },
+    {
+      "key": "tech_architect",
+      "name": "技术架构师",
+      "role_type": "tech_architect",
+      "prompt_template": "tech-architect.md",
+      "model": "sonnet",
+      "color": "#3B82F6"
+    },
+    {
+      "key": "ux_expert",
+      "name": "用户体验专家",
+      "role_type": "ux_expert",
+      "prompt_template": "ux-expert.md",
+      "model": "sonnet",
+      "color": "#EC4899"
+    },
+    {
+      "key": "requirements_analyst",
+      "name": "需求分析师",
+      "role_type": "requirements_analyst",
+      "prompt_template": "requirements-analyst.md",
+      "model": "sonnet",
+      "color": "#10B981"
+    },
+    {
+      "key": "risk_analyst",
+      "name": "风险分析师",
+      "role_type": "risk_analyst",
+      "prompt_template": "risk-analyst.md",
+      "model": "sonnet",
+      "color": "#EF4444"
+    },
+    {
+      "key": "devils_advocate",
+      "name": "魔鬼代言人",
+      "role_type": "devils_advocate",
+      "prompt_template": "devils-advocate.md",
+      "model": "sonnet",
+      "color": "#8B5CF6"
+    },
+    {
+      "key": "product_planner_combo",
+      "name": "产品规划师",
+      "role_type": "product_planner",
+      "prompt_template": "business-market-analyst.md",
+      "model": "sonnet",
+      "color": "#F59E0B"
+    }
+  ],
+  "skills": [
+    "agent-team-comms",
+    "message-humanizer"
+  ]
+}

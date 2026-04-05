@@ -1,0 +1,92 @@
+{
+  "id": "startup-evaluation-group",
+  "name": "创业评估组",
+  "description": "聚焦「能不能成」—— 从投资价值、市场空间、技术可行性、财务模型等维度全方位评估创业想法的可行性。",
+  "icon": "🚀",
+  "gsdt_enabled": false,
+  "variants": [
+    {
+      "id": "standard",
+      "name": "完整模式（8人）",
+      "description": "8 位专家全面评估，覆盖投资、市场、商业、技术、财务、风险等所有维度",
+      "member_keys": ["startup_review_lead", "investment_analyst", "market_analyst", "business_strategist", "tech_advisor", "financial_analyst", "startup_risk_analyst", "devils_advocate"]
+    },
+    {
+      "id": "lite",
+      "name": "精简模式（4人）",
+      "description": "4 位核心专家快速评估，聚焦投资、商业、技术三大核心维度",
+      "member_keys": ["startup_review_lead", "investment_analyst", "business_strategist", "devils_advocate"]
+    }
+  ],
+  "members": [
+    {
+      "key": "startup_review_lead",
+      "name": "组长",
+      "role_type": "review_lead",
+      "prompt_template": "startup-review-lead.md",
+      "model": "sonnet",
+      "is_lead": true,
+      "color": "#6366F1"
+    },
+    {
+      "key": "investment_analyst",
+      "name": "投资分析师",
+      "role_type": "investment_analyst",
+      "prompt_template": "investment-analyst.md",
+      "model": "sonnet",
+      "color": "#F59E0B"
+    },
+    {
+      "key": "market_analyst",
+      "name": "市场分析师",
+      "role_type": "market_analyst",
+      "prompt_template": "market-analyst.md",
+      "model": "sonnet",
+      "color": "#10B981"
+    },
+    {
+      "key": "business_strategist",
+      "name": "商业策略师",
+      "role_type": "business_strategist",
+      "prompt_template": "business-strategist.md",
+      "model": "sonnet",
+      "color": "#F97316"
+    },
+    {
+      "key": "tech_advisor",
+      "name": "技术顾问",
+      "role_type": "tech_advisor",
+      "prompt_template": "tech-advisor.md",
+      "model": "sonnet",
+      "color": "#3B82F6"
+    },
+    {
+      "key": "financial_analyst",
+      "name": "财务分析师",
+      "role_type": "financial_analyst",
+      "prompt_template": "financial-analyst.md",
+      "model": "sonnet",
+      "color": "#EF4444"
+    },
+    {
+      "key": "startup_risk_analyst",
+      "name": "风险分析师",
+      "role_type": "risk_analyst",
+      "prompt_template": "startup-risk-analyst.md",
+      "model": "sonnet",
+      "color": "#EF4444"
+    },
+    {
+      "key": "devils_advocate",
+      "name": "魔鬼代言人",
+      "role_type": "devils_advocate",
+      "prompt_template": "startup-devils-advocate.md",
+      "model": "sonnet",
+      "color": "#8B5CF6"
+    }
+  ],
+  "skills": [
+    "agent-team-comms",
+    "message-humanizer"
+  ]
+}

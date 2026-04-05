@@ -1,4 +1,4 @@
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -129,6 +129,92 @@ fn extract_all_messages(output: &str) -> Vec<(String, String)> {
     }
 
     messages
+}
+
+/// Truncate very long stream lines for `debug!` so logs stay usable (character-based).
+const TEAMMATE_LOG_RAW_MAX_CHARS: usize = 8192;
+
+fn truncate_for_teammate_log(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_chars {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    format!("{}… [truncated to {} chars of {} total]", head, max_chars, n)
+}
+
+/// Best-effort one-line summary for Claude Code `stream-json` stdout (for `info!` without dumping megabytes).
+fn summarize_claude_stream_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return "empty_line".to_string();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return format!("non_json bytes={}", trimmed.len());
+    };
+    let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("?");
+    let mut parts: Vec<String> = vec![format!("type={}", ty)];
+    if let Some(s) = v.get("subtype").and_then(|x| x.as_str()) {
+        parts.push(format!("sub={}", s));
+    }
+    if let Some(s) = v.get("session_id").and_then(|x| x.as_str()) {
+        let sid = if s.len() > 20 {
+            format!("{}…{}", &s[..8], &s[s.len() - 6..])
+        } else {
+            s.to_string()
+        };
+        parts.push(format!("sid={}", sid));
+    }
+    match ty {
+        "assistant" => {
+            if let Some(msg) = v.get("message") {
+                if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+                    for item in arr {
+                        let it = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        match it {
+                            "thinking" => parts.push("chunk=thinking".to_string()),
+                            "text" => {
+                                let t = item.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                                let snippet: String = t
+                                    .chars()
+                                    .map(|c| if c == '\n' { ' ' } else { c })
+                                    .take(48)
+                                    .collect();
+                                if !snippet.is_empty() {
+                                    parts.push(format!("text~={}", snippet));
+                                }
+                            }
+                            "tool_use" => {
+                                let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                                parts.push(format!("tool={}", name));
+                            }
+                            _ => parts.push(format!("chunk={}", it)),
+                        }
+                    }
+                }
+            }
+        }
+        "result" => {
+            if let Some(sr) = v.get("stop_reason").and_then(|x| x.as_str()) {
+                parts.push(format!("stop={}", sr));
+            }
+            if let Some(c) = v.get("total_cost_usd") {
+                parts.push(format!("cost_usd={}", c));
+            }
+            if let Some(turns) = v.get("num_turns") {
+                parts.push(format!("num_turns={}", turns));
+            }
+            if let Some(e) = v.get("is_error").and_then(|x| x.as_bool()) {
+                parts.push(format!("is_error={}", e));
+            }
+        }
+        "user" => {
+            parts.push("stream_role=user".to_string());
+        }
+        "system" => {}
+        _ => {}
+    }
+    parts.join(" | ")
 }
 
 /// Get agent info by project_agent_id
@@ -351,9 +437,34 @@ pub fn start_teammate_agent_core(
     registry: std::sync::Arc<crate::process::ProcessRegistry>,
 ) -> Result<String, String> {
     info!(
-        "Starting teammate agent (core): {} (project_agent_id: {}) in project: {}",
+        "Starting teammate agent (core): {} (project_agent_id: {}) caller cwd hint: {}",
         agent_id, project_agent_id, project_path
     );
+
+    // Canonical cwd: `COALESCE(project_agents.work_dir, projects.working_dir)` — must not trust the
+    // caller's path (UI may pass a stale workspace_path). Claude's process cwd drives relative Write/Bash paths.
+    let project_path_hint = project_path.clone();
+    let project_path = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        match crate::commands::agents::get_project_path_for_project_agent(&conn, &project_id, &project_agent_id) {
+            Ok(p) => {
+                if p != project_path_hint {
+                    info!(
+                        "Teammate cwd: resolved from DB (overrides caller hint): db={} hint={}",
+                        p, project_path_hint
+                    );
+                }
+                p
+            }
+            Err(e) => {
+                warn!(
+                    "Teammate cwd: DB resolve failed ({}), using caller hint: {}",
+                    e, project_path_hint
+                );
+                project_path_hint
+            }
+        }
+    };
 
     // Query agent from DB (synchronous — this is a regular fn, no async concerns)
     let agent = {
@@ -392,6 +503,49 @@ pub fn start_teammate_agent_core(
             },
         )
         .map_err(|e| format!("Failed to get agent {}: {}", agent_id, e))?
+    };
+
+    let gsdt_enabled: bool = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT COALESCE(gsdt_enabled, 0) FROM projects WHERE id = ?1",
+            params![&project_id],
+            |row| Ok(row.get::<_, i32>(0)? != 0),
+        )
+        .unwrap_or(false)
+    };
+    let role_for_gsdt = agent.role_type.as_deref().unwrap_or("");
+    let effective_system_prompt = crate::commands::agents::apply_gsdt_policy_to_stored_prompt(
+        &agent.system_prompt,
+        role_for_gsdt,
+        gsdt_enabled,
+    );
+
+    // Query project info (name and description) for injecting into system prompt
+    let (project_name, project_description) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT name, description FROM projects WHERE id = ?1",
+            params![&project_id],
+            |row| {
+                let name: String = row.get(0)?;
+                let description: Option<String> = row.get(1)?;
+                Ok((name, description))
+            },
+        )
+        .unwrap_or_else(|_| (project_path.clone(), None))
+    };
+
+    // Build enhanced system prompt with project context
+    let enhanced_system_prompt = if effective_system_prompt.is_empty() {
+        effective_system_prompt.clone()
+    } else {
+        let project_context = format!(
+            "\n\n### 当前项目信息\n- **项目名称**: {}\n- **项目描述**: {}\n",
+            project_name,
+            project_description.as_deref().unwrap_or("(暂无描述)")
+        );
+        format!("{}{}", effective_system_prompt, project_context)
     };
 
     // Determine model to use
@@ -447,7 +601,7 @@ pub fn start_teammate_agent_core(
 
     let mut agent_config = serde_json::json!({
         "description": agent.default_task.clone().unwrap_or_else(|| format!("Teammate agent: {}", agent.name)),
-        "prompt": agent.system_prompt,
+        "prompt": enhanced_system_prompt.clone(),
         "tools": tools,
         "model": execution_model.clone(),
         "permissionMode": permission_mode,
@@ -513,14 +667,19 @@ pub fn start_teammate_agent_core(
     args.push("stream-json".to_string());
     args.push("--verbose".to_string());
 
-    if !agent.system_prompt.is_empty() {
+    if !enhanced_system_prompt.is_empty() {
         args.push("--system-prompt".to_string());
-        args.push(agent.system_prompt.clone());
+        args.push(enhanced_system_prompt.clone());
     }
     if !execution_model.is_empty() {
         args.push("--model".to_string());
         args.push(execution_model.clone());
     }
+    // No in-process `canUseTool` (Agent SDK user-input flow). Explicitly allow AskUserQuestion before
+    // `--dangerously-skip-permissions` so headless stream-json can surface questions; answers go via stdin
+    // `tool_result` using the same `{ questions, answers }` shape as SDK `updated_input`.
+    args.push("--allowedTools".to_string());
+    args.push("AskUserQuestion".to_string());
     if permission_mode == "bypassPermissions" {
         args.push("--dangerously-skip-permissions".to_string());
     }
@@ -531,6 +690,18 @@ pub fn start_teammate_agent_core(
     })?;
 
     info!("Claude args (core): {:?}", args);
+    info!(
+        "Teammate spawn context (core): project_agent_id={} project_id={} cwd={} claude_bin={} resume_claude_session={} model={} permission_mode={} tools_count={} disallowed_tools_count={}",
+        project_agent_id,
+        project_id,
+        project_path,
+        claude_path,
+        resume_id.is_some(),
+        execution_model,
+        permission_mode,
+        tools.len(),
+        disallowed_tools.len()
+    );
 
     let mut cmd = create_command_with_env(&claude_path);
     if std::env::var("API_TIMEOUT_MS").is_err() {
@@ -571,48 +742,105 @@ pub fn start_teammate_agent_core(
     let stdout_task = tokio::spawn(async move {
         let stdout_reader = tokio::io::BufReader::new(stdout);
         let mut lines = stdout_reader.lines();
+        let mut line_count: u64 = 0;
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            info!("Teammate stdout (core): {}", line);
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    line_count += 1;
+                    let summary = summarize_claude_stream_line(&line);
+                    info!(
+                        "Teammate stdout (core) project_agent_id={} line#={} bytes={} {}",
+                        session_id_clone,
+                        line_count,
+                        line.len(),
+                        summary
+                    );
+                    debug!(
+                        "Teammate stdout (core) project_agent_id={} raw: {}",
+                        session_id_clone,
+                        truncate_for_teammate_log(&line, TEAMMATE_LOG_RAW_MAX_CHARS)
+                    );
 
-            // Persist Claude's session_id when we see it so next run can use --resume
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                if let Some(sid) = json.get("session_id").and_then(|v| v.as_str()) {
-                    if !sid.is_empty() {
-                        if let Ok(conn) = db_for_output.lock() {
-                            let _ = conn.execute(
-                                "UPDATE project_agents SET session_id = ?1, updated_at = datetime('now') WHERE id = ?2",
-                                params![sid, session_id_clone.as_str()],
-                            );
-                            info!("Persisted Claude session_id for project_agent {}: {}", session_id_clone, sid);
+                    // Persist Claude's session_id when we see it so next run can use --resume
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                        if let Some(sid) = json.get("session_id").and_then(|v| v.as_str()) {
+                            if !sid.is_empty() {
+                                if let Ok(conn) = db_for_output.lock() {
+                                    match conn.execute(
+                                        "UPDATE project_agents SET session_id = ?1, updated_at = datetime('now') WHERE id = ?2",
+                                        params![sid, session_id_clone.as_str()],
+                                    ) {
+                                        Ok(rows) => info!(
+                                            "Persisted Claude session_id for project_agent {}: {} (rows_affected={})",
+                                            session_id_clone,
+                                            sid,
+                                            rows
+                                        ),
+                                        Err(e) => warn!(
+                                            "Failed to persist session_id for project_agent {}: {}",
+                                            session_id_clone,
+                                            e
+                                        ),
+                                    }
+                                } else {
+                                    warn!(
+                                        "Persist session_id: DB lock failed for project_agent {}",
+                                        session_id_clone
+                                    );
+                                }
+                            }
                         }
                     }
+
+                    let line_for_mw = line.clone();
+                    let _ = registry_clone.append_live_output(session_id_clone.clone(), &line);
+                    let _ = app_handle.emit(
+                        &format!("teammate-output:{}", session_id_clone),
+                        &line,
+                    );
+
+                    let db_clone = db_for_output.clone();
+                    let registry_mw = registry_clone.clone();
+                    let session_id_mw = session_id_clone.clone();
+                    let project_id_mw = project_id_for_middleware.clone();
+                    let app_clone = app_handle.clone();
+
+                    tokio::spawn(async move {
+                        let middleware = crate::commands::message_middleware::MessageMiddleware::new(
+                            db_clone,
+                            registry_mw,
+                        );
+                        if let Err(e) = middleware
+                            .handle_outgoing(app_clone, session_id_mw, project_id_mw, line_for_mw)
+                            .await
+                        {
+                            debug!("Message middleware error (core, non-fatal): {}", e);
+                        }
+                    });
+                }
+                Ok(None) => {
+                    info!(
+                        "Teammate stdout (core): EOF project_agent_id={} total_lines={}",
+                        session_id_clone,
+                        line_count
+                    );
+                    break;
+                }
+                Err(e) => {
+                    error!(
+                        "Teammate stdout (core): read error project_agent_id={} lines_so_far={}: {}",
+                        session_id_clone, line_count, e
+                    );
+                    break;
                 }
             }
-
-            let _ = registry_clone.append_live_output(session_id_clone.clone(), &line);
-            let _ = app_handle.emit(
-                &format!("teammate-output:{}", session_id_clone),
-                &line,
-            );
-
-            let db_clone = db_for_output.clone();
-            let registry_mw = registry_clone.clone();
-            let session_id_mw = session_id_clone.clone();
-            let project_id_mw = project_id_for_middleware.clone();
-            let app_clone = app_handle.clone();
-
-            tokio::spawn(async move {
-                let middleware = crate::commands::message_middleware::MessageMiddleware::new(
-                    db_clone,
-                    registry_mw,
-                );
-                if let Err(e) = middleware.handle_outgoing(app_clone, session_id_mw, project_id_mw, line).await {
-                    log::debug!("Message middleware error (core, non-fatal): {}", e);
-                }
-            });
         }
-        info!("Teammate stdout reader finished (core)");
+        info!(
+            "Teammate stdout reader finished (core) project_agent_id={} total_lines={}",
+            session_id_clone,
+            line_count
+        );
     });
 
     let app_handle_stderr = app.clone();
@@ -620,12 +848,43 @@ pub fn start_teammate_agent_core(
     let stderr_task = tokio::spawn(async move {
         let stderr_reader = tokio::io::BufReader::new(stderr);
         let mut lines = stderr_reader.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            error!("Teammate stderr (core): {}", line);
-            let _ = app_handle_stderr.emit(&format!("teammate-error:{}", session_id_stderr), &line);
-            let _ = app_handle_stderr.emit("teammate-error", &line);
+        let mut stderr_line_count: u64 = 0;
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    stderr_line_count += 1;
+                    error!(
+                        "Teammate stderr (core) project_agent_id={} line#={} bytes={}: {}",
+                        session_id_stderr,
+                        stderr_line_count,
+                        line.len(),
+                        line
+                    );
+                    let _ = app_handle_stderr.emit(&format!("teammate-error:{}", session_id_stderr), &line);
+                    let _ = app_handle_stderr.emit("teammate-error", &line);
+                }
+                Ok(None) => {
+                    info!(
+                        "Teammate stderr (core): EOF project_agent_id={} total_lines={}",
+                        session_id_stderr,
+                        stderr_line_count
+                    );
+                    break;
+                }
+                Err(e) => {
+                    error!(
+                        "Teammate stderr (core): read error project_agent_id={} lines_so_far={}: {}",
+                        session_id_stderr, stderr_line_count, e
+                    );
+                    break;
+                }
+            }
         }
-        info!("Teammate stderr reader finished (core)");
+        info!(
+            "Teammate stderr reader finished (core) project_agent_id={} total_lines={}",
+            session_id_stderr,
+            stderr_line_count
+        );
     });
 
     registry
@@ -653,13 +912,37 @@ pub fn start_teammate_agent_core(
     let project_agent_id_for_monitor = project_agent_id.clone();
     let db_monitor = db.clone();
     tokio::spawn(async move {
-        let _ = stdout_task.await;
-        let _ = stderr_task.await;
+        let out_res = stdout_task.await;
+        let err_res = stderr_task.await;
+        info!(
+            "Teammate agent I/O tasks joined (core) project_agent_id={} stdout_task_ok={} stderr_task_ok={}",
+            session_id_monitor,
+            out_res.is_ok(),
+            err_res.is_ok()
+        );
+        if let Err(ref e) = out_res {
+            warn!(
+                "Teammate stdout task panicked or cancelled (core) project_agent_id={}: {:?}",
+                session_id_monitor, e
+            );
+        }
+        if let Err(ref e) = err_res {
+            warn!(
+                "Teammate stderr task panicked or cancelled (core) project_agent_id={}: {:?}",
+                session_id_monitor, e
+            );
+        }
         info!("Teammate agent {} finished (core)", session_id_monitor);
 
         // 1. 在 unregister 之前：捕获退出码 + 读取重启元数据
         let exit_code = registry_monitor.try_get_exit_code(&session_id_monitor);
         let proc_info = registry_monitor.get_process_info(&session_id_monitor);
+        info!(
+            "Teammate process exit snapshot (core) project_agent_id={} exit_code={:?} proc_info_present={}",
+            session_id_monitor,
+            exit_code,
+            proc_info.is_some()
+        );
 
         // 2a. GSD plan subagent: run_id like "task:pa:gsd:01-02" → update gsd_assignments only
         if session_id_monitor.contains(":gsd:") {
@@ -691,13 +974,14 @@ pub fn start_teammate_agent_core(
                         );
                     });
                 }
+                let payload = serde_json::json!({
+                    "plan_id": gsd_plan_id,
+                    "status": new_status,
+                    "session_id": null
+                });
                 let _ = app_handle_monitor.emit(
-                    &format!("gsd-assignment:{}", gsd_project_id),
-                    serde_json::json!({
-                        "plan_id": gsd_plan_id,
-                        "status": new_status,
-                        "session_id": null
-                    }),
+                    &format!("gsdt-assignment:{}", gsd_project_id),
+                    payload,
                 );
                 update_member_status(&app_handle_monitor, &gsd_project_id, &project_agent_id_for_monitor, "stopped");
                 let _ = registry_monitor.unregister_process(session_id_monitor.clone());
@@ -877,9 +1161,32 @@ pub fn start_task_subagent(
 ) -> Result<String, String> {
     let run_id = format!("{}{}:{}", TASK_SUBAGENT_RUN_ID_PREFIX, project_agent_id, task_id);
     info!(
-        "[PIPELINE] start_task_subagent: run_id={}, task_id={}, agent_id={}, project_agent_id={}, cwd={}",
+        "[PIPELINE] start_task_subagent: run_id={}, task_id={}, agent_id={}, project_agent_id={}, caller cwd hint={}",
         run_id, task_id, agent_id, project_agent_id, project_path
     );
+
+    let project_path_hint = project_path.clone();
+    let project_path = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        match crate::commands::agents::get_project_path_for_project_agent(&conn, &project_id, &project_agent_id) {
+            Ok(p) => {
+                if p != project_path_hint {
+                    info!(
+                        "Task subagent cwd: resolved from DB (overrides hint): db={} hint={}",
+                        p, project_path_hint
+                    );
+                }
+                p
+            }
+            Err(e) => {
+                warn!(
+                    "Task subagent cwd: DB resolve failed ({}), using hint: {}",
+                    e, project_path_hint
+                );
+                project_path_hint
+            }
+        }
+    };
 
     let agent = {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -919,6 +1226,22 @@ pub fn start_task_subagent(
         .map_err(|e| format!("Failed to get agent {}: {}", agent_id, e))?
     };
 
+    let gsdt_enabled: bool = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT COALESCE(gsdt_enabled, 0) FROM projects WHERE id = ?1",
+            params![&project_id],
+            |row| Ok(row.get::<_, i32>(0)? != 0),
+        )
+        .unwrap_or(false)
+    };
+    let role_for_gsdt = agent.role_type.as_deref().unwrap_or("");
+    let system_prompt = crate::commands::agents::apply_gsdt_policy_to_stored_prompt(
+        &agent.system_prompt,
+        role_for_gsdt,
+        gsdt_enabled,
+    );
+
     let execution_model = model.unwrap_or_else(|| agent.model.clone());
     let settings = parse_agent_settings(&agent.settings);
     let hooks = parse_agent_hooks(&agent.hooks);
@@ -948,7 +1271,7 @@ pub fn start_task_subagent(
 
     let mut agent_config = serde_json::json!({
         "description": agent.default_task.clone().unwrap_or_else(|| format!("Task subagent: {}", agent.name)),
-        "prompt": agent.system_prompt,
+        "prompt": system_prompt.clone(),
         "tools": tools,
         "model": execution_model.clone(),
         "permissionMode": permission_mode,
@@ -1010,14 +1333,16 @@ pub fn start_task_subagent(
     args.push("stream-json".to_string());
     args.push("--verbose".to_string());
 
-    if !agent.system_prompt.is_empty() {
+    if !system_prompt.is_empty() {
         args.push("--system-prompt".to_string());
-        args.push(agent.system_prompt.clone());
+        args.push(system_prompt.clone());
     }
     if !execution_model.is_empty() {
         args.push("--model".to_string());
         args.push(execution_model.clone());
     }
+    args.push("--allowedTools".to_string());
+    args.push("AskUserQuestion".to_string());
     if permission_mode == "bypassPermissions" {
         args.push("--dangerously-skip-permissions".to_string());
     }
@@ -1026,6 +1351,21 @@ pub fn start_task_subagent(
         error!("Failed to find claude binary: {}", e);
         e
     })?;
+
+    info!("Claude args (subagent run_id={}): {:?}", run_id, args);
+    info!(
+        "Teammate spawn context (subagent): run_id={} task_id={} project_agent_id={} project_id={} cwd={} claude_bin={} model={} permission_mode={} tools_count={} disallowed_tools_count={}",
+        run_id,
+        task_id,
+        project_agent_id,
+        project_id,
+        project_path,
+        claude_path,
+        execution_model,
+        permission_mode,
+        tools.len(),
+        disallowed_tools.len()
+    );
 
     let mut cmd = create_command_with_env(&claude_path);
     if std::env::var("API_TIMEOUT_MS").is_err() {
@@ -1053,7 +1393,20 @@ pub fn start_task_subagent(
     let stderr = child.stderr.take().ok_or("Failed to get stderr")?;
     let stdin = child.stdin.take().ok_or("Failed to get stdin")?;
     let pid = child.id().unwrap_or(0);
-    info!("Task subagent spawned run_id={} PID={}", run_id, pid);
+    info!(
+        "Task subagent spawned run_id={} PID={} project_id={} project_agent_id={}",
+        run_id, pid, project_id, project_agent_id
+    );
+    debug!(
+        "Subagent session_id persist rule: only when run_id does NOT start with {:?}; this run_id starts_with_prefix={} (persist from stdout {})",
+        TASK_SUBAGENT_RUN_ID_PREFIX,
+        run_id.starts_with(TASK_SUBAGENT_RUN_ID_PREFIX),
+        if run_id.starts_with(TASK_SUBAGENT_RUN_ID_PREFIX) {
+            "skipped"
+        } else {
+            "may run"
+        }
+    );
 
     let app_handle = app.clone();
     let registry_clone = registry.clone();
@@ -1065,45 +1418,93 @@ pub fn start_task_subagent(
     let stdout_task = tokio::spawn(async move {
         let stdout_reader = tokio::io::BufReader::new(stdout);
         let mut lines = stdout_reader.lines();
+        let mut line_count: u64 = 0;
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            info!("Subagent stdout ({}): {}", run_id_stdout, line);
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    line_count += 1;
+                    let summary = summarize_claude_stream_line(&line);
+                    info!(
+                        "Subagent stdout run_id={} line#={} bytes={} {}",
+                        run_id_stdout,
+                        line_count,
+                        line.len(),
+                        summary
+                    );
+                    debug!(
+                        "Subagent stdout run_id={} raw: {}",
+                        run_id_stdout,
+                        truncate_for_teammate_log(&line, TEAMMATE_LOG_RAW_MAX_CHARS)
+                    );
 
-            if !run_id_stdout.starts_with(TASK_SUBAGENT_RUN_ID_PREFIX) {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                    if let Some(sid) = json.get("session_id").and_then(|v| v.as_str()) {
-                        if !sid.is_empty() {
-                            if let Ok(conn) = db_for_output.lock() {
-                                let _ = conn.execute(
-                                    "UPDATE project_agents SET session_id = ?1, updated_at = datetime('now') WHERE id = ?2",
-                                    params![sid, run_id_stdout.as_str()],
-                                );
+                    if !run_id_stdout.starts_with(TASK_SUBAGENT_RUN_ID_PREFIX) {
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                            if let Some(sid) = json.get("session_id").and_then(|v| v.as_str()) {
+                                if !sid.is_empty() {
+                                    if let Ok(conn) = db_for_output.lock() {
+                                        match conn.execute(
+                                            "UPDATE project_agents SET session_id = ?1, updated_at = datetime('now') WHERE id = ?2",
+                                            params![sid, run_id_stdout.as_str()],
+                                        ) {
+                                            Ok(rows) => info!(
+                                                "Persisted Claude session_id (subagent) run_id={} rows_affected={}",
+                                                run_id_stdout, rows
+                                            ),
+                                            Err(e) => warn!(
+                                                "Failed persist session_id (subagent) run_id={}: {}",
+                                                run_id_stdout, e
+                                            ),
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+
+                    let line_for_mw = line.clone();
+                    let _ = registry_clone.append_live_output(run_id_stdout.clone(), &line);
+                    let _ = app_handle.emit(&format!("teammate-output:{}", run_id_stdout), &line);
+
+                    let db_clone = db_for_output.clone();
+                    let registry_mw = registry_clone.clone();
+                    let session_id_mw = run_id_stdout.clone();
+                    let project_id_mw = project_id_mw.clone();
+                    let app_clone = app_handle.clone();
+
+                    tokio::spawn(async move {
+                        let middleware = crate::commands::message_middleware::MessageMiddleware::new(
+                            db_clone,
+                            registry_mw,
+                        );
+                        if let Err(e) = middleware
+                            .handle_outgoing(app_clone, session_id_mw, project_id_mw, line_for_mw)
+                            .await
+                        {
+                            debug!("Message middleware error (subagent, non-fatal): {}", e);
+                        }
+                    });
+                }
+                Ok(None) => {
+                    info!(
+                        "Subagent stdout: EOF run_id={} total_lines={}",
+                        run_id_stdout, line_count
+                    );
+                    break;
+                }
+                Err(e) => {
+                    error!(
+                        "Subagent stdout: read error run_id={} lines_so_far={}: {}",
+                        run_id_stdout, line_count, e
+                    );
+                    break;
                 }
             }
-
-            let _ = registry_clone.append_live_output(run_id_stdout.clone(), &line);
-            let _ = app_handle.emit(&format!("teammate-output:{}", run_id_stdout), &line);
-
-            let db_clone = db_for_output.clone();
-            let registry_mw = registry_clone.clone();
-            let session_id_mw = run_id_stdout.clone();
-            let project_id_mw = project_id_mw.clone();
-            let app_clone = app_handle.clone();
-
-            tokio::spawn(async move {
-                let middleware = crate::commands::message_middleware::MessageMiddleware::new(
-                    db_clone,
-                    registry_mw,
-                );
-                if let Err(e) = middleware.handle_outgoing(app_clone, session_id_mw, project_id_mw, line).await {
-                    log::debug!("Message middleware error (subagent, non-fatal): {}", e);
-                }
-            });
         }
-        info!("Task subagent stdout reader finished run_id={}", run_id_stdout);
+        info!(
+            "Task subagent stdout reader finished run_id={} total_lines={}",
+            run_id_stdout, line_count
+        );
     });
 
     let app_handle_stderr = app.clone();
@@ -1111,12 +1512,41 @@ pub fn start_task_subagent(
     let stderr_task = tokio::spawn(async move {
         let stderr_reader = tokio::io::BufReader::new(stderr);
         let mut lines = stderr_reader.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            error!("Subagent stderr ({}): {}", run_id_stderr, line);
-            let _ = app_handle_stderr.emit(&format!("teammate-error:{}", run_id_stderr), &line);
-            let _ = app_handle_stderr.emit("teammate-error", &line);
+        let mut stderr_line_count: u64 = 0;
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    stderr_line_count += 1;
+                    error!(
+                        "Subagent stderr run_id={} line#={} bytes={}: {}",
+                        run_id_stderr,
+                        stderr_line_count,
+                        line.len(),
+                        line
+                    );
+                    let _ = app_handle_stderr.emit(&format!("teammate-error:{}", run_id_stderr), &line);
+                    let _ = app_handle_stderr.emit("teammate-error", &line);
+                }
+                Ok(None) => {
+                    info!(
+                        "Subagent stderr: EOF run_id={} total_lines={}",
+                        run_id_stderr, stderr_line_count
+                    );
+                    break;
+                }
+                Err(e) => {
+                    error!(
+                        "Subagent stderr: read error run_id={} lines_so_far={}: {}",
+                        run_id_stderr, stderr_line_count, e
+                    );
+                    break;
+                }
+            }
         }
-        info!("Task subagent stderr reader finished run_id={}", run_id_stderr);
+        info!(
+            "Task subagent stderr reader finished run_id={} total_lines={}",
+            run_id_stderr, stderr_line_count
+        );
     });
 
     registry
@@ -1143,11 +1573,36 @@ pub fn start_task_subagent(
     let db_monitor = db.clone();
 
     tokio::spawn(async move {
-        let _ = stdout_task.await;
-        let _ = stderr_task.await;
+        let out_res = stdout_task.await;
+        let err_res = stderr_task.await;
+        info!(
+            "[PIPELINE] subagent I/O tasks joined: run_id={} stdout_task_ok={} stderr_task_ok={}",
+            run_id_monitor,
+            out_res.is_ok(),
+            err_res.is_ok()
+        );
+        if let Err(ref e) = out_res {
+            warn!(
+                "[PIPELINE] subagent stdout task join error run_id={}: {:?}",
+                run_id_monitor, e
+            );
+        }
+        if let Err(ref e) = err_res {
+            warn!(
+                "[PIPELINE] subagent stderr task join error run_id={}: {:?}",
+                run_id_monitor, e
+            );
+        }
 
         let exit_code = registry_monitor.try_get_exit_code(&run_id_monitor);
-        info!("[PIPELINE] subagent_exited: run_id={}, exit_code={:?}, agent={}", run_id_monitor, exit_code, project_agent_id_monitor);
+        let proc_info = registry_monitor.get_process_info(&run_id_monitor);
+        info!(
+            "[PIPELINE] subagent_exited: run_id={}, exit_code={:?}, agent={}, proc_info_present={}",
+            run_id_monitor,
+            exit_code,
+            project_agent_id_monitor,
+            proc_info.is_some()
+        );
 
         let task_opt = db_monitor.lock().ok().and_then(|c| {
             c.query_row(
@@ -1306,6 +1761,45 @@ pub async fn send_to_teammate(
         .0
         .send_to_process_async(&session_id, &json_message)
         .await
+}
+
+/// Submit a `tool_result` for a pending tool (e.g. `AskUserQuestion`) to a running teammate or task subagent stdin.
+/// `result_content` is usually JSON: `{"questions":[...],"answers":{ "<question text>": "<label or joined labels>" }}`.
+#[tauri::command]
+pub async fn submit_teammate_tool_result(
+    session_id: String,
+    tool_use_id: String,
+    result_content: String,
+    is_error: bool,
+    registry: State<'_, ProcessRegistryState>,
+) -> Result<(), String> {
+    info!(
+        "submit_teammate_tool_result: session_id={} tool_use_id={} is_error={}",
+        session_id, tool_use_id, is_error
+    );
+    let json_message =
+        crate::process::registry::build_tool_result_message(&tool_use_id, &result_content, is_error);
+    registry
+        .0
+        .send_to_process_async(&session_id, &json_message)
+        .await?;
+
+    // When AskUserQuestion was permission-denied in headless CLI, `tool_result` alone is often not
+    // bound to an active tool call — the model may still think the user never answered. Send an
+    // explicit user text turn so the selections are always visible in the conversation.
+    if !is_error {
+        let follow_text = crate::process::registry::build_ask_user_question_followup_user_text(
+            &tool_use_id,
+            &result_content,
+        );
+        let user_line = crate::process::registry::build_user_message(&follow_text);
+        registry
+            .0
+            .send_to_process_async(&session_id, &user_line)
+            .await?;
+    }
+
+    Ok(())
 }
 
 /// Stop a running teammate agent

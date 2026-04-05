@@ -502,7 +502,7 @@ pub async fn trigger_gsd_after_finalized(
     if gsd_triggered {
         return Ok(GsdTriggerResult {
             triggered: false,
-            message: "GSD already triggered for this project".to_string(),
+            message: "GSDT already triggered for this project".to_string(),
             project_id,
             project_path,
         });
@@ -519,7 +519,7 @@ pub async fn trigger_gsd_after_finalized(
     Ok(GsdTriggerResult {
         triggered: true,
         message: format!(
-            "GSD triggered for project {}. Use /gsd:new-milestone or /gsd:plan-phase to start planning.",
+            "GSDT triggered for project {}. Use /gsdt:new-milestone or /gsdt:plan-phase to start planning.",
             project_id
         ),
         project_id,

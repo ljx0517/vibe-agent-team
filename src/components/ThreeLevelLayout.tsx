@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  FolderOpen, FileText, Users, BarChart, MessageSquare, Settings, Network,
+  FolderOpen, FileText, Users, BarChart, MessageSquare, Settings, Network, Cpu,
   Search, Plus, MoreVertical, UserPlus, ChevronDown,
 } from 'lucide-react';
 import { cn, getRoleLabel } from '@/lib/utils';
@@ -27,6 +27,8 @@ import { MCPManager } from './MCPManager';
 import { api, type Agent } from '@/lib/api';
 import { ProjectChatView, type Member, type ProjectInfo } from './ProjectChatView';
 import { TaskBoard } from './TaskBoard';
+import { ProviderConfigPage } from './ProviderConfigPage';
+import { Switch } from '@/components/ui/switch';
 
 // 左侧导航项
 interface NavItem {
@@ -43,6 +45,7 @@ const globalNavItems: NavItem[] = [
   { id: 'analytics', label: '分析', icon: <BarChart className="w-5 h-5" /> },
   { id: 'messages', label: '消息', icon: <MessageSquare className="w-5 h-5" /> },
   { id: 'mcp', label: 'MCP', icon: <Network className="w-5 h-5" /> },
+  { id: 'provider', label: 'Provider', icon: <Cpu className="w-5 h-5" /> },
   { id: 'settings', label: '设置', icon: <Settings className="w-5 h-5" /> },
 ];
 
@@ -58,12 +61,15 @@ interface SelectedTeamlead {
 
 interface ThreeLevelLayoutProps {
   className?: string;
-  onAddClick?: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean; gsdEnabled?: boolean }) => void;
+  onAddClick?: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; gsdtEnabled?: boolean; gsdtAutoStart?: boolean }) => void;
   onPresetAddClick?: (preset: { presetId: string; presetName: string; projectName: string; workDir: string; variant?: string }) => void;
   projects?: ProjectInfo[];
   members?: Member[];
   isCreatingProject?: boolean;
   onCreatingProjectChange?: (isCreating: boolean) => void;
+  /** 更新侧边栏项目元数据（如切换 GSDT 后同步 `gsdt_enabled`） */
+  onProjectPatch?: (projectId: string, patch: Partial<ProjectInfo>) => void;
+  onNotify?: (message: string, type: 'success' | 'error' | 'info') => void;
 }
 
 export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
@@ -74,9 +80,12 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
   members: _members = [], // 使用 _members 避免未使用警告，内部使用 projectMembers
   isCreatingProject = false,
   onCreatingProjectChange,
+  onProjectPatch,
+  onNotify,
 }) => {
   const [selectedNav, setSelectedNav] = useState<string>('projects');
   const [selectedProject, setSelectedProject] = useState<ProjectInfo | null>(null);
+  const [gsdToggling, setGsdToggling] = useState(false);
   const [currentView, setCurrentView] = useState<'chat' | 'board'>('chat');
   const [projectSearchQuery, setProjectSearchQuery] = useState('');
   const [showCreateDialog, setShowCreateDialog] = useState(false);
@@ -231,6 +240,56 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     fetchProjectMembers();
   }, [selectedProject]);
 
+  // 父级更新 projects（如 gsdt_enabled）后，同步当前选中项，避免开关显示旧值
+  useEffect(() => {
+    setSelectedProject((prev) => {
+      if (!prev) return prev;
+      const fresh = projects.find((p) => p.project_id === prev.project_id);
+      return fresh ?? prev;
+    });
+  }, [projects]);
+
+  const handleGsdToggle = async (checked: boolean) => {
+    if (!selectedProject || selectedProject.preset_id) return;
+    setGsdToggling(true);
+    try {
+      await api.setProjectGsdtEnabled(selectedProject.project_id, checked);
+      onProjectPatch?.(selectedProject.project_id, { gsdt_enabled: checked });
+      onNotify?.(
+        checked ? '已开启 GSDT；正在向项目目录安装…' : '已关闭 GSDT 流程',
+        'success'
+      );
+    } catch (e: unknown) {
+      onNotify?.(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setGsdToggling(false);
+    }
+  };
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<{ project_id: string; success: boolean; detail?: string | null }>(
+      'gsdt-install-result',
+      (e) => {
+        const pid = e.payload.project_id;
+        if (pid !== selectedProject?.project_id) return;
+        if (e.payload.success) {
+          onNotify?.('GSDT 已安装到项目目录', 'success');
+        } else {
+          onNotify?.(
+            `GSDT 安装未完成：${e.payload.detail ?? '请查看日志或手动执行 npx gsdt@latest --claude --local'}`,
+            'error'
+          );
+        }
+      }
+    ).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [selectedProject?.project_id, onNotify]);
+
   // 监听成员状态更新事件，实时刷新成员状态
   useEffect(() => {
     if (!selectedProject) return;
@@ -368,6 +427,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                   project.initializing
                     ? "cursor-not-allowed opacity-50"
                     : "cursor-pointer hover:bg-white/50",
+                  project.init_error ? "border border-red-200 bg-red-50/30" : "",
                   isSelected
                     ? isPreset ? "bg-amber-100/80" : "bg-purple-100/80"
                     : ""
@@ -396,6 +456,11 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                       )}
                     </div>
                     <div className="text-xs text-gray-400 truncate">{project.workspace_path}</div>
+                    {project.init_error && (
+                      <p className="text-xs text-red-600 mt-1 line-clamp-3" title={project.init_error}>
+                        {project.init_error}
+                      </p>
+                    )}
                     {/* 进度条 */}
                     {project.initializing && project.progress && (
                       <div className="mt-1">
@@ -412,8 +477,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                                      project.progress.step === 'finding_claude' ? '20%' :
                                      project.progress.step === 'executing_claude' ? '40%' :
                                      project.progress.step === 'parsing_json' ? '60%' :
-                                     project.progress.step === 'installing_bmad' ? '75%' :
-                                     project.progress.step === 'installing_gsd' ? '80%' :
+                                     project.progress.step === 'installing_gsd' ? '75%' :
                                      project.progress.step === 'saving_agents' ? '90%' :
                                      project.progress.step === 'completed' ? '100%' : '30%'
                             }}
@@ -463,6 +527,19 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
               <div>
                 <h1 className="text-lg font-semibold">{selectedProject.project_name}</h1>
               </div>
+              {!selectedProject.preset_id && (
+                <div
+                  className="flex items-center gap-2 ml-2 pl-3 border-l border-gray-200"
+                  title="关闭后不再注入 GSDT 路由与提示；开启后会向项目工作目录安装 GSDT"
+                >
+                  <span className="text-xs text-gray-500 whitespace-nowrap">GSDT</span>
+                  <Switch
+                    checked={!!selectedProject.gsdt_enabled}
+                    disabled={gsdToggling || !!selectedProject.initializing}
+                    onCheckedChange={handleGsdToggle}
+                  />
+                </div>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <motion.button
@@ -760,6 +837,12 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     </div>
   );
 
+  const renderProviderPage = () => (
+    <div className="flex-1 bg-white overflow-hidden">
+      <ProviderConfigPage onBack={() => setSelectedNav('projects')} className="h-full" />
+    </div>
+  );
+
   // 渲染项目页面 - 二级布局
   const renderProjectPage = () => (
     <>
@@ -800,6 +883,8 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
           renderTeamPage()
         ) : selectedNav === 'mcp' ? (
           renderMCPPage()
+        ) : selectedNav === 'provider' ? (
+          renderProviderPage()
         ) : (
           renderProjectPage()
         )}

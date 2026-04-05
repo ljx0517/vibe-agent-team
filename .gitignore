@@ -39,3 +39,6 @@ CLAUDE.md
 .claude/
 
 .env
+
+# Local LLM provider presets for TAURI_DEV import (see llm-providers.dev.example.json)
+llm-providers.dev.json

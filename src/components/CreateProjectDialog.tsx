@@ -83,7 +83,7 @@ interface PresetProject {
 interface CreateProjectDialogProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; bmadEnabled?: boolean; gsdEnabled?: boolean }) => void;
+  onConfirm: (project: { name: string; projectCode?: string; description: string; workDir: string; teamlead?: SelectedTeamlead; pm?: SelectedTeamlead; gsdtEnabled?: boolean; gsdtAutoStart?: boolean }) => void;
   onPresetConfirm?: (preset: { presetId: string; presetName: string; projectName: string; workDir: string; variant?: string }) => void;
   isLoading?: boolean;
   onLoadingChange?: (isLoading: boolean) => void;
@@ -109,6 +109,10 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
   const [nameError, setNameError] = useState(false);
   const [workDirError, setWorkDirError] = useState<string | null>(null);
   const [workDirStatus, setWorkDirStatus] = useState<"empty" | "workspace" | "invalid" | null>(null);
+  /** 默认关闭：普通自定义项目不应自动跑 GSDT 立项 */
+  const [gsdtEnabled, setGsdtEnabled] = useState(false);
+  /** 仅在勾选 GSDT 时有效：创建完成后是否自动发系统消息触发 /gsdt:new-project --auto */
+  const [gsdtAutoStart, setGsdtAutoStart] = useState(false);
   const [teamleads, setTeamleads] = useState<TeamleadAgent[]>([]);
   const [selectedTeamlead, setSelectedTeamlead] = useState<string>("new");
   const [pms, setPms] = useState<TeamleadAgent[]>([]);
@@ -242,8 +246,8 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
       workDir: workDir.trim(),
       teamlead,
       pm,
-      bmadEnabled: false,
-      gsdEnabled: true,
+      gsdtEnabled,
+      gsdtAutoStart: gsdtEnabled && gsdtAutoStart,
     });
     resetForm();
   };
@@ -275,6 +279,8 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
     setNameError(false);
     setWorkDirError(null);
     setWorkDirStatus(null);
+    setGsdtEnabled(false);
+    setGsdtAutoStart(false);
     setSelectedTeamlead("new");
     setSelectedPm("new");
     setPresetProjectName("");
@@ -447,6 +453,45 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
               )}
               {workDirStatus === "empty" && (
                 <p className="text-xs text-blue-600">已创建新的工作空间</p>
+              )}
+            </div>
+
+            <div className="grid gap-3 rounded-lg border border-border p-3 bg-muted/30">
+              <label className="flex items-start gap-2 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 rounded border-input"
+                  checked={gsdtEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setGsdtEnabled(checked);
+                    if (!checked) setGsdtAutoStart(false);
+                  }}
+                />
+                <span>
+                  <span className="font-medium">启用 GSDT 流程</span>
+                  <span className="block text-muted-foreground text-xs mt-0.5">
+                    勾选后才会在你选择的<strong className="text-foreground/90">工作目录</strong>下安装 GSDT，并启用消息路由与 GSDT 相关提示；未勾选则不会执行任何 GSDT 安装或命令。
+                  </span>
+                </span>
+              </label>
+              {gsdtEnabled && (
+                <label className="flex items-start gap-2 text-sm cursor-pointer pl-6">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 rounded border-input"
+                    checked={gsdtAutoStart}
+                    onChange={(e) => setGsdtAutoStart(e.target.checked)}
+                  />
+                  <span>
+                    <span className="font-medium">创建完成后自动启动 GSDT 立项</span>
+                    <span className="block text-muted-foreground text-xs mt-0.5">
+                      初始化结束后在聊天中自动发送系统消息，引导 PM 在项目目录执行{" "}
+                      <code className="text-xs bg-muted px-1 rounded">/gsdt:new-project --auto</code>
+                      （无需先在聊天里输入）。
+                    </span>
+                  </span>
+                </label>
               )}
             </div>
           </div>

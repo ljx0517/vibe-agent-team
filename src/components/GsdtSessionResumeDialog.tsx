@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { api, type UnfinishedGsdSession } from '@/lib/api';
+import { api, type UnfinishedGsdtSession } from '@/lib/api';
 import {
   Dialog,
   DialogContent,
@@ -12,15 +12,15 @@ import { Button } from '@/components/ui/button';
 import { AlertTriangle, Play, X, FolderOpen, FileText } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 
-interface GsdSessionResumeDialogProps {
+interface GsdtSessionResumeDialogProps {
   open: boolean;
-  sessions: UnfinishedGsdSession[];
-  onResume: (session: UnfinishedGsdSession) => void;
+  sessions: UnfinishedGsdtSession[];
+  onResume: (session: UnfinishedGsdtSession) => void;
   onDismiss: () => void;
-  onClear: (session: UnfinishedGsdSession) => void;
+  onClear: (session: UnfinishedGsdtSession) => void;
 }
 
-export const GsdSessionResumeDialog: React.FC<GsdSessionResumeDialogProps> = ({
+export const GsdtSessionResumeDialog: React.FC<GsdtSessionResumeDialogProps> = ({
   open,
   sessions,
   onResume,
@@ -48,7 +48,7 @@ export const GsdSessionResumeDialog: React.FC<GsdSessionResumeDialogProps> = ({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <AlertTriangle className="w-5 h-5 text-amber-500" />
-            检测到未完成的 GSD 会话
+            检测到未完成的 GSDT 会话
           </DialogTitle>
           <DialogDescription>
             App 关闭前有正在进行的任务，是否恢复继续？
@@ -114,11 +114,11 @@ export const GsdSessionResumeDialog: React.FC<GsdSessionResumeDialogProps> = ({
 };
 
 /**
- * 检测并处理未完成的 GSD 会话恢复
+ * 检测并处理未完成的 GSDT 会话恢复
  * 在 App 启动时调用此 hook
  */
-export function useGsdSessionResume(onResumeComplete?: (session: UnfinishedGsdSession) => void) {
-  const [unfinishedSessions, setUnfinishedSessions] = useState<UnfinishedGsdSession[]>([]);
+export function useGsdtSessionResume(onResumeComplete?: (session: UnfinishedGsdtSession) => void) {
+  const [unfinishedSessions, setUnfinishedSessions] = useState<UnfinishedGsdtSession[]>([]);
   const [showResumeDialog, setShowResumeDialog] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -126,13 +126,13 @@ export function useGsdSessionResume(onResumeComplete?: (session: UnfinishedGsdSe
   useEffect(() => {
     const checkUnfinishedSessions = async () => {
       try {
-        const sessions = await api.getUnfinishedGsdSessions();
+        const sessions = await api.getUnfinishedGsdtSessions();
         if (sessions.length > 0) {
           setUnfinishedSessions(sessions);
           setShowResumeDialog(true);
         }
       } catch (error) {
-        console.error('Failed to check unfinished GSD sessions:', error);
+        console.error('Failed to check unfinished GSDT sessions:', error);
       } finally {
         setIsLoading(false);
       }
@@ -142,16 +142,16 @@ export function useGsdSessionResume(onResumeComplete?: (session: UnfinishedGsdSe
   }, []);
 
   // 恢复会话
-  const handleResume = async (session: UnfinishedGsdSession) => {
+  const handleResume = async (session: UnfinishedGsdtSession) => {
     setShowResumeDialog(false);
     // 调用回调，让上层组件处理恢复逻辑
     onResumeComplete?.(session);
   };
 
   // 清除会话（不恢复）
-  const handleClear = async (session: UnfinishedGsdSession) => {
+  const handleClear = async (session: UnfinishedGsdtSession) => {
     try {
-      await api.clearGsdSession(session.project_id, session.plan_id);
+      await api.clearGsdtSession(session.project_id, session.plan_id);
       setUnfinishedSessions(prev => prev.filter(s => s.plan_id !== session.plan_id));
       // 如果还有更多会话，继续显示
       if (unfinishedSessions.length > 1) {
@@ -160,7 +160,7 @@ export function useGsdSessionResume(onResumeComplete?: (session: UnfinishedGsdSe
         setShowResumeDialog(false);
       }
     } catch (error) {
-      console.error('Failed to clear GSD session:', error);
+      console.error('Failed to clear GSDT session:', error);
     }
   };
 
@@ -177,7 +177,7 @@ export function useGsdSessionResume(onResumeComplete?: (session: UnfinishedGsdSe
     handleClear,
     handleDismiss,
     ResumeDialog: () => (
-      <GsdSessionResumeDialog
+      <GsdtSessionResumeDialog
         open={showResumeDialog}
         sessions={unfinishedSessions}
         onResume={handleResume}

@@ -8,6 +8,7 @@
     "dev:front": "vite",
     "dev:serv": "cd src-tauri && cargo run --bin VibeAgentTeamWeb -- --port 8081",
     "test": "cd src-tauri && cargo test --test integration -- --ignored --nocapture",
+    "test:unit": "bun test src/lib",
     "test:cov": "cd src-tauri && cargo llvm-cov test --lib --test integration && cargo llvm-cov test --lib --test integration -- --ignored && cargo llvm-cov report",
     "build": "tsc && vite build",
     "prebuild": "",

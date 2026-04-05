@@ -131,6 +131,58 @@ pub fn build_user_message(text: &str) -> String {
     build_claude_message(&parsed).to_string()
 }
 
+/// Build a stream-json `user` message carrying a single `tool_result` block (for teammate stdin).
+///
+/// **Parity with Agent SDK:** In `@anthropic-ai/claude-agent-sdk`, `AskUserQuestion` is satisfied inside
+/// [`canUseTool`](https://platform.claude.com/docs/en/agent-sdk/user-input) by returning
+/// `PermissionResultAllow` with `updated_input: { questions, answers }`. This app runs the **Claude Code
+/// CLI** as a subprocess (no in-process `canUseTool`), so we deliver the same payload as the string body
+/// of `tool_result` after the user answers in the project chat UI.
+///
+/// `content` is typically JSON: `{"questions":[...],"answers":{ "<question text>": "<label(s)>" }}`, or an error string.
+pub fn build_tool_result_message(tool_use_id: &str, content: &str, is_error: bool) -> String {
+    serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": content,
+                "is_error": is_error
+            }]
+        }
+    })
+    .to_string()
+}
+
+/// Plain text user turn after `AskUserQuestion` answers — used when CLI `permission_denials` already
+/// advanced the turn so `tool_result` alone is not enough for the model to treat answers as received.
+pub fn build_ask_user_question_followup_user_text(tool_use_id: &str, result_content: &str) -> String {
+    let mut out = String::from(
+        "【用户选择题】用户已在项目聊天界面提交选项，请将这些选择视为对 AskUserQuestion 的回答并继续推进，不要再说「等待用户选择」或假定用户未作答。\n",
+    );
+    out.push_str(&format!("（tool_use_id: {}）\n", tool_use_id));
+    match serde_json::from_str::<serde_json::Value>(result_content) {
+        Ok(v) => {
+            if let Some(answers) = v.get("answers").and_then(|a| a.as_object()) {
+                for (q, a) in answers {
+                    let av = a.as_str().unwrap_or("");
+                    out.push_str(&format!("- {}：{}\n", q, av));
+                }
+            } else {
+                out.push_str(&format!("{}\n", result_content));
+            }
+        }
+        Err(_) => {
+            out.push_str(&format!("{}\n", result_content));
+        }
+    }
+    out.push_str("\n结构化 JSON（供核对）：\n");
+    out.push_str(result_content);
+    out
+}
+
 /// Build the message JSON for Claude CLI from parsed input
 pub fn build_claude_message(parsed: &ParsedInput) -> serde_json::Value {
     let mut content: Vec<ContentBlock> = Vec::new();
@@ -1092,6 +1144,37 @@ mod tests {
             .unwrap();
         assert!(registry.has_teammate_busy("pa-1").unwrap());
         assert!(!registry.has_teammate_busy("pa-2").unwrap());
+    }
+
+    #[test]
+    fn build_tool_result_message_stream_json_shape() {
+        let body = r#"{"questions":[],"answers":{}}"#;
+        let s = build_tool_result_message("tool-use-id-7", body, false);
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["role"], "user");
+        assert_eq!(v["message"]["content"][0]["type"], "tool_result");
+        assert_eq!(v["message"]["content"][0]["tool_use_id"], "tool-use-id-7");
+        assert_eq!(v["message"]["content"][0]["content"], body);
+        assert_eq!(v["message"]["content"][0]["is_error"], false);
+    }
+
+    #[test]
+    fn build_ask_user_question_followup_includes_tool_id_and_listed_answers() {
+        let json = r#"{"questions":[{"question":"Q1"}],"answers":{"Q1":"A1"}}"#;
+        let out = build_ask_user_question_followup_user_text("tid-42", json);
+        assert!(out.contains("tid-42"));
+        assert!(out.contains("Q1"));
+        assert!(out.contains("A1"));
+        assert!(out.contains("结构化 JSON"));
+        assert!(out.contains(json));
+    }
+
+    #[test]
+    fn build_ask_user_question_followup_non_json_appends_raw() {
+        let raw = "not-json";
+        let out = build_ask_user_question_followup_user_text("t1", raw);
+        assert!(out.contains(raw));
     }
 }
 

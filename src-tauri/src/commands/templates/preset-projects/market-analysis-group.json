@@ -1,0 +1,84 @@
+{
+  "id": "market-analysis-group",
+  "name": "市场分析组",
+  "description": "聚焦「值不值得做」—— 从市场规模、竞品格局、用户需求、商业模式等维度全面分析一个想法的市场可行性。",
+  "icon": "📊",
+  "gsdt_enabled": false,
+  "variants": [
+    {
+      "id": "standard",
+      "name": "完整模式（7人）",
+      "description": "7 位专家全面分析，覆盖市场规模、竞品、用户、商业模式、风险等所有维度",
+      "member_keys": ["market_review_lead", "market_analyst", "business_strategist", "user_researcher", "competitor_analyst", "risk_analyst", "devils_advocate"]
+    },
+    {
+      "id": "lite",
+      "name": "精简模式（4人）",
+      "description": "4 位核心专家快速分析，市场与竞品合并，魔鬼代言人兼顾风险挑战",
+      "member_keys": ["market_review_lead", "market_analyst", "business_strategist", "devils_advocate"]
+    }
+  ],
+  "members": [
+    {
+      "key": "market_review_lead",
+      "name": "组长",
+      "role_type": "review_lead",
+      "prompt_template": "market-review-lead.md",
+      "model": "sonnet",
+      "is_lead": true,
+      "color": "#6366F1"
+    },
+    {
+      "key": "market_analyst",
+      "name": "市场分析师",
+      "role_type": "market_analyst",
+      "prompt_template": "market-analyst.md",
+      "model": "sonnet",
+      "color": "#10B981"
+    },
+    {
+      "key": "business_strategist",
+      "name": "商业策略师",
+      "role_type": "business_strategist",
+      "prompt_template": "business-strategist.md",
+      "model": "sonnet",
+      "color": "#F59E0B"
+    },
+    {
+      "key": "user_researcher",
+      "name": "用户研究员",
+      "role_type": "user_researcher",
+      "prompt_template": "user-researcher.md",
+      "model": "sonnet",
+      "color": "#EC4899"
+    },
+    {
+      "key": "competitor_analyst",
+      "name": "竞品分析师",
+      "role_type": "competitor_analyst",
+      "prompt_template": "competitor-analyst.md",
+      "model": "sonnet",
+      "color": "#3B82F6"
+    },
+    {
+      "key": "risk_analyst",
+      "name": "风险分析师",
+      "role_type": "risk_analyst",
+      "prompt_template": "market-risk-analyst.md",
+      "model": "sonnet",
+      "color": "#EF4444"
+    },
+    {
+      "key": "devils_advocate",
+      "name": "魔鬼代言人",
+      "role_type": "devils_advocate",
+      "prompt_template": "market-devils-advocate.md",
+      "model": "sonnet",
+      "color": "#8B5CF6"
+    }
+  ],
+  "skills": [
+    "agent-team-comms",
+    "message-humanizer"
+  ]
+}

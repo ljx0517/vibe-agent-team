@@ -393,8 +393,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             prompt TEXT,
             initializing INTEGER NOT NULL DEFAULT 1,
             remote_project_id TEXT,
-            bmad_enabled INTEGER NOT NULL DEFAULT 0,
-            gsd_enabled INTEGER NOT NULL DEFAULT 0,
+            gsdt_enabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
@@ -461,9 +460,22 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
     let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN git_repo TEXT", []);
     let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN git_branch TEXT", []);
     let _ = conn.execute("ALTER TABLE project_agents ADD COLUMN work_dir TEXT", []);
-    let _ = conn.execute("ALTER TABLE projects ADD COLUMN bmad_enabled INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE projects ADD COLUMN gsd_enabled INTEGER NOT NULL DEFAULT 0", []);
+    // Drop legacy BMAD column if present (SQLite 3.35+)
+    let _ = conn.execute("ALTER TABLE projects DROP COLUMN bmad_enabled", []);
+    // Legacy `gsd_enabled` → `gsdt_enabled` (ignore error if already migrated or only `gsdt_enabled` exists)
+    let _ = conn.execute(
+        "ALTER TABLE projects RENAME COLUMN gsd_enabled TO gsdt_enabled",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE projects ADD COLUMN gsdt_enabled INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     let _ = conn.execute("ALTER TABLE projects ADD COLUMN preset_id TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE projects ADD COLUMN init_error TEXT",
+        [],
+    );
 
     // Create messages table
     conn.execute(
@@ -638,6 +650,31 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         "ALTER TABLE gsd_evaluation_reviews ADD COLUMN review_type TEXT NOT NULL DEFAULT 'discussion'",
         [],
     );
+
+    // LLM provider presets (Anthropic-compatible env), config stored as JSON
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS providers (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            config_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
+        [],
+    )?;
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS update_providers_timestamp
+         AFTER UPDATE ON providers
+         FOR EACH ROW
+         BEGIN
+             UPDATE providers SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
+         END",
+        [],
+    )?;
+
+    if let Err(e) = crate::commands::providers::sync_dev_providers_from_file(&conn) {
+        log::warn!("sync_dev_providers_from_file: {}", e);
+    }
 
     Ok(conn)
 }
@@ -2442,11 +2479,69 @@ pub async fn list_claude_installations(
     Ok(installations)
 }
 
+/// Full PM role template: base + optional GSDT appendix (only when project has `gsdt_enabled`).
+pub fn pm_role_prompt(gsdt_enabled: bool) -> String {
+    let base = include_str!("templates/role-prompts/pm-base.md");
+    if gsdt_enabled {
+        format!("{}{}", base, include_str!("templates/role-prompts/pm-gsdt.md"))
+    } else {
+        base.to_string()
+    }
+}
+
+/// Full TeamLead role template: base + optional GSDT appendix.
+pub fn teamlead_role_prompt(gsdt_enabled: bool) -> String {
+    let base = include_str!("templates/role-prompts/teamlead-base.md");
+    if gsdt_enabled {
+        format!("{}{}", base, include_str!("templates/role-prompts/teamlead-gsdt.md"))
+    } else {
+        base.to_string()
+    }
+}
+
+/// Strips GSDT-specific sections from stored prompts when the project does not have GSDT enabled,
+/// and prepends a short constraint so the model does not suggest `/gsdt:*` flows.
+pub fn apply_gsdt_policy_to_stored_prompt(
+    stored: &str,
+    role_type: &str,
+    gsdt_enabled: bool,
+) -> String {
+    if gsdt_enabled {
+        return stored.to_string();
+    }
+    let rt = role_type.trim();
+    if rt != "pm" && rt != "teamlead" {
+        return stored.to_string();
+    }
+    let stripped = match rt {
+        "pm" => {
+            if let Some(idx) = stored.find("\n### GSDT 与旧版 GSD") {
+                stored[..idx].trim_end().to_string()
+            } else {
+                stored.to_string()
+            }
+        }
+        "teamlead" => {
+            if let Some(idx) = stored.find("\n### GSDT 流程中的角色") {
+                stored[..idx].trim_end().to_string()
+            } else {
+                stored.to_string()
+            }
+        }
+        _ => stored.to_string(),
+    };
+    let prefix = if rt == "pm" {
+        "【本项目未启用 GSDT】请勿建议或执行 `/gsdt:*`、不要引导 GSDT 立项/阶段流程；以需求澄清、任务拆分与 @mention 协作为主。\n\n"
+    } else {
+        "【本项目未启用 GSDT】请勿建议或执行 `/gsdt:*`；以技术拆分、方案评审与 @mention 协作为主。\n\n"
+    };
+    format!("{}{}", prefix, stripped)
+}
+
 /// Returns the fixed role prompt for the given role_type, embedded at compile time.
+/// Note: `pm` and `teamlead` are composed via [`pm_role_prompt`] / [`teamlead_role_prompt`]; not returned here.
 fn get_role_prompt(role_type: &str) -> &'static str {
     match role_type {
-        "teamlead" => include_str!("templates/role-prompts/teamlead.md"),
-        "pm"       => include_str!("templates/role-prompts/pm.md"),
         "frontend" => include_str!("templates/role-prompts/frontend.md"),
         "mobile"   => include_str!("templates/role-prompts/mobile.md"),
         "backend"  => include_str!("templates/role-prompts/backend.md"),
@@ -2457,10 +2552,15 @@ fn get_role_prompt(role_type: &str) -> &'static str {
 }
 
 /// Combines the agent's personal system prompt from DB with the fixed role prompt template.
+/// For PM/TeamLead, uses full template including GSDT sections (one-shot agent runs default to GSDT-capable text).
 fn build_system_prompt(agent_system_prompt: &str, role_type: &str) -> String {
-    let role_prompt = get_role_prompt(role_type);
+    let role_prompt: String = match role_type {
+        "pm" => pm_role_prompt(true),
+        "teamlead" => teamlead_role_prompt(true),
+        _ => get_role_prompt(role_type).to_string(),
+    };
     if agent_system_prompt.trim().is_empty() {
-        role_prompt.to_string()
+        role_prompt
     } else {
         format!("{}\n\n---\n\n{}", agent_system_prompt.trim_end(), role_prompt)
     }

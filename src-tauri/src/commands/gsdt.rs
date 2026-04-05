@@ -1,5 +1,5 @@
-//! GSD (Get Shit Done) integration: read plans from .planning/phases, minimal assignment state.
-//! Task list and completion come from GSD files; runtime assignment in gsd_assignments table.
+//! GSDT (Get Shit Done Team) integration: read plans from .planning/phases, minimal assignment state.
+//! Task list and completion come from GSDT files; runtime assignment in gsd_assignments table.
 
 use log::{error, info};
 use rusqlite::params;
@@ -12,7 +12,7 @@ use crate::process::registry::build_user_message;
 
 /// Plan info read from .planning/phases (no DB assignment yet).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GsdPlanInfo {
+pub struct GsdtPlanInfo {
     pub plan_id: String,
     pub phase_dir: String,
     pub phase_number: String,
@@ -34,9 +34,9 @@ struct PlanFrontmatter {
 
 /// One plan with its assignment status (for API response).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GsdPlanWithAssignment {
+pub struct GsdtPlanWithAssignment {
     #[serde(flatten)]
-    pub plan: GsdPlanInfo,
+    pub plan: GsdtPlanInfo,
     pub status: String,
     pub assignee_project_agent_id: Option<String>,
     pub assignee_agent_name: Option<String>,
@@ -77,7 +77,7 @@ fn parse_files_modified(value: Option<&serde_yaml::Value>) -> Vec<String> {
 }
 
 /// Scan .planning/phases for a project and return all plans (with or without SUMMARY).
-pub fn read_plans_from_project(project_path: &str) -> Vec<GsdPlanInfo> {
+pub fn read_plans_from_project(project_path: &str) -> Vec<GsdtPlanInfo> {
     let phases_dir = Path::new(project_path).join(".planning").join("phases");
     if !phases_dir.is_dir() {
         return vec![];
@@ -172,7 +172,7 @@ pub fn read_plans_from_project(project_path: &str) -> Vec<GsdPlanInfo> {
             let objective = extract_objective(&body);
             let has_summary = summary_files.contains(&plan_id);
 
-            plans.push(GsdPlanInfo {
+            plans.push(GsdtPlanInfo {
                 plan_id: plan_id.clone(),
                 phase_dir: phase_dir.clone(),
                 phase_number: phase_number.clone(),
@@ -191,12 +191,12 @@ pub fn read_plans_from_project(project_path: &str) -> Vec<GsdPlanInfo> {
     plans
 }
 
-/// List GSD plans for a project, merged with gsd_assignments status.
+/// List GSDT plans for a project, merged with gsd_assignments status.
 #[tauri::command]
-pub async fn list_gsd_plans(
+pub async fn list_gsdt_plans(
     project_id: String,
     db: tauri::State<'_, crate::commands::agents::AgentDb>,
-) -> Result<Vec<GsdPlanWithAssignment>, String> {
+) -> Result<Vec<GsdtPlanWithAssignment>, String> {
     let project_path = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         conn.query_row(
@@ -244,7 +244,7 @@ pub async fn list_gsd_plans(
             status
         };
 
-        result.push(GsdPlanWithAssignment {
+        result.push(GsdtPlanWithAssignment {
             plan,
             status,
             assignee_project_agent_id: assignee_pa,
@@ -258,11 +258,11 @@ pub async fn list_gsd_plans(
 
 /// Enqueue phase for execution: insert open assignments for wave-1 plans that have no SUMMARY.
 #[tauri::command]
-pub async fn gsd_execute_phase(
+pub async fn gsdt_execute_phase(
     project_id: String,
     phase_number: String,
     db: tauri::State<'_, crate::commands::agents::AgentDb>,
-) -> Result<GsdExecutePhaseResult, String> {
+) -> Result<GsdtExecutePhaseResult, String> {
     let project_path = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         conn.query_row(
@@ -284,7 +284,7 @@ pub async fn gsd_execute_phase(
         .collect();
 
     if phase_plans.is_empty() {
-        return Ok(GsdExecutePhaseResult {
+        return Ok(GsdtExecutePhaseResult {
             phase_number: phase_number.clone(),
             enqueued: 0,
             message: "No incomplete plans in this phase".to_string(),
@@ -323,11 +323,11 @@ pub async fn gsd_execute_phase(
 
     let phase_number_clone = phase_number.clone();
     info!(
-        "gsd_execute_phase: project={} phase={} enqueued={}",
+        "gsdt_execute_phase: project={} phase={} enqueued={}",
         project_id, phase_number_clone, enqueued
     );
 
-    Ok(GsdExecutePhaseResult {
+    Ok(GsdtExecutePhaseResult {
         phase_number,
         enqueued,
         message: format!(
@@ -338,14 +338,14 @@ pub async fn gsd_execute_phase(
 }
 
 #[derive(Debug, Serialize)]
-pub struct GsdExecutePhaseResult {
+pub struct GsdtExecutePhaseResult {
     pub phase_number: String,
     pub enqueued: i32,
     pub message: String,
 }
 
-/// Build the task message sent to a teammate when they are assigned a GSD plan.
-pub fn build_gsd_plan_task_message(plan: &GsdPlanInfo, project_path: &str) -> String {
+/// Build the task message sent to a teammate when they are assigned a GSDT plan.
+pub fn build_gsdt_plan_task_message(plan: &GsdtPlanInfo, project_path: &str) -> String {
     let plan_path = format!(
         ".planning/phases/{}/{}-PLAN.md",
         plan.phase_dir, plan.plan_id
@@ -361,9 +361,9 @@ pub fn build_gsd_plan_task_message(plan: &GsdPlanInfo, project_path: &str) -> St
     };
 
     format!(
-        r#"【GSD 计划执行任务】
+        r#"【GSDT 计划执行任务】
 
-请按 GSD 流程执行以下计划（不要当普通需求做）。
+请按 GSDT 流程执行以下计划（不要当普通需求做）。
 
 **计划文件（必须先 Read）：** {}
 **目标：** {}
@@ -379,8 +379,8 @@ pub fn build_gsd_plan_task_message(plan: &GsdPlanInfo, project_path: &str) -> St
     )
 }
 
-/// True if any other in_progress GSD plan in this project touches the same files.
-fn has_file_conflict_gsd(
+/// True if any other in_progress GSDT plan in this project touches the same files.
+fn has_file_conflict_gsdt(
     db: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
     project_id: &str,
     current_plan_id: &str,
@@ -415,8 +415,8 @@ fn has_file_conflict_gsd(
     false
 }
 
-/// Try to assign one open GSD plan to an idle teammate; returns true if assigned.
-pub async fn try_assign_one_gsd_plan(
+/// Try to assign one open GSDT plan to an idle teammate; returns true if assigned.
+pub async fn try_assign_one_gsdt_plan(
     project_id: &str,
     project_path: &str,
     db: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
@@ -427,7 +427,7 @@ pub async fn try_assign_one_gsd_plan(
         let conn = match db.lock() {
             Ok(c) => c,
             Err(e) => {
-                error!("gsd scheduler: db lock: {}", e);
+                error!("gsdt scheduler: db lock: {}", e);
                 return false;
             }
         };
@@ -502,7 +502,7 @@ pub async fn try_assign_one_gsd_plan(
         if registry.0.has_teammate_busy(&project_agent_id).unwrap_or(true) {
             continue;
         }
-        if has_file_conflict_gsd(db, project_id, &plan_info.plan_id, &plan_info.files_modified) {
+        if has_file_conflict_gsdt(db, project_id, &plan_info.plan_id, &plan_info.files_modified) {
             continue;
         }
 
@@ -530,12 +530,12 @@ pub async fn try_assign_one_gsd_plan(
         ) {
             Ok(id) => id,
             Err(e) => {
-                error!("gsd scheduler: start_task_subagent: {}", e);
+                error!("gsdt scheduler: start_task_subagent: {}", e);
                 continue;
             }
         };
 
-        let msg = build_gsd_plan_task_message(&plan_info, &agent_project_path);
+        let msg = build_gsdt_plan_task_message(&plan_info, &agent_project_path);
         let json_msg = build_user_message(&msg);
         if registry.0.send_to_process_async(&run_id, &json_msg).await.is_err() {
             continue;
@@ -566,14 +566,15 @@ pub async fn try_assign_one_gsd_plan(
             return false;
         }
 
+        let payload = serde_json::json!({
+            "plan_id": plan_info.plan_id,
+            "assignee_agent_name": agent_name,
+            "session_id": run_id,
+            "status": "in_progress"
+        });
         let _ = app.emit(
-            &format!("gsd-assignment:{}", project_id),
-            serde_json::json!({
-                "plan_id": plan_info.plan_id,
-                "assignee_agent_name": agent_name,
-                "session_id": run_id,
-                "status": "in_progress"
-            }),
+            &format!("gsdt-assignment:{}", project_id),
+            payload,
         );
         return true;
     }
@@ -581,7 +582,7 @@ pub async fn try_assign_one_gsd_plan(
     false
 }
 
-fn infer_role_from_plan(plan: &GsdPlanInfo) -> String {
+fn infer_role_from_plan(plan: &GsdtPlanInfo) -> String {
     let paths = plan.files_modified.join(" ");
     let obj = plan.objective.to_lowercase();
     if paths.contains("src/components") || paths.contains(".tsx") || paths.contains(".vue")
@@ -601,7 +602,7 @@ use rusqlite::OptionalExtension;
 
 /// 未完成的 GSD 会话信息（用于 App 启动时恢复）
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnfinishedGsdSession {
+pub struct UnfinishedGsdtSession {
     pub project_id: String,
     pub project_name: String,
     pub project_path: String,
@@ -613,11 +614,11 @@ pub struct UnfinishedGsdSession {
     pub objective: String,
 }
 
-/// 检测所有未完成的 GSD 会话
+/// 检测所有未完成的 GSDT 会话
 #[tauri::command]
-pub fn get_unfinished_gsd_sessions(
+pub fn get_unfinished_gsdt_sessions(
     db: tauri::State<'_, crate::commands::agents::AgentDb>,
-) -> Result<Vec<UnfinishedGsdSession>, String> {
+) -> Result<Vec<UnfinishedGsdtSession>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     // 查询 in_progress 或 testing 状态的 GSD 任务
@@ -629,7 +630,7 @@ pub fn get_unfinished_gsd_sessions(
          ORDER BY ga.updated_at DESC"
     ).map_err(|e| e.to_string())?;
 
-    let sessions: Vec<UnfinishedGsdSession> = stmt.query_map([], |row| {
+    let sessions: Vec<UnfinishedGsdtSession> = stmt.query_map([], |row| {
         let project_id: String = row.get(0)?;
         let plan_id: String = row.get(1)?;
         let phase_dir: String = row.get(2)?;
@@ -655,7 +656,7 @@ pub fn get_unfinished_gsd_sessions(
             "未命名计划".to_string()
         };
 
-        Ok(UnfinishedGsdSession {
+        Ok(UnfinishedGsdtSession {
             project_id,
             project_name,
             project_path,
@@ -673,9 +674,9 @@ pub fn get_unfinished_gsd_sessions(
     Ok(sessions)
 }
 
-/// 清除 GSD 任务状态（用于恢复时重置）
+/// 清除 GSDT 任务状态（用于恢复时重置）
 #[tauri::command]
-pub fn clear_gsd_session(
+pub fn clear_gsdt_session(
     project_id: String,
     plan_id: String,
     db: tauri::State<'_, crate::commands::agents::AgentDb>,

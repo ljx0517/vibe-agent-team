@@ -24,6 +24,14 @@ description: 跨 Agent 团队通信协议。当 Agent 需要向同项目其他 A
 
 ---
 
+## 向人类用户收集选择题（项目聊天）
+
+当你需要**用户在聊天界面里点选选项**（而非仅阅读 Markdown）时，在 Vibe Agent Team 中应使用 **`AskUserQuestion`** 工具，传入结构化 `questions` / `options`。  
+**不要**用 GFM 任务列表（`- [ ]`）或纯 `A. B. C.` 文字代替——前端会将 Markdown 渲染为只读内容，复选框不可提交。  
+与 Agent 同事用 `@mention` 协作；与**人类**确认范围/优先级/技术偏好时，用 `AskUserQuestion` 收集答案。
+
+---
+
 ## 团队角色与通信矩阵
 
 | 发起方 | 目标 | 典型场景 |

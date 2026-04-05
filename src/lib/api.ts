@@ -60,6 +60,30 @@ export interface ClaudeSettings {
   [key: string]: any;
 }
 
+/** Stored in `providers.config_json`; maps to ANTHROPIC_* env at runtime */
+export interface LlmProviderConfigPayload {
+  /** → ANTHROPIC_BASE_URL */
+  baseUrl: string;
+  /** → ANTHROPIC_AUTH_TOKEN */
+  authToken: string;
+  /** → ANTHROPIC_MODEL */
+  model: string;
+  /** → ANTHROPIC_SMALL_FAST_MODEL; empty → MODEL */
+  smallFastModel: string;
+  /** → ANTHROPIC_DEFAULT_HAIKU_MODEL */
+  defaultHaikuModel: string;
+  /** → ANTHROPIC_DEFAULT_SONNET_MODEL */
+  defaultSonnetModel: string;
+  /** → ANTHROPIC_DEFAULT_OPUS_MODEL */
+  defaultOpusModel: string;
+}
+
+export interface LlmProviderRow {
+  id: string;
+  name: string;
+  config: LlmProviderConfigPayload;
+}
+
 /**
  * Represents the Claude Code version status
  */
@@ -168,10 +192,10 @@ export interface TaskChangedPayload {
   old_status: string;
 }
 
-// ── GSD (Get Shit Done) plan types ───────────────────────────────────────────
+// ── GSDT (Get Shit Done Team) plan types ─────────────────────────────────────
 
 /** Plan info read from .planning/phases (no assignment yet). */
-export interface GsdPlanInfo {
+export interface GsdtPlanInfo {
   plan_id: string;
   phase_dir: string;
   phase_number: string;
@@ -181,31 +205,31 @@ export interface GsdPlanInfo {
   has_summary: boolean;
 }
 
-/** One GSD plan with its assignment status (for list_gsd_plans response). Backend uses flatten so all fields at top level. */
-export interface GsdPlanWithAssignment extends GsdPlanInfo {
+/** One GSDT plan with its assignment status (for list_gsdt_plans response). Backend uses flatten so all fields at top level. */
+export interface GsdtPlanWithAssignment extends GsdtPlanInfo {
   status: string;
   assignee_project_agent_id?: string;
   assignee_agent_name?: string;
   session_id?: string;
 }
 
-/** Result of gsd_execute_phase. */
-export interface GsdExecutePhaseResult {
+/** Result of gsdt_execute_phase. */
+export interface GsdtExecutePhaseResult {
   phase_number: string;
   enqueued: number;
   message: string;
 }
 
-/** Payload for gsd-assignment event (plan assigned / completed). */
-export interface GsdAssignmentPayload {
+/** Payload for gsdt-assignment event (plan assigned / completed). */
+export interface GsdtAssignmentPayload {
   plan_id: string;
   assignee_agent_name?: string;
   session_id?: string | null;
   status: string;
 }
 
-/** 未完成的 GSD 会话信息（用于 App 启动时恢复） */
-export interface UnfinishedGsdSession {
+/** 未完成的 GSDT 会话信息（用于 App 启动时恢复） */
+export interface UnfinishedGsdtSession {
   project_id: string;
   project_name: string;
   project_path: string;
@@ -663,6 +687,86 @@ export type ClaudeContentBlock =
   | ClaudeThinkingBlock
   | ClaudeImageUrlBlock;
 
+/** Convert Claude Code `stream-json` system lines into readable markdown text blocks. */
+function parseSystemStreamMessage(parsed: Record<string, unknown>): ClaudeContentBlock[] {
+  const subtype = parsed.subtype;
+  if (subtype === 'task_started') {
+    return [buildSystemTaskStartedTextBlock(parsed)];
+  }
+  if (subtype === 'task_progress') {
+    return [buildSystemTaskProgressTextBlock(parsed)];
+  }
+  if (subtype === 'task_notification') {
+    return [buildSystemTaskNotificationTextBlock(parsed)];
+  }
+  // init / error / api_retry / unknown — no structured card; avoid raw JSON in chat
+  return [];
+}
+
+function str(v: unknown): string {
+  return typeof v === 'string' ? v : v == null ? '' : String(v);
+}
+
+function buildSystemTaskStartedTextBlock(p: Record<string, unknown>): ClaudeTextBlock {
+  const description = str(p.description).trim();
+  const taskId = str(p.task_id).trim();
+  const taskType = str(p.task_type).trim();
+  const prompt = str(p.prompt).trim();
+  const toolUseId = str(p.tool_use_id).trim();
+  const lines: string[] = ['### 任务已开始', ''];
+  if (description) {
+    lines.push(`**${description}**`, '');
+  }
+  const meta: string[] = [];
+  if (taskId) meta.push(`- 任务 ID：\`${taskId}\``);
+  if (taskType) meta.push(`- 类型：${taskType}`);
+  if (toolUseId) meta.push(`- 工具调用：\`${toolUseId}\``);
+  if (meta.length) {
+    lines.push(...meta, '');
+  }
+  if (prompt) {
+    lines.push('---', '', prompt);
+  }
+  return { type: 'text', text: lines.join('\n') };
+}
+
+function buildSystemTaskProgressTextBlock(p: Record<string, unknown>): ClaudeTextBlock {
+  const description = str(p.description).trim();
+  const taskId = str(p.task_id).trim();
+  const lastTool = str(p.last_tool_name).trim();
+  const usage = p.usage;
+  let usageLine = '';
+  if (usage && typeof usage === 'object' && usage !== null) {
+    const u = usage as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof u.total_tokens === 'number') parts.push(`tokens ${u.total_tokens}`);
+    if (typeof u.tool_uses === 'number') parts.push(`工具 ${u.tool_uses} 次`);
+    if (typeof u.duration_ms === 'number') parts.push(`耗时 ${u.duration_ms} ms`);
+    if (parts.length) usageLine = parts.join(' · ');
+  }
+  const lines: string[] = ['### 任务进度', ''];
+  if (description) {
+    lines.push(`**${description}**`, '');
+  }
+  if (taskId) lines.push(`- 任务 ID：\`${taskId}\``);
+  if (lastTool) lines.push(`- 最近工具：\`${lastTool}\``);
+  if (usageLine) lines.push(`- ${usageLine}`);
+  return { type: 'text', text: lines.join('\n') };
+}
+
+function buildSystemTaskNotificationTextBlock(p: Record<string, unknown>): ClaudeTextBlock {
+  const summary = str(p.summary).trim();
+  const status = str(p.status).trim();
+  const taskId = str(p.task_id).trim();
+  const outputFile = str(p.output_file).trim();
+  const lines = ['### 任务通知', ''];
+  if (summary) lines.push(`**${summary}**`, '');
+  if (status) lines.push(`- 状态：${status}`);
+  if (taskId) lines.push(`- 任务 ID：\`${taskId}\``);
+  if (outputFile) lines.push(`- 输出：\`${outputFile}\``);
+  return { type: 'text', text: lines.join('\n') };
+}
+
 /** 解析 json_content 为 content blocks 数组 */
 export function parseClaudeContent(jsonContent: string | undefined): ClaudeContentBlock[] {
   if (!jsonContent) return [];
@@ -671,16 +775,47 @@ export function parseClaudeContent(jsonContent: string | undefined): ClaudeConte
     const parsed = JSON.parse(jsonContent);
 
     // Skip request types: user messages sent to agent, system hooks, etc.
-    // These are not agent responses and should use fallbackContent instead
     const msgType = parsed.type;
-    if (msgType === 'user' || msgType === 'system') {
+    if (msgType === 'user') {
       return [];
     }
 
-    // Handle result type: extract the "result" field as text content
-    // This is the final response after agent completes a task
-    if (msgType === 'result' && parsed.result) {
-      return [{ type: 'text', text: parsed.result }];
+    if (msgType === 'system') {
+      return parseSystemStreamMessage(parsed as Record<string, unknown>);
+    }
+
+    // Handle result type: summary line may include `permission_denials` (AskUserQuestion denied in headless CLI).
+    // Surface those as synthetic tool_use blocks so ProjectChatView can render the same choice UI.
+    if (msgType === 'result' && (parsed.result || parsed.permission_denials)) {
+      const blocks: ClaudeContentBlock[] = [];
+      const denials = parsed.permission_denials;
+      if (Array.isArray(denials)) {
+        for (const d of denials as Array<{
+          tool_name?: string;
+          tool_use_id?: string;
+          tool_input?: Record<string, unknown>;
+        }>) {
+          if (
+            d?.tool_name === 'AskUserQuestion' &&
+            d?.tool_use_id &&
+            d?.tool_input &&
+            typeof d.tool_input === 'object'
+          ) {
+            blocks.push({
+              type: 'tool_use',
+              id: String(d.tool_use_id),
+              name: 'AskUserQuestion',
+              input: d.tool_input,
+            });
+          }
+        }
+      }
+      if (typeof parsed.result === 'string' && parsed.result.length > 0) {
+        blocks.push({ type: 'text', text: parsed.result });
+      }
+      if (blocks.length > 0) {
+        return blocks;
+      }
     }
 
     // Handle array of blocks (standard Claude API response)
@@ -2225,6 +2360,23 @@ export const api = {
     }
   },
 
+  /** Rows from `providers` table */
+  async listProviders(): Promise<LlmProviderRow[]> {
+    return await apiCall<LlmProviderRow[]>("list_providers");
+  },
+
+  async upsertProvider(args: {
+    id?: string;
+    name: string;
+    config: LlmProviderConfigPayload;
+  }): Promise<LlmProviderRow> {
+    return await apiCall<LlmProviderRow>("upsert_provider", args);
+  },
+
+  async deleteProvider(id: string): Promise<void> {
+    return await apiCall<void>("delete_provider", { id });
+  },
+
   // Theme settings helpers
 
   /**
@@ -2464,6 +2616,31 @@ export const api = {
   },
 
   /**
+   * Send a tool_result to a running teammate (or task subagent) stdin — used for `AskUserQuestion` UI answers.
+   * @param sessionId - `project_agent_id` for main teammate, or `task:{project_agent_id}:{task_id}` for subagents
+   * @param toolUseId - Tool use id from the assistant message (`tool_use.id`)
+   * @param resultContent - JSON string: `{ "questions": [...], "answers": { "<question>": "<label>" } }`
+   */
+  async submitTeammateToolResult(
+    sessionId: string,
+    toolUseId: string,
+    resultContent: string,
+    isError: boolean = false
+  ): Promise<void> {
+    try {
+      await apiCall<void>("submit_teammate_tool_result", {
+        sessionId,
+        toolUseId,
+        resultContent,
+        isError,
+      });
+    } catch (error) {
+      console.error("Failed to submit teammate tool result:", error);
+      throw error;
+    }
+  },
+
+  /**
    * Get messages for a project, with optional cursor-based pagination.
    *
    * @param projectId       - The project ID
@@ -2664,26 +2841,34 @@ export const api = {
     });
   },
 
-  // ── GSD (Get Shit Done) ────────────────────────────────────────────────────
+  // ── GSDT (Get Shit Done Team) ──────────────────────────────────────────────
 
-  /** List GSD plans for a project (from .planning/phases) merged with gsd_assignments status. */
-  async listGsdPlans(projectId: string): Promise<GsdPlanWithAssignment[]> {
-    return apiCall<GsdPlanWithAssignment[]>("list_gsd_plans", { projectId });
+  /** List GSDT plans for a project (from .planning/phases) merged with gsd_assignments status. */
+  async listGsdtPlans(projectId: string): Promise<GsdtPlanWithAssignment[]> {
+    return apiCall<GsdtPlanWithAssignment[]>("list_gsdt_plans", { projectId });
   },
 
   /** Enqueue a phase for execution: insert open assignments for wave-1 plans without SUMMARY. */
-  async gsdExecutePhase(projectId: string, phaseNumber: string): Promise<GsdExecutePhaseResult> {
-    return apiCall<GsdExecutePhaseResult>("gsd_execute_phase", { projectId, phaseNumber });
+  async gsdtExecutePhase(projectId: string, phaseNumber: string): Promise<GsdtExecutePhaseResult> {
+    return apiCall<GsdtExecutePhaseResult>("gsdt_execute_phase", { projectId, phaseNumber });
   },
 
-  /** 获取所有未完成的 GSD 会话（用于 App 启动时恢复） */
-  async getUnfinishedGsdSessions(): Promise<UnfinishedGsdSession[]> {
-    return apiCall<UnfinishedGsdSession[]>("get_unfinished_gsd_sessions", {});
+  /** 获取所有未完成的 GSDT 会话（用于 App 启动时恢复） */
+  async getUnfinishedGsdtSessions(): Promise<UnfinishedGsdtSession[]> {
+    return apiCall<UnfinishedGsdtSession[]>("get_unfinished_gsdt_sessions", {});
   },
 
-  /** 清除 GSD 任务状态（用于恢复时重置） */
-  async clearGsdSession(projectId: string, planId: string): Promise<void> {
-    return apiCall<void>("clear_gsd_session", { projectId, planId });
+  /** 清除 GSDT 任务状态（用于恢复时重置） */
+  async clearGsdtSession(projectId: string, planId: string): Promise<void> {
+    return apiCall<void>("clear_gsdt_session", { projectId, planId });
+  },
+
+  /** 为已有项目开启/关闭 GSDT（`gsdt_enabled`）；开启后会在后台向 `working_dir` 安装 GSDT。 */
+  async setProjectGsdtEnabled(projectId: string, gsdtEnabled: boolean): Promise<void> {
+    return apiCall<void>("storage_set_project_gsdt_enabled", {
+      projectId,
+      gsdtEnabled,
+    });
   },
 
 };

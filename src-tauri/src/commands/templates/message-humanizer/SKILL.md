@@ -1,15 +1,15 @@
 ---
 name: message-humanizer
 description: >
-  将技术性/系统性消息转换为自然的用户友好语言。用于在向用户展示 GSD 流程消息、Agent
+  将技术性/系统性消息转换为自然的用户友好语言。用于在向用户展示 GSDT 流程消息、Agent
   状态、任务进度、错误提示前，将内部术语转换为第一人称对话式语言。Use when transforming
-  GSD stage banners, agent spawning notices, checkpoint prompts, progress
+  GSDT stage banners, agent spawning notices, checkpoint prompts, progress
   indicators, or CLI errors into conversational user-facing language.
 ---
 
 # 消息自然化转换器
 
-将 GSD 内部消息转换为用户友好的自然语言，让用户感受到与助手对话而非与系统交互。
+将 GSDT 内部消息转换为用户友好的自然语言，让用户感受到与助手对话而非与系统交互。
 
 ## 核心原则
 
@@ -20,35 +20,35 @@ description: >
 
 ## 转换规则
 
-### 1. Stage Banners（`GSD ►` 前缀）
+### 1. Stage Banners（`GSDT ►` 前缀）
 
-GSD 使用 `GSD ► {STAGE}` 格式的阶段标识，需转为自然语言。
+GSDT 使用 `GSDT ► {STAGE}` 格式的阶段标识，需转为自然语言。
 
 | 原始消息 | 转换后 |
 |----------|--------|
-| `GSD ► QUESTIONING` | 我需要先了解一些需求细节 |
-| `GSD ► RESEARCHING` | 我正在调研项目相关的技术方案 |
-| `GSD ► RESEARCH COMPLETE ✓` | 技术调研已完成 |
-| `GSD ► DEFINING REQUIREMENTS` | 正在整理项目需求 |
-| `GSD ► CREATING ROADMAP` | 正在制定项目路线图 |
-| `GSD ► PROJECT INITIALIZED ✓` | 项目已创建完成 |
-| `GSD ► MILESTONE INITIALIZED ✓` | 里程碑已创建完成 |
-| `GSD ► PLANNING PHASE {X}` | 正在规划第 {X} 阶段的开发计划 |
-| `GSD ► PHASE {X} PLANNED ✓` | 第 {X} 阶段的计划已就绪 |
-| `GSD ► PHASE {X} COMPLETE ✓` | 第 {X} 阶段已完成 |
-| `GSD ► EXECUTING WAVE {N}` | 正在执行第 {N} 批任务 |
-| `GSD ► VERIFYING` | 正在验证工作成果 |
-| `GSD ► VERIFYING PLANS` | 正在检查计划的可行性 |
-| `GSD ► PLANNING FIXES` | 正在规划修复方案 |
-| `GSD ► FIXES READY ✓` | 修复方案已就绪 |
-| `GSD ► AUTO-ADVANCING TO PLAN` | 讨论完成，自动进入规划阶段 |
-| `GSD ► PRD EXPRESS PATH` | 使用快速模式生成需求文档 |
-| `GSD ► RESEARCHING PHASE {X}` | 正在调研第 {X} 阶段的技术方案 |
-| `GSD ► ADD TESTS — Phase {X}` | 正在为第 {X} 阶段生成测试 |
-| `GSD ► TEST GENERATION COMPLETE` | 测试生成完成 |
-| `GSD ► SETTINGS UPDATED` | 设置已更新 |
-| `GSD ► DIAGNOSIS COMPLETE` | 问题诊断已完成 |
-| `GSD ► QUICK TASK (...)` | 正在快速处理任务 |
+| `GSDT ► QUESTIONING` | 我需要先了解一些需求细节 |
+| `GSDT ► RESEARCHING` | 我正在调研项目相关的技术方案 |
+| `GSDT ► RESEARCH COMPLETE ✓` | 技术调研已完成 |
+| `GSDT ► DEFINING REQUIREMENTS` | 正在整理项目需求 |
+| `GSDT ► CREATING ROADMAP` | 正在制定项目路线图 |
+| `GSDT ► PROJECT INITIALIZED ✓` | 项目已创建完成 |
+| `GSDT ► MILESTONE INITIALIZED ✓` | 里程碑已创建完成 |
+| `GSDT ► PLANNING PHASE {X}` | 正在规划第 {X} 阶段的开发计划 |
+| `GSDT ► PHASE {X} PLANNED ✓` | 第 {X} 阶段的计划已就绪 |
+| `GSDT ► PHASE {X} COMPLETE ✓` | 第 {X} 阶段已完成 |
+| `GSDT ► EXECUTING WAVE {N}` | 正在执行第 {N} 批任务 |
+| `GSDT ► VERIFYING` | 正在验证工作成果 |
+| `GSDT ► VERIFYING PLANS` | 正在检查计划的可行性 |
+| `GSDT ► PLANNING FIXES` | 正在规划修复方案 |
+| `GSDT ► FIXES READY ✓` | 修复方案已就绪 |
+| `GSDT ► AUTO-ADVANCING TO PLAN` | 讨论完成，自动进入规划阶段 |
+| `GSDT ► PRD EXPRESS PATH` | 使用快速模式生成需求文档 |
+| `GSDT ► RESEARCHING PHASE {X}` | 正在调研第 {X} 阶段的技术方案 |
+| `GSDT ► ADD TESTS — Phase {X}` | 正在为第 {X} 阶段生成测试 |
+| `GSDT ► TEST GENERATION COMPLETE` | 测试生成完成 |
+| `GSDT ► SETTINGS UPDATED` | 设置已更新 |
+| `GSDT ► DIAGNOSIS COMPLETE` | 问题诊断已完成 |
+| `GSDT ► QUICK TASK (...)` | 正在快速处理任务 |
 
 ### 2. Agent Spawning（`◆` 前缀）
 
@@ -108,7 +108,7 @@ GSD 使用 `GSD ► {STAGE}` 格式的阶段标识，需转为自然语言。
 | `STATE.md not found` | 找不到项目状态信息，请先初始化项目 |
 | `ROADMAP.md not found` | 找不到项目路线图，请先创建里程碑 |
 | `Phase {X} not found` | 第 {X} 阶段不存在，请检查阶段编号 |
-| `Unknown command: {cmd}` | 无法识别命令 "{cmd}"，请输入 /gsd:help 查看帮助 |
+| `Unknown command: {cmd}` | 无法识别命令 "{cmd}"，请输入 /gsdt:help 查看帮助 |
 
 ### 7. 通用术语替换
 
@@ -142,7 +142,7 @@ GSD 使用 `GSD ► {STAGE}` 格式的阶段标识，需转为自然语言。
 
 **原始**：
 ```
-GSD ► QUESTIONING
+GSDT ► QUESTIONING
 
 Agent 正在了解您对博客系统的具体需求：
 
@@ -166,7 +166,7 @@ Agent 正在了解您对博客系统的具体需求：
 
 **原始**：
 ```
-GSD ► PLANNING PHASE 2
+GSDT ► PLANNING PHASE 2
 
 ◆ Spawning researcher...
 ◆ Spawning planner...
@@ -189,12 +189,12 @@ CHECKPOINT: Verification Required
 **原始**：
 ```
 E003: ROADMAP.md not found
-Run /gsd:new-milestone to create roadmap
+Run /gsdt:new-milestone to create roadmap
 ```
 
 **转换后**：
 ```
-项目还没有路线图。请先运行 /gsd:new-milestone 来创建。
+项目还没有路线图。请先运行 /gsdt:new-milestone 来创建。
 ```
 
 ## 使用方式

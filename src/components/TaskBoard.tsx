@@ -14,7 +14,7 @@ import {
   type TaskStatus,
   type TaskChangedPayload,
   type TaskCreatedPayload,
-  type GsdPlanWithAssignment,
+  type GsdtPlanWithAssignment,
 } from '@/lib/api';
 
 // ── 列配置 ───────────────────────────────────────────────────────────────────
@@ -29,30 +29,26 @@ const STATUS_SUB_COLUMNS: { status: TaskStatus; label: string; color: string; he
 ];
 const DRAFT_COLUMN = { status: 'draft' as TaskStatus, label: '草稿', color: 'text-gray-500', headerBg: 'bg-gray-50' };
 
-// ── 看板项（任务 | GSD 计划），用于 Wave 分组展示 ─────────────────────────────
+// ── 看板项（任务 | GSDT 计划），用于 Wave 分组展示 ────────────────────────────
 
 export type BoardItem =
   | { kind: 'task'; data: Task }
-  | { kind: 'gsd'; data: GsdPlanWithAssignment };
+  | { kind: 'gsdt'; data: GsdtPlanWithAssignment };
 
-function getBoardItemWave(item: BoardItem): number | null {
-  return item.kind === 'gsd' ? item.data.wave : null;
-}
-
-/** 从 GSD 计划中收集 wave 序号并排序，末尾加「普通任务」；无计划时也预先显示空的 Wave 1 列 */
-function buildWaveList(gsdPlans: GsdPlanWithAssignment[]): (number | 'task')[] {
-  const waves = Array.from(new Set(gsdPlans.map(p => p.wave))).sort((a, b) => a - b);
+/** 从 GSDT 计划中收集 wave 序号并排序，末尾加「普通任务」；无计划时也预先显示空的 Wave 1 列 */
+function buildWaveList(gsdtPlans: GsdtPlanWithAssignment[]): (number | 'task')[] {
+  const waves = Array.from(new Set(gsdtPlans.map(p => p.wave))).sort((a, b) => a - b);
   if (waves.length === 0) return [1, 'task'];
   return [...waves, 'task'];
 }
 
-// ── GSD 计划卡片（仅展示，含 Wave 标签）───────────────────────────────────────
+// ── GSDT 计划卡片（仅展示，含 Wave 标签）──────────────────────────────────────
 
-interface GsdPlanCardProps {
-  plan: GsdPlanWithAssignment;
+interface GsdtPlanCardProps {
+  plan: GsdtPlanWithAssignment;
 }
 
-const GsdPlanCard: React.FC<GsdPlanCardProps> = ({ plan }) => (
+const GsdtPlanCard: React.FC<GsdtPlanCardProps> = ({ plan }) => (
   <div className="bg-white rounded-lg border border-slate-200 p-3 shadow-sm">
     <div className="flex items-center gap-1.5 mb-1">
       <span className="text-xs font-medium text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded flex items-center gap-1">
@@ -533,7 +529,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   onSwitchToChat,
 }) => {
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [gsdPlans, setGsdPlans] = useState<GsdPlanWithAssignment[]>([]);
+  const [gsdtPlans, setGsdtPlans] = useState<GsdtPlanWithAssignment[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
@@ -553,17 +549,17 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     return projectMembers.some(m => m.role_type === roleType);
   };
 
-  // ── 初始加载任务与 GSD 计划 ─────────────────────────────────────────────────
+  // ── 初始加载任务与 GSDT 计划 ────────────────────────────────────────────────
   useEffect(() => {
     const load = async () => {
       try {
         setLoading(true);
-        const [tasksResult, gsdResult] = await Promise.all([
+        const [tasksResult, gsdtResult] = await Promise.all([
           api.listTasks(projectId),
-          api.listGsdPlans(projectId).catch(() => [] as GsdPlanWithAssignment[]),
+          api.listGsdtPlans(projectId).catch(() => [] as GsdtPlanWithAssignment[]),
         ]);
         setTasks(tasksResult);
-        setGsdPlans(gsdResult);
+        setGsdtPlans(gsdtResult);
         totalCompletedRef.current = tasksResult.filter(t => t.status === 'completed').length;
       } catch (err) {
         console.error('[TaskBoard] Failed to load tasks:', err);
@@ -574,7 +570,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     load();
   }, [projectId]);
 
-  // ── 事件监听（task-changed / task-created / gsd-assignment） ─────────────────
+  // ── 事件监听（task-changed / task-created / gsdt-assignment） ────────────────
   useEffect(() => {
     const p1 = listen<TaskChangedPayload>(`task-changed:${projectId}`, ({ payload }) => {
       setTasks(prev => prev.map(t => t.id === payload.task.id ? payload.task : t));
@@ -585,9 +581,10 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     const p2 = listen<TaskCreatedPayload>(`task-created:${projectId}`, ({ payload }) => {
       setTasks(prev => [...prev, payload.task]);
     });
-    const p3 = listen(`gsd-assignment:${projectId}`, () => {
-      api.listGsdPlans(projectId).then(setGsdPlans).catch(() => {});
-    });
+    const reloadGsdtPlans = () => {
+      api.listGsdtPlans(projectId).then(setGsdtPlans).catch(() => {});
+    };
+    const p3 = listen(`gsdt-assignment:${projectId}`, reloadGsdtPlans);
     return () => {
       p1.then(f => f());
       p2.then(f => f());
@@ -697,7 +694,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   };
 
   // ── Wave 主列 + 状态子列：按 wave 与 status 取看板项 ─────────────────────────
-  const waveList = buildWaveList(gsdPlans);
+  const waveList = buildWaveList(gsdtPlans);
   const GSD_STATUSES = ['open', 'in_progress', 'testing', 'completed'] as const;
 
   const getBoardItemsByWaveAndStatus = (wave: number | 'task', status: TaskStatus): BoardItem[] => {
@@ -706,9 +703,9 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
         .filter(t => t.status === status)
         .map(t => ({ kind: 'task' as const, data: t }));
     }
-    const planItems = gsdPlans
+    const planItems = gsdtPlans
       .filter(p => p.wave === wave && GSD_STATUSES.includes(p.status as typeof GSD_STATUSES[number]) && p.status === status)
-      .map(p => ({ kind: 'gsd' as const, data: p }));
+      .map(p => ({ kind: 'gsdt' as const, data: p }));
     return planItems;
   };
 
@@ -786,7 +783,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
         <div className="flex-1" />
         <span className="text-xs text-gray-400">
           共 {tasks.length} 个任务
-          {gsdPlans.length > 0 && `、${gsdPlans.length} 个 GSD 计划`}
+          {gsdtPlans.length > 0 && `、${gsdtPlans.length} 个 GSDT 计划`}
         </span>
       </div>
 
@@ -838,7 +835,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
                                 onOpenDetail={t => setSelectedTask(t)}
                               />
                             ) : (
-                              <GsdPlanCard key={`gsd-${item.data.plan_id}`} plan={item.data} />
+                              <GsdtPlanCard key={`gsdt-${item.data.plan_id}`} plan={item.data} />
                             ),
                           )}
                         </div>

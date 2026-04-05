@@ -155,31 +155,23 @@ fn get_project_path(
     conn: &rusqlite::Connection,
     project_id: &str,
 ) -> Result<String, String> {
-    get_project_path_and_bmad(conn, project_id).map(|(path, _)| path)
+    get_project_path_gsdt(conn, project_id).map(|(path, _)| path)
 }
 
-/// Get project path and bmad_enabled from project_id (BMAD routing only when enabled)
-fn get_project_path_and_bmad(
+/// Get project path and gsdt_enabled for routing / logging.
+fn get_project_path_gsdt(
     conn: &rusqlite::Connection,
     project_id: &str,
 ) -> Result<(String, bool), String> {
-    get_project_path_bmad_gsd(conn, project_id).map(|(path, bmad, _gsd)| (path, bmad))
-}
-
-/// Get project path, bmad_enabled, gsd_enabled for routing (PM when BMAD or GSD incomplete).
-fn get_project_path_bmad_gsd(
-    conn: &rusqlite::Connection,
-    project_id: &str,
-) -> Result<(String, bool, bool), String> {
     let mut stmt = conn
-        .prepare("SELECT working_dir, COALESCE(bmad_enabled, 0), COALESCE(gsd_enabled, 0) FROM projects WHERE id = ?1")
+        .prepare("SELECT working_dir, COALESCE(gsdt_enabled, 0) FROM projects WHERE id = ?1")
         .map_err(|e| e.to_string())?;
 
-    let (path, bmad_enabled, gsd_enabled): (String, i32, i32) = stmt
-        .query_row(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)))
+    let (path, gsdt_enabled): (String, i32) = stmt
+        .query_row(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)))
         .map_err(|e| format!("Project not found: {}", e))?;
 
-    Ok((path, bmad_enabled != 0, gsd_enabled != 0))
+    Ok((path, gsdt_enabled != 0))
 }
 
 /// Start a teammate agent if not already running
@@ -282,8 +274,8 @@ pub async fn send_message(
         info!("send_message: acquiring db lock for target resolution");
         let conn = db.0.lock().map_err(|e| e.to_string())?;
 
-        let (path, bmad_enabled, gsd_enabled) = get_project_path_bmad_gsd(&conn, &project_id)?;
-        info!("send_message: project_path={}, bmad_enabled={}, gsd_enabled={}", path, bmad_enabled, gsd_enabled);
+        let (path, gsdt_enabled) = get_project_path_gsdt(&conn, &project_id)?;
+        info!("send_message: project_path={}, gsdt_enabled={}", path, gsdt_enabled);
 
         // Check for multiple @[project_agent_id] mentions first
         let project_agent_ids = parse_all_target_project_agent_ids(&content);
@@ -340,7 +332,7 @@ pub async fn send_message(
                 info!("send_message: target_agent_id={}", result.0);
                 (result.0, path, false, None)
             } else {
-                // No @: route to PM (responsible for research, analysis, and GSD coordination)
+                // No @: route to PM (responsible for research, analysis, and GSDT coordination)
                 let agent_id = match find_pm(&conn, &project_id).map_err(|e| format!("Failed to find PM: {}", e))? {
                     Some((id, _)) => {
                         info!("send_message: no @, routing to PM for research & analysis");
