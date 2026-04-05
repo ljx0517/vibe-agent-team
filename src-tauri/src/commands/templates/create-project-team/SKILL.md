@@ -2,7 +2,7 @@
 name: create-project-team
 description: 为项目创建开发团队，生成 Team Lead 与 PM 预置角色，创建团队配置文件
 argument-hint: <project-name> <project-description> <workspace-path> [gender]
-disable-model-invocation: true
+disable-model-invocation: false
 ---
 
 # Create Project Team
@@ -25,7 +25,7 @@ disable-model-invocation: true
 
 ## 输入参数
 
-- `$0` = project-name（项目名称）
+- `$0` = project-name（**支持中文，会自动转为合法英文目录名**）
 - `$1` = project-description（项目描述）
 - `$2` = workspace-path（工作目录路径）
 - `$3` = gender（可选，指定性别：男/女，不指定则随机）
@@ -34,14 +34,7 @@ disable-model-invocation: true
 
 ### 1. 随机生成 Team Lead 人名
 
-使用 Rust 命令 `name_generator` 模块生成随机人名（用于 Team Lead）。
-
-**方式一：通过 Tauri 命令调用（推荐）**
-```bash
-tauri invoke random_english_name -- '{"gender": "男"}'
-```
-
-**方式二：使用内置列表（备用）**
+使用内置列表
 
 如果无法调用 Tauri，从以下列表中根据 `$3` 参数选择：
 - `$3` = "男" → 从男性名字列表随机选择
@@ -119,7 +112,9 @@ tauri invoke random_english_name -- '{"gender": "男"}'
 
 ### 4. 生成 PM Prompt
 
-**说明**：执行本 skill 之前，系统会在本目录（与 SKILL.md 同目录，即 `.claude/skills/create-project-team/`）下生成 `pm-role-prompt.md`，内容与项目内 role-prompts/pm.md 一致。请读取该文件内容作为 PM 的 `prompt` 字段。若该文件不存在，则写一段与「需求拆分、优先级协调、验收标准、与 TeamLead 协作边界」相关的简短职责描述。**职责需与消息路由约定一致**：用户问「产品设计、需求、体验、PRD」类问题时，系统会将消息路由给 PM。
+**说明**：执行本 skill 之前，系统会在本目录下生成 `pm-role-prompt.md`，内容为后端按本项目 **是否启用 GSDT**（`gsdt_enabled`）组合好的 PM 全文（`pm-base` ± `pm-gsdt`），与运行时 PM 角色模板一致。请读取该文件内容作为 PM 的 `prompt` 字段。若该文件不存在，则写一段与「需求拆分、优先级协调、验收标准、与 TeamLead 协作边界」相关的简短职责描述。**职责需与消息路由约定一致**：用户问「产品设计、需求、体验、PRD」类问题时，系统会将消息路由给 PM。
+
+**勿删减**：`pm-role-prompt.md` 中含 **「项目聊天：需要用户做选择题时」** 与 **`AskUserQuestion`** 的约定（向用户收集选项时必须用该工具，不要用 Markdown `- [ ]` 冒充可点选项）。请**完整**纳入 PM 的 `prompt`，不要省略。
 
 ### 5. 生成 team-name（合法文件夹名）
 
@@ -153,28 +148,21 @@ mkdir -p "$2/{{team-name}}"
 
 ### 8. 创建团队配置文件
 
-获取当前时间戳（毫秒）：
-
-```bash
-date +%s000
-```
-
 创建目录并写入 config.json（放在 ~/.claude/teams/ 下，与项目代码目录分离）：
 
 ```bash
-mkdir -p ~/.claude/teams/{team-name}
-mkdir -p ~/.claude/tasks/{team-name}
+mkdir -p ~/.claude/teams/{team-name} 2>/dev/null
+mkdir -p ~/.claude/tasks/{team-name} 2>/dev/null
 ```
 
 config.json 路径：`~/.claude/teams/{team-name}/config.json`
 
 config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个成员都要显式写 `role_type`）：
 
-```json
 {
   "name": "{{project_name}}",
   "description": "{{project_description}}｜{{project_name}}项目开发团队 - Team Lead {{leader_name}}, PM {{pm_en_name}}",
-  "createdAt": {{current_timestamp}},
+  "createdAt": $(date +%s000),
   "leadAgentId": "{{leader_en_name}}@{{project_name}}",
   "leadSessionId": "{{uuid}}",
   "configPath": "{{config_json_file_path}}",
@@ -189,7 +177,7 @@ config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个
       "model": "",
       "role_type": "teamlead",
       "prompt": "{{lead_prompt}}",
-      "joinedAt": {{current_timestamp}},
+      "joinedAt": $(date +%s000),
       "tmuxPaneId": "",
       "cwd": "$2/{{team-name}}",
       "subscriptions": []
@@ -204,27 +192,32 @@ config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个
       "model": "",
       "role_type": "pm",
       "prompt": "{{pm_prompt}}",
-      "joinedAt": {{current_timestamp}},
+      "joinedAt": $(date +%s000),
       "tmuxPaneId": "",
       "cwd": "$2/{{team-name}}",
       "subscriptions": []
     }
   ]
 }
-```
 
-## 输出格式
+## 输出格式（**必须遵守，否则 Vibe Agent Team 无法写入成员**）
 
-仅输出已创建的 config.json 完整内容（有效 JSON）。不要其他内容。
+应用会解析 **Claude Code 的标准输出**。你**必须**将完整 team config JSON 放在 Markdown 代码块中输出，格式如下：
 
-## BMAD（可选）
+- 第一行：` ```json `（三个反引号 + json + 换行）
+- 接下来：完整的 team config JSON
+- 最后一行：` ``` `（三个反引号 + 换行）
 
-**默认不启用**。仅当用户在创建项目时勾选「启用 BMAD 流程」时，系统才会在项目工作目录安装或升级 BMad Method：
+**要求**：
+1. 整个 stdout **只能包含这一个代码块**，不要在代码块前后输出任何说明文字、表格或「团队创建成功」类总结。
+2. JSON 必须与上文 `config.json` 结构一致，含 `name`、`description`、`createdAt`、`leadAgentId`、`members` 数组（含两个成员：Team Lead 与 PM）等字段。
 
-- **目录内尚无 BMAD**（无 `_bmad/` 或 `_bmad-output/`）：执行**全新安装** `npx bmad-method install`（非交互，`--modules bmm,bmb,cis,gds,tea --tools claude-code,cursor --communication-language Chinese --yes`）。
-- **目录内已有 BMAD 相关**（存在 `_bmad/` 或 `_bmad-output/`）：仅执行**检查/升级** `npx bmad-method install --action quick-update --communication-language Chinese --yes`，不覆盖现有配置。
+**禁止**：
+- 不要输出纯 JSON（无 markdown 包裹）
+- 不要在代码块前后添加任何文字
+- 不要输出 `date` 命令的原始输出
 
-启用 BMAD 且安装完成后，预置的 **PM** 角色会参与「未写 PRD 时」的默认路由与引导；按阶段可使用 `/bmad-create-prd`、`/bmad-create-architecture` 等。详见 `docs/bmad-pm-integration.md`。若未启用 BMAD 或安装失败（如未安装 Node.js），不影响项目创建，用户可稍后在项目根目录手动执行上述命令并自行启用。
+若输出违反本节约定，用户界面会出现「Could not find JSON in skill output」且成员数为 0。
 
 ## 注意事项
 
@@ -232,6 +225,6 @@ config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个
 - **PM 的 name（英文）必须与 Team Lead 的 name 不同**
 - 每个 member 必须带 `role_type` 字段（"teamlead" 或 "pm"）
 - 确保返回 JSON 格式正确（无尾随逗号）
-- 使用当前时间戳
+- 时间戳使用 `$(date +%s000)` 生成，不要单独执行 date 命令
 - workspace-path 使用调用时传入的实际路径
 - 各角色 prompt 需体现上文「角色与消息路由约定」，以便系统按用户问题类型（产品→PM、进度/决策→Team Lead、技术→开发）正确路由

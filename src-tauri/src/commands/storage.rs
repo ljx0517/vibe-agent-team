@@ -1,10 +1,13 @@
-use super::agents::{is_agent_name_unique_in_project, AgentDb};
+use super::agents::{is_agent_name_unique_in_project, pm_role_prompt, teamlead_role_prompt, AgentDb};
 use super::name_generator::{get_random_color, random_english_name};
 use anyhow::Result;
 use rusqlite::{params, types::ValueRef, Connection, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
+use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
@@ -552,6 +555,8 @@ pub async fn storage_reset_database(app: AppHandle) -> Result<(), String> {
             .map_err(|e| format!("Failed to drop agents table: {}", e))?;
         conn.execute("DROP TABLE IF EXISTS app_settings", [])
             .map_err(|e| format!("Failed to drop app_settings table: {}", e))?;
+        conn.execute("DROP TABLE IF EXISTS providers", [])
+            .map_err(|e| format!("Failed to drop providers table: {}", e))?;
 
         // Re-enable foreign key constraints
         conn.execute("PRAGMA foreign_keys = ON", [])
@@ -614,6 +619,44 @@ fn json_to_sql_value(value: &JsonValue) -> Result<Box<dyn rusqlite::ToSql>, Stri
 
 /// Initialize the agents database (re-exported from agents module)
 use super::agents::init_database;
+
+fn truncate_for_user_message(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max_chars {
+        t.to_string()
+    } else {
+        format!("{}…", t.chars().take(max_chars).collect::<String>())
+    }
+}
+
+/// 项目后台初始化失败：写入 `init_error`、结束「初始化中」状态，并通知前端（不再走完成流程）。
+fn record_project_initialization_failure(app: &AppHandle, project_id: &str, error: &str) {
+    if let Ok(conn) = init_database(app) {
+        if let Err(e) = conn.execute(
+            "UPDATE projects SET initializing = 0, init_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![error, project_id],
+        ) {
+            log::error!("record_project_initialization_failure: DB update failed: {}", e);
+        }
+    } else {
+        log::error!("record_project_initialization_failure: could not open DB");
+    }
+    let _ = app.emit(
+        "project-initialization-failed",
+        serde_json::json!({
+            "project_id": project_id,
+            "error": error,
+        }),
+    );
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "failed",
+            "message": format!("创建失败：{}", error),
+        }),
+    );
+}
 
 /// Directory status for workspace validation
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -724,12 +767,12 @@ pub struct CreateProjectInput {
     pub prompt: Option<String>,
     pub teamlead: Option<SelectedTeamlead>, // If provided, use existing teamlead instead of creating new one
     pub pm: Option<SelectedTeamlead>,       // If provided, use existing PM instead of creating new one
-    /// When true, auto-install BMAD in workspace and use BMAD-based routing/hints; default false.
+    /// When true, auto-install GSDT (Get Shit Done Team) in workspace; default false.
     #[serde(default)]
-    pub bmad_enabled: Option<bool>,
-    /// When true, auto-install GSD (Get Shit Done) in workspace; default false.
+    pub gsdt_enabled: Option<bool>,
+    /// When true (and `gsdt_enabled`), emit `gsdt-auto-start` after project init so chat runs `/gsdt:new-project --auto`; default false.
     #[serde(default)]
-    pub gsd_enabled: Option<bool>,
+    pub gsdt_auto_start: Option<bool>,
 }
 
 /// Project creation result
@@ -755,16 +798,16 @@ pub async fn storage_create_project(
 
     log::info!("[PIPELINE] project_id={}, workspace_id={}", project_id, workspace_id);
 
-    let bmad_enabled = input.bmad_enabled.unwrap_or(false);
-    let gsd_enabled = input.gsd_enabled.unwrap_or(false);
+    let gsdt_enabled = input.gsdt_enabled.unwrap_or(false);
+    let gsdt_auto_start = input.gsdt_auto_start.unwrap_or(false);
     // Insert project and workspace with a scoped lock
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         // Insert into projects table (initializing = 1 means "initializing")
         conn.execute(
-            "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, bmad_enabled, gsd_enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, datetime('now'), datetime('now'))",
-            params![project_id, input.name, input.project_code, input.description, input.work_dir, input.prompt, if bmad_enabled { 1i32 } else { 0i32 }, if gsd_enabled { 1i32 } else { 0i32 }],
+            "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, gsdt_enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now'))",
+            params![project_id, input.name, input.project_code, input.description, input.work_dir, input.prompt, if gsdt_enabled { 1i32 } else { 0i32 }],
         )
         .map_err(|e| format!("创建项目失败: {}", e))?;
 
@@ -818,16 +861,15 @@ pub async fn storage_create_project(
     let existing_teamlead_id = existing_teamlead.as_ref().map(|t| t.id.clone());
     let existing_pm = input.pm.clone();
     let existing_pm_id = existing_pm.as_ref().map(|t| t.id.clone());
-    let gsd_enabled = input.gsd_enabled.unwrap_or(false);
 
     // Execute skill in background task (non-blocking)
     tokio::spawn(async move {
         log::info!("[Background Task] Starting project team skill for project: {}", project_name);
         log::info!("[Background Task] Project ID: {}", project_id_clone);
         log::info!("[Background Task] Working directory: {}", project_path);
-        log::info!("[Background Task] BMAD enabled: {}, GSD enabled: {}", bmad_enabled, gsd_enabled);
+        log::info!("[Background Task] GSDT enabled: {}", gsdt_enabled);
 
-        // Execute the skill (this is the耗时操作)
+        // Execute the skill（失败则写入 init_error、通知前端并中止，不再保存成员或标记完成）
         let members = match execute_project_team_skill(
             &app_clone,
             project_id_clone.clone(),
@@ -836,13 +878,21 @@ pub async fn storage_create_project(
             project_path.clone(),
             existing_teamlead.clone(),
             existing_pm.clone(),
-            bmad_enabled,
-            gsd_enabled,
-        ).await {
+            gsdt_enabled,
+        )
+        .await
+        {
             Ok(m) => m,
             Err(e) => {
-                log::error!("Failed to execute project team skill: {}", e);
-                Vec::new()
+                log::error!(
+                    "[project-team] execute_project_team_skill failed: project_id={} project_name={} work_dir={} error={}",
+                    project_id_clone,
+                    project_name,
+                    project_path,
+                    e
+                );
+                record_project_initialization_failure(&app_clone, &project_id_clone, &e);
+                return;
             }
         };
 
@@ -962,9 +1012,23 @@ pub async fn storage_create_project(
                     }
                 }
 
+                let n_linked: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM project_agents WHERE project_id = ?1",
+                        params![project_id_clone],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                if n_linked == 0 {
+                    let msg = "未能创建任何群成员（请检查磁盘权限或数据库是否可写）".to_string();
+                    log::error!("{}", msg);
+                    record_project_initialization_failure(&app_clone, &project_id_clone, &msg);
+                    return;
+                }
+
                 // Mark project as initialized
                 if let Err(e) = conn.execute(
-                            "UPDATE projects SET initializing = 0, updated_at = datetime('now') WHERE id = ?1",
+                            "UPDATE projects SET initializing = 0, init_error = NULL, updated_at = datetime('now') WHERE id = ?1",
                             params![project_id_clone],
         ) {
             log::error!("Failed to update project initialization status: {}", e);
@@ -979,13 +1043,22 @@ pub async fn storage_create_project(
             log::info!("[PIPELINE] ====== PROJECT CREATION END ====== project_id={}", project_id_clone);
             let _ = app_clone.emit("project-initialized", &project_id_clone);
 
-            if gsd_enabled {
-                log::info!("[PIPELINE] GSD enabled, emitting gsd-auto-start for project_id={}", project_id_clone);
-                let _ = app_clone.emit("gsd-auto-start", serde_json::json!({
+            if gsdt_enabled && gsdt_auto_start {
+                log::info!(
+                    "[PIPELINE] GSDT auto-start: emitting gsdt-auto-start for project_id={}",
+                    project_id_clone
+                );
+                let payload = serde_json::json!({
                     "project_id": project_id_clone,
                     "description": project_description,
                     "project_name": project_name,
-                }));
+                });
+                let _ = app_clone.emit("gsdt-auto-start", payload);
+            } else if gsdt_enabled && !gsdt_auto_start {
+                log::info!(
+                    "[PIPELINE] GSDT enabled but gsdt_auto_start=false, skipping gsdt-auto-start for project_id={}",
+                    project_id_clone
+                );
             }
         }
     }
@@ -1016,7 +1089,7 @@ pub async fn complete_project_initialization(
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     conn.execute(
-        "UPDATE projects SET initializing = 0, updated_at = datetime('now') WHERE id = ?1",
+        "UPDATE projects SET initializing = 0, init_error = NULL, updated_at = datetime('now') WHERE id = ?1",
         params![project_id],
     )
     .map_err(|e| format!("更新项目初始化状态失败: {}", e))?;
@@ -1037,6 +1110,12 @@ pub struct ProjectWithWorkspace {
     pub workspace_path: String,
     pub initializing: bool,
     pub preset_id: Option<String>,
+    /// When true, GSDT middleware/install apply to this project (user can toggle after creation).
+    #[serde(default)]
+    pub gsdt_enabled: bool,
+    /// 后台创建群成员失败时的错误说明（成功创建后为 null）。
+    #[serde(default)]
+    pub init_error: Option<String>,
 }
 
 /// List all projects with their workspaces
@@ -1048,7 +1127,7 @@ pub async fn storage_list_projects(
 
     let mut stmt = conn
         .prepare(
-            "SELECT p.id, p.name, p.project_code, p.description, w.id, w.path, COALESCE(p.initializing, 0) as initializing, p.preset_id
+            "SELECT p.id, p.name, p.project_code, p.description, w.id, w.path, COALESCE(p.initializing, 0) as initializing, p.preset_id, COALESCE(p.gsdt_enabled, 0) as gsdt_enabled, p.init_error
              FROM projects p
              LEFT JOIN workspaces w ON w.name = p.name
              ORDER BY p.created_at DESC",
@@ -1066,6 +1145,8 @@ pub async fn storage_list_projects(
                 workspace_path: row.get(5)?,
                 initializing: row.get::<_, i32>(6)? != 0,
                 preset_id: row.get(7)?,
+                gsdt_enabled: row.get::<_, i32>(8)? != 0,
+                init_error: row.get(9)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -1073,6 +1154,84 @@ pub async fn storage_list_projects(
         .collect();
 
     Ok(projects)
+}
+
+/// Toggle GSDT for an existing project: updates `gsdt_enabled` in DB.
+/// When enabling (`gsdt_enabled == true`), runs `install_gsdt_in_workspace` in the project's `working_dir` asynchronously (same as at-create flow).
+#[tauri::command]
+pub async fn storage_set_project_gsdt_enabled(
+    db: State<'_, AgentDb>,
+    app: AppHandle,
+    project_id: String,
+    gsdt_enabled: bool,
+) -> Result<(), String> {
+    let workspace_path: String = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projects SET gsdt_enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![if gsdt_enabled { 1i32 } else { 0i32 }, &project_id],
+        )
+        .map_err(|e| format!("更新项目 GSDT 开关失败: {}", e))?;
+        conn.query_row(
+            "SELECT working_dir FROM projects WHERE id = ?1",
+            params![&project_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("项目不存在: {}", e))?
+    };
+
+    if gsdt_enabled {
+        let app_clone = app.clone();
+        let pid = project_id.clone();
+        let wp = workspace_path.clone();
+        tokio::spawn(async move {
+            let _ = app_clone.emit(
+                "project-progress",
+                serde_json::json!({
+                    "project_id": pid,
+                    "step": "installing_gsd",
+                    "message": "正在安装 GSDT (Get Shit Done Team)..."
+                }),
+            );
+            let gsd_result = install_gsdt_in_workspace(&app_clone, &wp);
+            let (success, detail) = match &gsd_result {
+                Ok(out) if out.status.success() => (true, None::<String>),
+                Ok(out) => (
+                    false,
+                    Some(String::from_utf8_lossy(&out.stderr).to_string()),
+                ),
+                Err(e) => (false, Some(e.to_string())),
+            };
+            if success {
+                log::info!(
+                    "GSDT installed after enable for project {} in {}",
+                    pid,
+                    wp
+                );
+            } else {
+                log::warn!(
+                    "GSDT install after enable failed for project {}: {:?}",
+                    pid,
+                    detail
+                );
+            }
+            let _ = app_clone.emit(
+                "gsdt-install-result",
+                serde_json::json!({
+                    "project_id": pid,
+                    "success": success,
+                    "detail": detail,
+                }),
+            );
+        });
+    } else {
+        log::info!(
+            "GSDT disabled for project {} (DB updated; existing .claude files not removed)",
+            project_id
+        );
+    }
+
+    Ok(())
 }
 
 /// Create project team skill and invoke it
@@ -1117,20 +1276,23 @@ pub async fn create_project_team_skill(
         project_name, project_description, workspace_path
     );
 
-    // Execute Claude Code with the skill invocation
-    let mut cmd = std::process::Command::new(&claude_path);
+    // Step 2: Execute the skill via claude CLI (no --init, directory already created above)
+    let mut cmd = tokio::process::Command::new(&claude_path);
     cmd.arg("--print")
-        .arg("--init")
         .arg("--dangerously-skip-permissions")
         .arg(&skill_invocation)
         .current_dir(&workspace_path)
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    log::info!("Executing: claude --print --init --dangerously-skip-permissions {}", skill_invocation);
+    log::info!("Executing: claude --print --dangerously-skip-permissions {}", skill_invocation);
 
-    let output = cmd.output()
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        cmd.output()
+    ).await
+        .map_err(|_| "Claude Code execution timed out (120s)".to_string())?
         .map_err(|e| format!("Failed to execute Claude Code: {}", e))?;
 
     if !output.status.success() {
@@ -1164,6 +1326,14 @@ pub struct TeamMember {
     pub role_type: String, // "teamlead" or "teammate", "mobile" .etc
 }
 
+/// When `VIBE_PROJECT_SKILL_TIMING=1` or `true`, logs phase durations for [`execute_project_team_skill`].
+fn project_skill_timing_enabled() -> bool {
+    matches!(
+        std::env::var("VIBE_PROJECT_SKILL_TIMING").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    )
+}
+
 /// Execute project team skill and parse members from output
 pub async fn execute_project_team_skill(
     app: &AppHandle,
@@ -1173,13 +1343,13 @@ pub async fn execute_project_team_skill(
     workspace_path: String,
     existing_teamlead: Option<SelectedTeamlead>,
     existing_pm: Option<SelectedTeamlead>,
-    bmad_enabled: bool,
-    gsd_enabled: bool,
+    gsdt_enabled: bool,
 ) -> Result<Vec<TeamMember>, String> {
     use std::path::Path;
     use std::fs;
 
     log::info!("Executing project team skill for: {}", project_name);
+    let timing_start = Instant::now();
 
     // Emit progress: preparing
     let _ = app.emit("project-progress", serde_json::json!({
@@ -1212,7 +1382,7 @@ pub async fn execute_project_team_skill(
 
     // 2a. Write pm-role-prompt.md for PM prompt (skill 中 PM 的 prompt 与此文件一致)
     let pm_prompt_path = skill_dir.join("pm-role-prompt.md");
-    fs::write(&pm_prompt_path, include_str!("templates/role-prompts/pm.md"))
+    fs::write(&pm_prompt_path, pm_role_prompt(gsdt_enabled))
         .map_err(|e| format!("Failed to write pm-role-prompt.md: {}", e))?;
     log::info!("pm-role-prompt.md created at: {:?}", pm_prompt_path);
 
@@ -1266,8 +1436,8 @@ pub async fn execute_project_team_skill(
 
     log::info!("task-execution skill installed at: {:?}", task_exec_skill_dir);
 
-    // 2d. When gsd_enabled: PM/Team Lead 直接调用 /gsd:next 而不是依赖 skill
-    // /gsd:next 会自动检测项目状态并执行下一步（new-project/discuss/plan/execute 等）
+    // 2d. When gsdt_enabled: PM/Team Lead 直接调用 /gsdt:next 而不是依赖 skill
+    // /gsdt:next 会自动检测项目状态并执行下一步（new-project/discuss/plan/execute 等）
 
     // 2e. Install message-humanizer skill into .claude/skills/message-humanizer/
     let msg_humanizer_skill_dir = Path::new(&workspace_path)
@@ -1285,6 +1455,15 @@ pub async fn execute_project_team_skill(
 
     log::info!("message-humanizer skill installed at: {:?}", msg_humanizer_skill_dir);
 
+    if project_skill_timing_enabled() {
+        log::info!(
+            "[project-skill-timing] project_id={} skill_files_ms={}",
+            project_id,
+            timing_start.elapsed().as_millis()
+        );
+    }
+    let t_after_skill_files = Instant::now();
+
     // Emit progress: finding claude
     let _ = app.emit("project-progress", serde_json::json!({
         "project_id": project_id,
@@ -1295,25 +1474,33 @@ pub async fn execute_project_team_skill(
     // 3. Find Claude binary and invoke the skill
     let claude_path = crate::claude_binary::find_claude_binary(app)?;
 
+    if project_skill_timing_enabled() {
+        log::info!(
+            "[project-skill-timing] project_id={} find_claude_ms={}",
+            project_id,
+            t_after_skill_files.elapsed().as_millis()
+        );
+    }
+    let t_before_claude_subprocess = Instant::now();
+
     // Build the skill invocation command
     let skill_invocation = format!(
         "/create-project-team \"{}\" \"{}\" {}",
         project_name, project_description, workspace_path
     );
 
-    // Execute Claude Code with the skill invocation
-    let mut cmd = std::process::Command::new(&claude_path);
+    // Step 2: Execute the skill via claude CLI (directory + skills already created above)
+    let mut cmd = tokio::process::Command::new(&claude_path);
     cmd.arg("--print")
-        .arg("--init")
         .arg("--dangerously-skip-permissions")
         .arg(&skill_invocation)
         .current_dir(&workspace_path)
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
     log::info!("Executing Claude Code...");
-    log::debug!("Claude command: claude --print --init --dangerously-skip-permissions {}", skill_invocation);
+    log::debug!("Claude command: claude --print --dangerously-skip-permissions {}", skill_invocation);
     log::info!("Working directory: {}", workspace_path);
 
     // Emit initial progress: executing_claude (40%)
@@ -1326,7 +1513,6 @@ pub async fn execute_project_team_skill(
     }));
 
     // Spawn background task to send random progress updates while Claude is executing
-    // Use tokio::task::spawn_blocking for better compatibility with async context
     let app_for_random_progress = app.clone();
     let project_id_for_random = project_id.clone();
     let handle = tokio::task::spawn_blocking(move || {
@@ -1361,24 +1547,67 @@ pub async fn execute_project_team_skill(
         log::info!("[Random Progress] Completed all {} progress updates", num_updates);
     });
 
-    let output = cmd.output()
-        .map_err(|e| format!("Failed to execute Claude Code: {}", e))?;
+    let output_res = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        cmd.output()
+    )
+    .await;
+
+    let claude_subprocess_ms = t_before_claude_subprocess.elapsed().as_millis();
+    let timed_out = output_res.is_err();
+    if project_skill_timing_enabled() {
+        log::info!(
+            "[project-skill-timing] project_id={} claude_subprocess_ms={} timed_out={}",
+            project_id,
+            claude_subprocess_ms,
+            timed_out
+        );
+    }
+
+    let output = output_res
+        .map_err(|_| {
+            "Claude Code 执行超时（120 秒）。请检查网络与 Claude CLI 是否可用，或稍后重试。".to_string()
+        })?
+        .map_err(|e| format!("无法启动 Claude Code：{}", e))?;
 
     // Wait for random progress task to finish
     let _ = handle.await;
 
-    log::info!("Claude Code process finished, exit code: {:?}", output.status.code());
+    let stderr_text = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::error!("Claude Code execution failed with non-zero exit code");
-        log::error!("stderr: {}", stderr);
-        return Err(format!("Skill execution failed: {}", stderr));
+        log::error!(
+            "[project-team] Claude Code 非零退出: project_id={} exit={:?} stderr_len={} stderr_preview={}",
+            project_id,
+            output.status.code(),
+            stderr_text.len(),
+            truncate_for_user_message(&stderr_text, 700)
+        );
+        log::warn!(
+            "[project-team] 非零退出后仍尝试从 stdout 解析团队 JSON: project_id={} stdout_len={} stdout_preview={}",
+            project_id,
+            stdout.len(),
+            truncate_for_user_message(&stdout, 900)
+        );
+    } else if !stderr_text.trim().is_empty() {
+        log::debug!(
+            "[project-team] Claude Code stderr ({} chars, exit 0): {}",
+            stderr_text.len(),
+            truncate_for_user_message(&stderr_text, 400)
+        );
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    log::info!("Claude Code output length: {} chars", stdout.len());
-    log::debug!("Claude Code output preview: {}", &stdout[..stdout.len().min(500)]);
+    let t_post_claude_start = Instant::now();
+    log::info!(
+        "[project-team] Claude stdout length: {} chars (project_id={})",
+        stdout.len(),
+        project_id
+    );
+    log::info!(
+        "[project-team] Claude stdout:\n{}",
+        stdout
+    );
 
     // Emit progress: parsing json
     let _ = app.emit("project-progress", serde_json::json!({
@@ -1387,13 +1616,43 @@ pub async fn execute_project_team_skill(
         "message": "正在解析 JSON..."
     }));
 
-    // 4. Parse the config.json from output
+    // 4. Parse the config.json from output（或 ~/.claude/teams 磁盘回退）。解析失败则返回 Err，由上层通知前端并中止。
     log::info!("Parsing JSON from Claude output...");
-    let mut members = parse_team_members_from_output(&stdout)?;
-    log::info!("Successfully parsed {} team members", members.len());
+    let (mut members, config_path_from_skill) = parse_team_skill_output(
+        &stdout,
+        Some(&project_name),
+        Some(project_id.as_str()),
+    )
+        .map_err(|parse_err| {
+            log::error!(
+                "[project-team] parse_team_skill_output failed: project_id={} claude_ok={} err={}",
+                project_id,
+                output.status.success(),
+                parse_err
+            );
+            if !output.status.success() {
+                let detail = stderr_text.trim();
+                if detail.is_empty() {
+                    format!("创建团队失败：Claude 未成功执行。{}", parse_err)
+                } else {
+                    format!(
+                        "创建团队失败：Claude 未成功执行。{}（详情：{}）",
+                        parse_err,
+                        truncate_for_user_message(detail, 400)
+                    )
+                }
+            } else {
+                format!("创建团队失败：{}", parse_err)
+            }
+        })?;
+
+    log::info!(
+        "Parsed {} team member(s) from skill output (before ensure_teamlead_and_pm)",
+        members.len()
+    );
 
     // 4b. Ensure both teamlead and pm exist (skill 可能只返回其一，此处补全)
-    ensure_teamlead_and_pm(&mut members, &project_name);
+    ensure_teamlead_and_pm(&mut members, &project_name, gsdt_enabled);
     log::info!("After ensure_teamlead_and_pm: {} members", members.len());
 
     // 5. If existing_teamlead is provided, replace lead agent's name, nickname, gender
@@ -1413,20 +1672,8 @@ pub async fn execute_project_team_skill(
         }
 
         // 6. Update config.json file with replaced teamlead info
-        // Extract configPath from stdout
-        let config_path = find_json_in_output(&stdout)
-            .and_then(|json_str| {
-                serde_json::from_str::<serde_json::Value>(json_str)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("configPath")
-                            .and_then(|p| p.as_str())
-                            .map(|s| s.to_string())
-                    })
-            });
-
-        if let Some(config_path_str) = config_path {
-            let config_path = std::path::Path::new(&config_path_str);
+        if let Some(config_path_str) = config_path_from_skill.as_ref() {
+            let config_path = std::path::Path::new(config_path_str);
 
             if config_path.exists() {
                 log::info!("Updating config.json at: {:?}", config_path);
@@ -1496,14 +1743,8 @@ pub async fn execute_project_team_skill(
         }
 
         // Update config.json with replaced PM info
-        let config_path = find_json_in_output(&stdout)
-            .and_then(|json_str| {
-                serde_json::from_str::<serde_json::Value>(json_str)
-                    .ok()
-                    .and_then(|v| v.get("configPath").and_then(|p| p.as_str()).map(|s| s.to_string()))
-            });
-        if let Some(config_path_str) = config_path {
-            let config_path = std::path::Path::new(&config_path_str);
+        if let Some(config_path_str) = config_path_from_skill.as_ref() {
+            let config_path = std::path::Path::new(config_path_str);
             if config_path.exists() {
                 if let Ok(config_content) = fs::read_to_string(&config_path) {
                     if let Ok(mut config_json) = serde_json::from_str::<serde_json::Value>(&config_content) {
@@ -1551,138 +1792,170 @@ pub async fn execute_project_team_skill(
         log::info!("Filtered out pm member: {} -> {} members", original_count, members.len());
     }
 
-    // 8. When bmad_enabled: auto-install or upgrade BMad Method in workspace (non-interactive); failure does not fail project creation
-    if bmad_enabled {
-        let bmad_exists = std::path::Path::new(&workspace_path)
-            .join("_bmad")
-            .exists()
-            || std::path::Path::new(&workspace_path)
-                .join("_bmad-output")
-                .exists();
-        let (step_message, bmad_args): (String, Vec<&str>) = if bmad_exists {
-            log::info!("BMad already present in {}, running quick-update", workspace_path);
-            (
-                "正在检查/升级 BMad Method...".to_string(),
-                vec![
-                    "bmad-method@6.0.4",
-                    "install",
-                    "--directory",
-                    ".",
-                    "--action",
-                    "quick-update",
-                    "--communication-language",
-                    "Chinese",
-                    "--yes",
-                ],
-            )
-        } else {
-            (
-                "正在安装 BMad Method...".to_string(),
-                vec![
-                    "bmad-method@6.0.4",
-                    "install",
-                    "--directory",
-                    ".",
-                    "--modules",
-                    "bmm,bmb,cis,gds,tea",
-                    "--tools",
-                    "claude-code,cursor",
-                    "--communication-language",
-                    "Chinese",
-                    "--yes",
-                ],
-            )
-        };
+    if project_skill_timing_enabled() {
+        log::info!(
+            "[project-skill-timing] project_id={} parse_and_postprocess_ms={}",
+            project_id,
+            t_post_claude_start.elapsed().as_millis()
+        );
+    }
+
+    // 8. When `gsdt_enabled`: auto-install GSDT only into `workspace_path` (same as DB `working_dir` / user-selected folder).
+    //    When false: do not run install scripts, npx gsdt, or any other GSDT CLI — same flag gates middleware / gsdt-auto-start elsewhere.
+    if gsdt_enabled {
+        let t_gsdt_install = Instant::now();
+        let cwd_resolved = std::path::Path::new(&workspace_path)
+            .canonicalize()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| workspace_path.clone());
+        log::info!(
+            "GSDT install: target cwd = {} (user work_dir; Command::current_dir for install)",
+            cwd_resolved
+        );
         let _ = app.emit("project-progress", serde_json::json!({
             "project_id": project_id,
-            "step": "installing_bmad",
-            "message": step_message
+            "step": "installing_gsd",
+            "message": "正在安装 GSDT (Get Shit Done Team)..."
         }));
-        let bmad_result = std::process::Command::new("npx")
-            .args(&bmad_args)
-            .current_dir(&workspace_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output();
-        match bmad_result {
+        let gsd_result = install_gsdt_in_workspace(app, &workspace_path);
+        match gsd_result {
             Ok(ref out) if out.status.success() => {
-                log::info!(
-                    "BMad Method {} successfully in {}",
-                    if bmad_exists { "upgraded" } else { "installed" },
-                    workspace_path
-                );
+                log::info!("GSDT installed successfully in {}", cwd_resolved);
             }
             Ok(ref out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                log::warn!("BMad Method {} failed (project creation succeeded): {}", if bmad_exists { "upgrade" } else { "install" }, stderr);
+                log::warn!("GSDT install failed (project creation succeeded): {}", stderr);
+                let _ = app.emit("project-progress", serde_json::json!({
+                    "project_id": project_id,
+                    "step": "installing_gsd",
+                    "message": "GSDT 安装失败，可稍后在项目根手动执行: npx gsdt@latest --claude --local（或 node third/cli-tools/get-shit-done-team/bin/install.js --claude --local）"
+                }));
             }
             Err(e) => {
-                log::warn!("BMad Method install/upgrade skipped (npx not available or error): {}", e);
+                log::warn!("GSDT install skipped (node/npx not available or error): {}", e);
+                let _ = app.emit("project-progress", serde_json::json!({
+                    "project_id": project_id,
+                    "step": "installing_gsd",
+                    "message": "GSDT 安装跳过（node/npx 不可用），可稍后手动执行: npx gsdt@latest --claude --local"
+                }));
             }
         }
+        if project_skill_timing_enabled() {
+            log::info!(
+                "[project-skill-timing] project_id={} gsdt_install_ms={}",
+                project_id,
+                t_gsdt_install.elapsed().as_millis()
+            );
+        }
     } else {
-        log::info!("BMAD not enabled for this project, skipping install");
+        log::info!("gsdt_enabled=false: skipping GSDT install and any GSDT CLI invocation for this project");
         let _ = app.emit("project-progress", serde_json::json!({
             "project_id": project_id,
-            "step": "installing_bmad",
-            "message": "未启用 BMAD，跳过"
+            "step": "installing_gsd",
+            "message": "未启用 GSDT，跳过安装"
         }));
     }
 
-    // 9. When gsd_enabled: auto-install GSD in workspace (non-interactive); failure does not fail project creation
-    if gsd_enabled {
-        let _ = app.emit("project-progress", serde_json::json!({
-            "project_id": project_id,
-            "step": "installing_gsd",
-            "message": "正在安装 GSD (Get Shit Done)..."
-        }));
-        let gsd_result = std::process::Command::new("npx")
-            .args([
-                "get-shit-done-cc@latest",
-                "--claude",
-                "--local",
-            ])
-            .current_dir(&workspace_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output();
-        match gsd_result {
-            Ok(ref out) if out.status.success() => {
-                log::info!("GSD installed successfully in {}", workspace_path);
-            }
-            Ok(ref out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                log::warn!("GSD install failed (project creation succeeded): {}", stderr);
-                let _ = app.emit("project-progress", serde_json::json!({
-                    "project_id": project_id,
-                    "step": "installing_gsd",
-                    "message": "GSD 安装失败，可稍后在项目根手动执行: npx get-shit-done-cc --claude --local"
-                }));
-            }
-            Err(e) => {
-                log::warn!("GSD install skipped (npx not available or error): {}", e);
-                let _ = app.emit("project-progress", serde_json::json!({
-                    "project_id": project_id,
-                    "step": "installing_gsd",
-                    "message": "GSD 安装跳过（npx 不可用），可稍后手动执行: npx get-shit-done-cc --claude --local"
-                }));
-            }
-        }
-    } else {
-        log::info!("GSD not enabled for this project, skipping install");
-        let _ = app.emit("project-progress", serde_json::json!({
-            "project_id": project_id,
-            "step": "installing_gsd",
-            "message": "未启用 GSD，跳过"
-        }));
+    if project_skill_timing_enabled() {
+        log::info!(
+            "[project-skill-timing] project_id={} total_ms={}",
+            project_id,
+            timing_start.elapsed().as_millis()
+        );
     }
 
     Ok(members)
 }
 
+/// Ordered local `install.js` paths to try before `npx`.
+/// - Tauri `Resource` bundle (`tauri.conf.json` → `gsdt/bin/install.js`)
+/// - `VIBE_GSDT_INSTALL_JS` override
+/// - **Debug builds**: repo `third/cli-tools/get-shit-done-team/bin/install.js` (dev 时 Resource 常未就绪，避免误走 npm)
+fn gsdt_install_js_candidates(app: &AppHandle) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_if_file = |p: PathBuf| {
+        let p = p.canonicalize().unwrap_or(p);
+        if p.is_file() && !candidates.iter().any(|e| e == &p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Ok(p) = app.path().resolve("gsdt/bin/install.js", BaseDirectory::Resource) {
+        push_if_file(p);
+    }
+
+    if let Ok(v) = std::env::var("VIBE_GSDT_INSTALL_JS") {
+        push_if_file(PathBuf::from(v.trim()));
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("third/cli-tools/get-shit-done-team/bin/install.js");
+        push_if_file(dev);
+    }
+
+    candidates
+}
+
+/// Install GSDT into `workspace_path` (writes under `./.claude/` when `--local`).
+/// 1) Prefer local `install.js` (bundled resources → env → debug repo tree)
+/// 2) Last resort: `npx gsdt@latest --claude --local`（npm 无包或离线时会失败）
+fn install_gsdt_in_workspace(
+    app: &AppHandle,
+    workspace_path: &str,
+) -> std::io::Result<std::process::Output> {
+    use std::process::{Command, Stdio};
+
+    let candidates = gsdt_install_js_candidates(app);
+    if candidates.is_empty() {
+        log::info!(
+            "GSDT install: no local install.js (Resource / VIBE_GSDT_INSTALL_JS{}); will try npx",
+            if cfg!(debug_assertions) {
+                " / dev repo"
+            } else {
+                ""
+            }
+        );
+    }
+
+    for bundled in candidates {
+        log::info!("GSDT install: trying local install.js at {:?}", bundled);
+        match Command::new("node")
+            .arg(&bundled)
+            .args(["--claude", "--local"])
+            .current_dir(workspace_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) if out.status.success() => return Ok(out),
+            Ok(out) => {
+                log::warn!(
+                    "local GSDT install.js failed (exit {:?}): {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            Err(e) => {
+                log::warn!("failed to run local install.js with node: {}", e);
+            }
+        }
+    }
+
+    log::info!("GSDT install: falling back to npx gsdt@latest");
+    Command::new("npx")
+        .args(["gsdt@latest", "--claude", "--local"])
+        .current_dir(workspace_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+}
+
 /// Ensure members list contains both a teamlead and a pm; add default member if missing.
 /// 补全时使用随机英文名+性别，与 skill 行为一致；PM 与 Team Lead 不同名。
-fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str) {
+fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str, gsdt_enabled: bool) {
     let has_teamlead = members.iter().any(|m| m.role_type == "teamlead");
     let has_pm = members.iter().any(|m| m.role_type == "pm");
 
@@ -1698,7 +1971,7 @@ fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str) {
                 gender: Some(name.gender.clone()),
                 agent_type: "general-purpose".to_string(),
                 model: Some("sonnet".to_string()),
-                prompt: Some(include_str!("templates/role-prompts/teamlead.md").to_string()),
+                prompt: Some(teamlead_role_prompt(gsdt_enabled)),
                 color: Some(get_random_color()),
                 cwd: None,
                 role_type: "teamlead".to_string(),
@@ -1721,7 +1994,7 @@ fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str) {
             gender: Some(name.gender.clone()),
             agent_type: "general-purpose".to_string(),
             model: Some("sonnet".to_string()),
-            prompt: Some(include_str!("templates/role-prompts/pm.md").to_string()),
+            prompt: Some(pm_role_prompt(gsdt_enabled)),
             color: Some(get_random_color()),
             cwd: None,
             role_type: "pm".to_string(),
@@ -1729,75 +2002,217 @@ fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str) {
     }
 }
 
-/// Parse team members from skill output
-fn parse_team_members_from_output(output: &str) -> Result<Vec<TeamMember>, String> {
-    log::debug!("Searching for JSON in output...");
+/// Parse team config JSON from Claude stdout and optional disk fallback (`~/.claude/teams`).
+fn parse_team_skill_output(
+    output: &str,
+    project_name: Option<&str>,
+    project_id_for_log: Option<&str>,
+) -> Result<(Vec<TeamMember>, Option<String>), String> {
+    let pid = project_id_for_log.unwrap_or("-");
+    log::debug!(
+        "[project-team] Searching for JSON in skill output (project_id={} stdout_len={})",
+        pid,
+        output.len()
+    );
 
-    // Try to find JSON in the output
-    let json_str = find_json_in_output(output)
-        .ok_or("Could not find JSON in skill output")?;
+    let from_stdout = try_extract_valid_team_json(output);
+    let from_disk = project_name.and_then(|pn| {
+        let disk = try_read_team_config_json_for_project(pn);
+        if disk.is_none() {
+            log::debug!(
+                "[project-team] No ~/.claude/teams/**/config.json matched project name {:?} (project_id={})",
+                pn,
+                pid
+            );
+        }
+        disk
+    });
 
-    log::debug!("Found JSON, length: {} chars", json_str.len());
+    let json_str = match (from_stdout, from_disk) {
+        (Some(s), _) => {
+            log::info!(
+                "[project-team] Using team JSON from Claude stdout (project_id={} json_len={})",
+                pid,
+                s.len()
+            );
+            s
+        }
+        (None, Some(s)) => {
+            log::info!(
+                "[project-team] No usable team JSON in stdout; using ~/.claude/teams/**/config.json (project_id={} name_match={:?} json_len={})",
+                pid,
+                project_name,
+                s.len()
+            );
+            s
+        }
+        (None, None) => {
+            log::error!(
+                "[project-team] No JSON in stdout and no disk fallback (project_id={} project_name_for_disk={:?} stdout_len={})",
+                pid,
+                project_name,
+                output.len()
+            );
+            return Err("Could not find JSON in skill output".to_string());
+        }
+    };
 
-    // Parse the JSON
-    let parsed: serde_json::Value = serde_json::from_str(json_str)
-        .map_err(|e| format!("Failed to parse JSON: {}", e))?;
+    log::debug!(
+        "[project-team] Extracted JSON blob length: {} chars (project_id={})",
+        json_str.len(),
+        pid
+    );
 
-    log::debug!("JSON parsed successfully");
+    let parsed: serde_json::Value = parse_team_json_value_flex(&json_str).map_err(|e| {
+        log::error!(
+            "[project-team] JSON parse failed (strict + string repair): project_id={} err={} json_preview={}",
+            pid,
+            e,
+            truncate_for_user_message(&json_str, 500)
+        );
+        format!("Failed to parse JSON: {}", e)
+    })?;
 
-    // Get leadAgentId to determine role_type
-    let lead_agent_id = parsed.get("leadAgentId")
+    log::debug!(
+        "[project-team] JSON root parsed OK (project_id={} top_level_keys={:?})",
+        pid,
+        parsed
+            .as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_else(|| vec!["<non-object>".to_string()])
+    );
+
+    let config_path = parsed
+        .get("configPath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let members = team_members_from_parsed_json(&parsed, pid)?;
+    Ok((members, config_path))
+}
+
+/// Parse team members from skill output (tests: pass `project_name: None` to skip disk fallback).
+fn parse_team_members_from_output(
+    output: &str,
+    project_name: Option<&str>,
+) -> Result<Vec<TeamMember>, String> {
+    parse_team_skill_output(output, project_name, None).map(|(m, _)| m)
+}
+
+/// Build [`TeamMember`] list from skill/config JSON (`leadAgentId` + `members` array).
+fn team_members_from_parsed_json(
+    parsed: &serde_json::Value,
+    project_id_for_log: &str,
+) -> Result<Vec<TeamMember>, String> {
+    let top_keys: Vec<String> = parsed
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_else(|| vec!["<root not an object>".to_string()]);
+
+    let lead_agent_id = parsed
+        .get("leadAgentId")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    log::debug!("Lead agent ID: {}", lead_agent_id);
+    log::debug!(
+        "[project-team] leadAgentId={:?} (project_id={} top_level_keys={:?})",
+        if lead_agent_id.is_empty() {
+            None::<&str>
+        } else {
+            Some(lead_agent_id.as_str())
+        },
+        project_id_for_log,
+        top_keys
+    );
 
-    let members_array = parsed.get("members")
-        .and_then(|m| m.as_array())
-        .ok_or("No members array in JSON")?;
+    let members_array = match parsed.get("members") {
+        Some(v) if v.is_array() => v.as_array().expect("is_array checked"),
+        Some(v) => {
+            log::error!(
+                "[project-team] JSON has 'members' but it is not an array (project_id={} type_hint={} preview={})",
+                project_id_for_log,
+                match v {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "bool",
+                    serde_json::Value::Number(_) => "number",
+                    serde_json::Value::String(_) => "string",
+                    serde_json::Value::Array(_) => "array",
+                    serde_json::Value::Object(_) => "object",
+                },
+                truncate_for_user_message(&v.to_string(), 400)
+            );
+            return Err("No members array in JSON".to_string());
+        }
+        None => {
+            log::error!(
+                "[project-team] JSON missing 'members' key (project_id={} top_level_keys={:?} leadAgentId_present={})",
+                project_id_for_log,
+                top_keys,
+                parsed.get("leadAgentId").is_some()
+            );
+            return Err("No members array in JSON".to_string());
+        }
+    };
 
-    log::debug!("Found {} members in JSON", members_array.len());
+    log::debug!(
+        "[project-team] Found {} entries in members[] (project_id={})",
+        members_array.len(),
+        project_id_for_log
+    );
 
     let mut members = Vec::new();
     for m in members_array {
-        let agent_id = m.get("agentId")
+        let agent_id = m
+            .get("agentId")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
 
-        // Prefer role_type from JSON when present; else infer: teamlead if agentId == leadAgentId, else teammate
-        let role_type = m.get("role_type")
+        // Prefer role_type / roleType from JSON when present; else infer: teamlead if agentId == leadAgentId, else teammate
+        let role_type = m
+            .get("role_type")
+            .or_else(|| m.get("roleType"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if agent_id == lead_agent_id { "teamlead" } else { "teammate" });
-        let agent_id = m.get("agentId")
+            .unwrap_or_else(|| {
+                if agent_id == lead_agent_id {
+                    "teamlead"
+                } else {
+                    "teammate"
+                }
+            });
+        let name = m
+            .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let name = m.get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let nickname = m.get("nickname")
+        let nickname = m
+            .get("nickname")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let gender = m.get("gender")
+        let gender = m
+            .get("gender")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let agent_type = m.get("agentType")
+        let agent_type = m
+            .get("agentType")
             .and_then(|v| v.as_str())
             .unwrap_or("general-purpose")
             .to_string();
-        let model = m.get("model")
+        let model = m
+            .get("model")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let prompt = m.get("prompt")
+        let prompt = m
+            .get("prompt")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let color = m.get("color")
+        let color = m
+            .get("color")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let cwd = m.get("cwd")
+        let cwd = m
+            .get("cwd")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
@@ -1818,16 +2233,242 @@ fn parse_team_members_from_output(output: &str) -> Result<Vec<TeamMember>, Strin
     Ok(members)
 }
 
-/// Find JSON object in output string
-fn find_json_in_output(output: &str) -> Option<&str> {
-    // Find the first { and last }
-    let start = output.find('{')?;
-    let end = output.rfind('}')?;
-    if end > start {
-        Some(&output[start..=end])
-    } else {
-        None
+/// Read `~/.claude/teams/*/config.json` where top-level `name` matches `project_name` (newest mtime wins).
+fn try_read_team_config_json_for_project(project_name: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let teams_dir = home.join(".claude").join("teams");
+    let rd = std::fs::read_dir(&teams_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path().join("config.json");
+        if !path.is_file() {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&content).ok()?;
+        if v.get("name").and_then(|n| n.as_str()) != Some(project_name) {
+            continue;
+        }
+        let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+        candidates.push((mtime, content));
     }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|(t, _)| *t);
+    candidates.pop().map(|(_, c)| c)
+}
+
+/// Escape raw U+0000–U+001F inside JSON double-quoted strings. LLMs often emit literal newlines in `prompt` fields, which is invalid JSON.
+fn repair_json_unescaped_controls_in_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut escape = false;
+    for ch in input.chars() {
+        if escape {
+            out.push(ch);
+            escape = false;
+            continue;
+        }
+        if in_string {
+            match ch {
+                '\\' => {
+                    out.push('\\');
+                    escape = true;
+                }
+                '"' => {
+                    out.push('"');
+                    in_string = false;
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    use std::fmt::Write;
+                    let _ = write!(&mut out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Return a string that parses as JSON, applying [`repair_json_unescaped_controls_in_strings`] when needed.
+fn normalize_team_json_string(s: &str) -> Option<String> {
+    if serde_json::from_str::<serde_json::Value>(s).is_ok() {
+        return Some(s.to_string());
+    }
+    let repaired = repair_json_unescaped_controls_in_strings(s);
+    serde_json::from_str::<serde_json::Value>(&repaired)
+        .ok()
+        .map(|_| repaired)
+}
+
+/// Parse JSON; if strict parse fails, try repairing unescaped controls inside strings (common LLM mistake).
+fn parse_team_json_value_flex(json_str: &str) -> Result<serde_json::Value, serde_json::Error> {
+    match serde_json::from_str(json_str) {
+        Ok(v) => Ok(v),
+        Err(e1) => {
+            let repaired = repair_json_unescaped_controls_in_strings(json_str);
+            match serde_json::from_str(&repaired) {
+                Ok(v) => Ok(v),
+                Err(e2) => {
+                    log::debug!(
+                        "[project-team] JSON parse failed (strict then repair): strict={} repair={}",
+                        e1,
+                        e2
+                    );
+                    Err(e2)
+                }
+            }
+        }
+    }
+}
+
+/// Extract balanced `{`…`}` from `start` (must point at `{`), respecting `"` strings and backslash escapes.
+fn extract_balanced_json_object_from(output: &str, start: usize) -> Option<&str> {
+    let bytes = output.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'{' {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for i in start..bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&output[start..=i]);
+            }
+        }
+    }
+    None
+}
+
+/// First JSON object in stdout (markdown ```json fences preferred). `members` is validated later.
+fn try_extract_valid_team_json(output: &str) -> Option<String> {
+    if let Some(s) = extract_team_json_from_markdown_fences(output) {
+        log::debug!(
+            "[project-team] Extracted JSON from markdown code fence ({} chars)",
+            s.len()
+        );
+        return Some(s);
+    }
+    let mut search = output;
+    while let Some(rel) = search.find('{') {
+        let abs_start = output.len() - search.len() + rel;
+        if let Some(slice) = extract_balanced_json_object_from(output, abs_start) {
+            if let Some(norm) = normalize_team_json_string(slice) {
+                // Validate this JSON has a "members" array before accepting it.
+                // This prevents returning a partial member object when the outer
+                // object has not yet been fully consumed.
+                if has_members_array(norm.as_str()) {
+                    log::debug!(
+                        "[project-team] Extracted JSON from balanced `{{`..`}}` at offset {} ({} chars; stdout total {} chars) - validated with members array",
+                        abs_start,
+                        slice.len(),
+                        output.len()
+                    );
+                    return Some(norm);
+                }
+                log::debug!(
+                    "[project-team] Balanced JSON at offset {} has no members array (slice_len={}), skipping ahead",
+                    abs_start,
+                    slice.len()
+                );
+                // Skip past this slice entirely so we don't re-process the same chars
+                let slice_end = abs_start + slice.len();
+                if slice_end >= output.len() {
+                    break;
+                }
+                search = &output[slice_end..];
+                continue;
+            }
+            log::debug!(
+                "[project-team] Balanced JSON object at offset {} still did not parse (slice_len={})",
+                abs_start,
+                slice.len()
+            );
+        }
+        search = &search[rel + 1..];
+        if search.is_empty() {
+            break;
+        }
+    }
+    log::debug!(
+        "[project-team] No parseable JSON object with members array in stdout (len={})",
+        output.len()
+    );
+    None
+}
+
+/// Returns true if the given JSON string contains a "members" array.
+fn has_members_array(json_str: &str) -> bool {
+    // Quick check: look for '"members"' followed by '[' before any closing ']' that
+    // would indicate an empty or closed array. This avoids full parsing for performance.
+    if let Some(mi) = json_str.find("\"members\"") {
+        // Find the ':' after "members"
+        if let Some(colon) = json_str[mi..].find(':') {
+            // Look ahead for '[' within the next 10 chars (handles whitespace)
+            let start = mi + colon + 1;
+            let end = (start + 10).min(json_str.len());
+            let candidate = &json_str[start..end];
+            if candidate.trim().starts_with('[') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_team_json_from_markdown_fences(output: &str) -> Option<String> {
+    let mut search = output;
+    while let Some(idx) = search.find("```") {
+        let after_ticks = &search[idx + 3..];
+        let nl = after_ticks.find('\n')?;
+        let lang_line = after_ticks[..nl].trim();
+        let after_nl = &after_ticks[nl + 1..];
+        let close_rel = after_nl.find("```")?;
+        let body = after_nl[..close_rel].trim();
+        let rest = &after_nl[close_rel + 3..];
+        if (lang_line.eq_ignore_ascii_case("json") || lang_line.is_empty()) && body.starts_with('{') {
+            if let Some(norm) = normalize_team_json_string(body) {
+                return Some(norm);
+            }
+        }
+        search = rest;
+    }
+    None
+}
+
+/// Legacy helper: first `{` through matching `}` (balanced); used by tests and simple cases.
+fn find_json_brace_slice(output: &str) -> Option<&str> {
+    let start = output.find('{')?;
+    extract_balanced_json_object_from(output, start)
+}
+
+/// Find JSON object in output string (first `{` through last `}`); used by tests and simple cases.
+fn find_json_in_output(output: &str) -> Option<&str> {
+    find_json_brace_slice(output)
 }
 
 // ============================================================
@@ -1863,8 +2504,7 @@ struct PresetProjectConfig {
     name: String,
     description: String,
     icon: String,
-    gsd_enabled: bool,
-    bmad_enabled: bool,
+    gsdt_enabled: bool,
     #[serde(default)]
     variants: Vec<PresetVariant>,
     members: Vec<PresetMember>,
@@ -1985,15 +2625,14 @@ pub async fn storage_create_preset_project(
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let display_name = if project_name.trim().is_empty() { &config.name } else { &project_name };
         conn.execute(
-            "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, bmad_enabled, gsd_enabled, preset_id, created_at, updated_at)
-             VALUES (?1, ?2, NULL, ?3, ?4, NULL, 0, ?5, ?6, ?7, datetime('now'), datetime('now'))",
+            "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, gsdt_enabled, preset_id, created_at, updated_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, NULL, 0, ?5, ?6, datetime('now'), datetime('now'))",
             params![
                 project_id,
                 display_name,
                 config.description,
                 work_dir,
-                if config.bmad_enabled { 1i32 } else { 0 },
-                if config.gsd_enabled { 1i32 } else { 0 },
+                if config.gsdt_enabled { 1i32 } else { 0 },
                 config.id,
             ],
         ).map_err(|e| format!("创建项目失败: {}", e))?;
@@ -2183,10 +2822,18 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_team_members_from_output_markdown_fence() {
+        let json = sample_skill_output_json();
+        let output = format!("团队创建成功。\n```json\n{}\n```\n", json);
+        let members = parse_team_members_from_output(&output, None).expect("parse should succeed");
+        assert_eq!(members.len(), 2);
+    }
+
+    #[test]
     fn test_parse_team_members_from_output() {
         let json = sample_skill_output_json();
         let output = format!("log line\n{}\nend", json);
-        let members = parse_team_members_from_output(&output).expect("parse should succeed");
+        let members = parse_team_members_from_output(&output, None).expect("parse should succeed");
         assert_eq!(members.len(), 2);
 
         let lead = &members[0];
@@ -2212,7 +2859,7 @@ mod tests {
                 { "agentId": "other", "name": "Other" }
             ]
         }"#;
-        let members = parse_team_members_from_output(json).expect("parse should succeed");
+        let members = parse_team_members_from_output(json, None).expect("parse should succeed");
         assert_eq!(members.len(), 2);
         assert_eq!(members[0].role_type, "teamlead");
         assert_eq!(members[1].role_type, "teammate");
@@ -2221,14 +2868,53 @@ mod tests {
     #[test]
     fn test_parse_team_members_from_output_no_members_array() {
         let json = r#"{"leadAgentId": "x"}"#;
-        let err = parse_team_members_from_output(json).unwrap_err();
+        let err = parse_team_members_from_output(json, None).unwrap_err();
         assert!(err.contains("members") || err.contains("No members"));
     }
 
     #[test]
     fn test_parse_team_members_from_output_invalid_json() {
         let output = "not json at all { broken";
-        assert!(parse_team_members_from_output(output).is_err());
+        assert!(parse_team_members_from_output(output, None).is_err());
+    }
+
+    /// LLM 常在 prompt 字符串里输出未转义的换行，严格 JSON 会失败；应通过 repair 解析。
+    #[test]
+    fn test_parse_team_members_from_output_unescaped_newline_in_prompt_string() {
+        let json = r#"{
+            "leadAgentId": "a@p",
+            "members": [
+                {
+                    "agentId": "a@p",
+                    "name": "A",
+                    "prompt": "line1
+line2",
+                    "role_type": "teamlead"
+                }
+            ]
+        }"#;
+        let members = parse_team_members_from_output(json, None).expect("repair should fix newline in string");
+        assert_eq!(members.len(), 1);
+        assert!(members[0].prompt.as_deref().unwrap().contains("line1"));
+    }
+
+    /// 首个 `{` 不是 JSON 起点时，应跳过并找到后面的对象。
+    #[test]
+    fn test_parse_team_members_skips_stray_brace_before_real_json() {
+        let json = r#"not json { x
+{"leadAgentId":"only@p","members":[{"agentId":"only@p","name":"L","role_type":"teamlead"}]}"#;
+        let members = parse_team_members_from_output(json, None).expect("parse");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, "L");
+    }
+
+    /// JSON 之后若还有 `}`，不能用 first-last 切片；平衡括号应只取第一个对象。
+    #[test]
+    fn test_parse_team_members_balanced_stops_at_first_object() {
+        let json = r#"{"leadAgentId":"x@p","members":[{"agentId":"x@p","name":"X","role_type":"teamlead"}]}
+}"#;
+        let members = parse_team_members_from_output(json, None).expect("parse");
+        assert_eq!(members.len(), 1);
     }
 
     #[test]
@@ -2245,7 +2931,7 @@ mod tests {
             cwd: None,
             role_type: "teamlead".to_string(),
         }];
-        ensure_teamlead_and_pm(&mut members, "proj");
+        ensure_teamlead_and_pm(&mut members, "proj", true);
         assert_eq!(members.len(), 2);
         assert!(members.iter().any(|m| m.role_type == "teamlead"));
         assert!(members.iter().any(|m| m.role_type == "pm"));
@@ -2270,7 +2956,7 @@ mod tests {
             cwd: None,
             role_type: "pm".to_string(),
         }];
-        ensure_teamlead_and_pm(&mut members, "proj");
+        ensure_teamlead_and_pm(&mut members, "proj", true);
         assert_eq!(members.len(), 2);
         assert!(members.iter().any(|m| m.role_type == "teamlead"));
         assert!(members.iter().any(|m| m.role_type == "pm"));
@@ -2308,7 +2994,7 @@ mod tests {
                 role_type: "pm".to_string(),
             },
         ];
-        ensure_teamlead_and_pm(&mut members, "proj");
+        ensure_teamlead_and_pm(&mut members, "proj", true);
         assert_eq!(members.len(), 2);
     }
 }

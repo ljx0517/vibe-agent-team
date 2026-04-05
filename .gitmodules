@@ -1,0 +1,3 @@
+[submodule "third/cli-tools/get-shit-done-team"]
+	path = third/cli-tools/get-shit-done-team
+	url = https://github.com/ljx0517/get-shit-done-team.git
