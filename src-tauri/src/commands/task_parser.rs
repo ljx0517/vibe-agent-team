@@ -56,6 +56,7 @@ fn mention_to_role_type(mention: &str) -> String {
     match mention {
         "BackendDev" => "backend".to_string(),
         "FrontendDev" => "frontend".to_string(),
+        "DesktopDev" => "desktop".to_string(),
         "QAAgent" => "qa".to_string(),
         "MobileDev" => "mobile".to_string(),
         "UIUXDev" => "uiux".to_string(),
@@ -297,6 +298,7 @@ mod tests {
     fn test_mention_to_role_type() {
         assert_eq!(mention_to_role_type("BackendDev"), "backend");
         assert_eq!(mention_to_role_type("FrontendDev"), "frontend");
+        assert_eq!(mention_to_role_type("DesktopDev"), "desktop");
         assert_eq!(mention_to_role_type("QAAgent"), "qa");
         assert_eq!(mention_to_role_type("MobileDev"), "mobile");
         assert_eq!(mention_to_role_type("UIUXDev"), "uiux");
@@ -329,6 +331,15 @@ mod tests {
         assert_eq!(task.title, "集成测试");
         assert_eq!(task.role_type, "qa");
         assert!(task.description.as_deref().unwrap().contains("任务 1、2 完成"));
+    }
+
+    #[test]
+    fn test_parse_task_line_desktop_role() {
+        let line = "4. [@DesktopDev] 实现 macOS 窗口与菜单栏交互 — 依赖：任务 1 完成";
+        let task = parse_task_line(line).unwrap();
+        assert_eq!(task.title, "实现 macOS 窗口与菜单栏交互");
+        assert_eq!(task.role_type, "desktop");
+        assert!(task.description.as_deref().unwrap().contains("任务 1 完成"));
     }
 
     #[test]

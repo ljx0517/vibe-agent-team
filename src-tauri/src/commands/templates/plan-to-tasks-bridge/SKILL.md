@@ -55,6 +55,7 @@ sub-project-profiles.yaml                — 子项目画像（如有）
 |-----------|---------|--------------|
 | `backend` | 后端 API、服务端逻辑、数据库 | `@BackendDev` |
 | `frontend` | Web 前端、管理后台 | `@FrontendDev` |
+| `desktop` | macOS / Windows / Linux 桌面客户端 | `@DesktopDev` |
 | `mobile` | iOS / Android 移动端 | `@MobileDev` |
 | `uiux` | UI/UX 设计相关 | `@UIUXDev` |
 | `qa` | 测试、集成验证 | `@QAAgent` |
@@ -87,13 +88,13 @@ sub-project-profiles.yaml                — 子项目画像（如有）
 
 ```
 Wave 1: 无依赖的基础设施任务（数据库 schema、后端 API）
-Wave 2: 依赖 Wave 1 的任务（前端页面、移动端页面）
+Wave 2: 依赖 Wave 1 的任务（前端页面、桌面端页面、移动端页面）
 Wave 3: 依赖 Wave 1+2 的集成任务（集成测试、E2E 测试）
 ```
 
 原则：
 - 后端 API 通常是 Wave 1（其他端依赖它）
-- 前端、移动端通常是 Wave 2（依赖后端接口）
+- 前端、桌面端、移动端通常是 Wave 2（依赖后端接口）
 - QA/集成测试通常是 Wave 3（依赖所有开发完成）
 - 纯独立任务（如文档、配置）可以是任意 Wave
 
@@ -107,8 +108,8 @@ Wave 3: 依赖 Wave 1+2 的集成任务（集成测试、E2E 测试）
 
 子任务：
 1. [@BackendDev] [任务标题] — 依赖：无
-2. [@FrontendDev] [任务标题] — 依赖：任务 1 完成
-3. [@MobileDev] [任务标题] — 依赖：任务 1 完成
+2. [@DesktopDev] [任务标题] — 依赖：任务 1 完成
+3. [@FrontendDev] [任务标题] — 依赖：任务 1 完成
 4. [@QAAgent] [任务标题] — 依赖：任务 1、2、3 完成
 ```
 

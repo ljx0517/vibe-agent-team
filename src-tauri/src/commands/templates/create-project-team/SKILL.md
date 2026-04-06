@@ -1,8 +1,9 @@
 ---
 name: create-project-team
-description: 为项目创建开发团队，生成 Team Lead 与 PM 预置角色，创建团队配置文件
-argument-hint: <project-name> <project-description> <workspace-path> [gender]
+description: 为项目创建开发团队，规范项目名与项目描述，生成 Team Lead 与 PM 预置角色，并创建团队配置文件
+argument-hint: <project-name> <project-description> <workspace-path>
 disable-model-invocation: false
+user-invocable: true
 ---
 
 # Create Project Team
@@ -25,96 +26,86 @@ disable-model-invocation: false
 
 ## 输入参数
 
-- `$0` = project-name（**支持中文，会自动转为合法英文目录名**）
-- `$1` = project-description（项目描述）
+- `$0` = project-name（**支持中文；原值作为项目展示名，另外会派生合法英文目录名 `team-name`**）
+- `$1` = project-description（项目描述；允许是原始长文本，后续会提炼为精简摘要）
 - `$2` = workspace-path（工作目录路径）
-- `$3` = gender（可选，指定性别：男/女，不指定则随机）
 
 ## 执行步骤
 
-### 1. 随机生成 Team Lead 人名
+### 1. 归一化项目名与项目描述
 
-使用内置列表
+在生成成员前，先得到两个中间变量：
 
-如果无法调用 Tauri，从以下列表中根据 `$3` 参数选择：
-- `$3` = "男" → 从男性名字列表随机选择
-- `$3` = "女" → 从女性名字列表随机选择
-- `$3` 为空 → 从全部名字随机选择
+- `project_name`：项目展示名。可以去掉首尾空白，但**不要**擅自改写项目含义，不要把它替换成 `team-name`、英文 slug、拼音，或额外包装成营销标题。最终 `config.json.name` 必须使用这个展示名。
+- `project_description_summary`：基于 `$1` 提炼出的精简项目描述。要求优先保留以下三类信息：目标用户/使用场景、核心价值/主要能力、当前阶段/MVP 范围。
+- 若 `$1` 为空、过短、只有口号式表述，需根据 `project_name` 补出一句中性的工作描述，再用于后续成员生成。
+- `project_description_summary` 建议控制在 1-3 句，避免把冗长需求原文直接塞给 `generate-teammate`，否则容易让角色 prompt 失焦。
 
-| 中文 | 英文 | 性别 |
-| --- | --- | --- |
-| 奥利佛 | Oliver | 男 |
-| 詹姆斯 | James | 男 |
-| 威廉 | William | 男 |
-| 本杰明 | Benjamin | 男 |
-| 卢卡斯 | Lucas | 男 |
-| 亨利 | Henry | 男 |
-| 亚历山大 | Alexander | 男 |
-| 伊森 | Ethan | 男 |
-| 丹尼尔 | Daniel | 男 |
-| 马修 | Matthew | 男 |
-| 约瑟夫 | Joseph | 男 |
-| 大卫 | David | 男 |
-| 塞缪尔 | Samuel | 男 |
-| 瑞安 | Ryan | 男 |
-| 内森 | Nathan | 男 |
-| 克里斯托弗 | Christopher | 男 |
-| 安德鲁 | Andrew | 男 |
-| 约书亚 | Joshua | 男 |
-| 杰克 | Jack | 男 |
-| 托马斯 | Thomas | 男 |
-| 查尔斯 | Charles | 男 |
-| 康纳 | Connor | 男 |
-| 塞巴斯蒂安 | Sebastian | 男 |
-| 亚当 | Adam | 男 |
-| 朱利安 | Julian | 男 |
-| 加布里埃尔 | Gabriel | 男 |
-| 迪伦 | Dylan | 男 |
-| 卢克 | Luke | 男 |
-| 索菲亚 | Sophia | 女 |
-| 艾玛 | Emma | 女 |
-| 奥利维娅 | Olivia | 女 |
-| 伊莎贝拉 | Isabella | 女 |
-| 艾娃 | Ava | 女 |
-| 米娅 | Mia | 女 |
-| 夏洛特 | Charlotte | 女 |
-| 阿米莉亚 | Amelia | 女 |
-| 哈珀 | Harper | 女 |
-| 伊芙琳 | Evelyn | 女 |
-| 索菲 | Sophie | 女 |
-| 格蕾丝 | Grace | 女 |
-| 克洛伊 | Chloe | 女 |
-| 维多利亚 | Victoria | 女 |
-| 莱利 | Riley | 女 |
-| 阿里亚 | Aria | 女 |
-| 莉莉 | Lily | 女 |
-| 奥罗拉 | Aurora | 女 |
-| 佐伊 | Zoey | 女 |
-| 佩内洛普 | Penelope | 女 |
-| 莱拉 | Layla | 女 |
-| 斯嘉丽 | Scarlett | 女 |
-| 塞奇 | Sage | 女 |
-| 维奥莱特 | Violet | 女 |
-| 鲁比 | Ruby | 女 |
-| 弗洛拉 | Flora | 女 |
-| 珀尔 | Pearl | 女 |
-| 艾瑞斯 | Iris | 女 |
-| 杰德 | Jade | 女 |
-| 锡达 | Cedar | 女 |
+### 2. 生成 Team Lead 配置
 
-### 2. 随机生成 PM 人名（与 Team Lead 不同名）
+调用 `generate-teammate` skill 生成 Team Lead：
 
-再生成一个人名用于 PM。**必须与 Team Lead 的英文名不同**：若与步骤 1 重名，则重新从列表中随机一次，直到得到不同名字。
+先构造 `teamlead_options`：
 
-### 3. 生成 Team Lead Prompt
+- 若 `$3` 有值，则 `teamlead_options = "gender=$3"`
+- 若 `$3` 为空，则不传第 4 个参数
 
-为 Team Lead 角色生成适合 project-name、project-description 的 prompt：角色是 Team Lead，能力包含 Software Architect、Devil's Advocate、产品思维与经验。**职责需与消息路由约定一致**：负责进度、排期、技术决策、架构选型、跨领域协调；用户问「进度」或「技术决策」类问题时，系统会将消息路由给 Team Lead。若是女性角色偏产品一些，男性偏技术一些。
+推荐调用：
 
-### 4. 生成 PM Prompt
+若指定了 gender：
 
-**说明**：执行本 skill 之前，系统会在本目录下生成 `pm-role-prompt.md`，内容为后端按本项目 **是否启用 GSDT**（`gsdt_enabled`）组合好的 PM 全文（`pm-base` ± `pm-gsdt`），与运行时 PM 角色模板一致。请读取该文件内容作为 PM 的 `prompt` 字段。若该文件不存在，则写一段与「需求拆分、优先级协调、验收标准、与 TeamLead 协作边界」相关的简短职责描述。**职责需与消息路由约定一致**：用户问「产品设计、需求、体验、PRD」类问题时，系统会将消息路由给 PM。
+```
+/generate-teammate teamlead "{{project_name}}" "{{project_description_summary}}"
+```
 
-**勿删减**：`pm-role-prompt.md` 中含 **「项目聊天：需要用户做选择题时」** 与 **`AskUserQuestion`** 的约定（向用户收集选项时必须用该工具，不要用 Markdown `- [ ]` 冒充可点选项）。请**完整**纳入 PM 的 `prompt`，不要省略。
+若未指定 gender：
+
+```
+/generate-teammate teamlead "{{project_name}}" "{{project_description_summary}}"
+```
+
+注意：`generate-teammate` 新版将可选约束收敛到第 4 个参数 `options`，**不再需要空字符串占位**。旧的位置参数调用仅用于兼容，不应作为新流程默认写法。
+
+这会返回 Team Lead 的完整 JSON 配置（name, nickname, gender, color, prompt）。
+
+### 3. 生成 PM 配置
+
+调用 `generate-teammate` skill 生成 PM：
+
+先构造 `pm_options`：
+
+- 默认至少包含 `exclude_names={{leader_en_name}}`
+- 若 `$3` 有值，再追加 `gender=$3`
+
+推荐调用：
+
+若指定了 gender：
+
+```
+/generate-teammate pm "{{project_name}}" "{{project_description_summary}}" "gender=$3;exclude_names={{leader_en_name}}"
+```
+
+若未指定 gender：
+
+```
+/generate-teammate pm "{{project_name}}" "{{project_description_summary}}" "exclude_names={{leader_en_name}}"
+```
+
+这里的 `exclude_names` 至少要包含步骤 2 生成出的 `leader_en_name`，让 `generate-teammate` 在生成 PM 时优先避开 Team Lead 的英文名。
+
+这会返回 PM 的完整 JSON 配置。**注意**：PM 的 name 必须与 Team Lead 的 name 不同。
+
+### 4. 验证人员生成质量
+
+至少检查以下内容：
+
+- PM 返回的 `name` 不能与 Team Lead 的 `name` 相同，也不能命中 `pm_options` 中的 `exclude_names`；若冲突则重新生成，并更新 `pm_options` 中的 `exclude_names`，直到名字唯一。
+- `name` 应是自然的人名，不要出现 `TeamLead`、`PM`、`Manager`、`Leader`、项目 slug、纯角色称呼等泛化占位词。
+- `nickname` 不能为空，且应是正常中文显示名。
+- `prompt` 不能只是空泛的岗位说明，必须同时体现：角色职责、消息路由约定、以及当前项目的上下文（来自 `project_name` 与 `project_description_summary`）。
+- 若返回的 `prompt` 与项目关系很弱，像“通用 PM/通用 Team Lead 模板”而没有落到当前项目，就重新生成一次，不要直接写入最终团队配置。
+
+不要继续沿用旧版 `"" "$3"` 空字符串占位写法；新版优先通过 `options` 传递 `gender` 与 `exclude_names`，稳定性更高。
 
 ### 5. 生成 team-name（合法文件夹名）
 
@@ -124,6 +115,8 @@ disable-model-invocation: false
 - 移除非法字符（`/:?*"<>|`）
 - 连续短横线合并为一个
 - 不能有中文字符（可以把中文变英文，或者转拼音）
+- 结果不能为空；若清洗后为空，回退为 `project-team`
+- `team-name` 仅用于文件夹路径与 `cwd`，**不要**拿它替换顶层 `project_name`
 
 示例：
 - "My Project 123!" → `my-project-123`
@@ -141,27 +134,23 @@ mkdir -p "$2/{{team-name}}"
 
 后续所有项目文件都放在这个目录下。
 
-### 7. 生成随机颜色
+### 7. 创建团队配置文件
 
-为 Team Lead 和 PM 各从以下颜色中随机选择一个（两人颜色可相同）：
-- `#FF6B6B`, `#4ECDC4`, `#45B7D1`, `#96CEB4`, `#FFEAA7`, `#DDA0DD`, `#98D8C8`, `#F7DC6F`, `#BB8FCE`, `#85C1E9`
-
-### 8. 创建团队配置文件
-
-创建目录并写入 config.json（放在 ~/.claude/teams/ 下，与项目代码目录分离）：
+创建目录并写入 config.json（放在 **用户选择的工作目录** `$2` 下的 `.claude/teams/`，与步骤 6 的项目代码目录同根，便于随项目迁移；**不要**写 `~/.claude/...`）：
 
 ```bash
-mkdir -p ~/.claude/teams/{team-name} 2>/dev/null
-mkdir -p ~/.claude/tasks/{team-name} 2>/dev/null
+mkdir -p "$2/.claude/teams/{team-name}" 2>/dev/null
+mkdir -p "$2/.claude/tasks/{team-name}" 2>/dev/null
 ```
 
-config.json 路径：`~/.claude/teams/{team-name}/config.json`
+config.json 路径：`$2/.claude/teams/{team-name}/config.json`（`$2` 为调用本 skill 时传入的 workspace-path 绝对路径）
 
 config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个成员都要显式写 `role_type`）：
 
+```json
 {
   "name": "{{project_name}}",
-  "description": "{{project_description}}｜{{project_name}}项目开发团队 - Team Lead {{leader_name}}, PM {{pm_en_name}}",
+  "description": "{{project_description_summary}}｜团队：Team Lead {{leader_en_name}}, PM {{pm_en_name}}",
   "createdAt": $(date +%s000),
   "leadAgentId": "{{leader_en_name}}@{{project_name}}",
   "leadSessionId": "{{uuid}}",
@@ -199,6 +188,12 @@ config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个
     }
   ]
 }
+```
+
+其中：
+- `project_description_summary` 来自步骤 1 对项目描述的提炼结果
+- `leader_en_name`、`leader_zh_name`、`leader_gender`、`leader_color`、`lead_prompt` 来自步骤 2 生成的 Team Lead 配置
+- `pm_en_name`、`pm_zh_name`、`pm_gender`、`pm_color`、`pm_prompt` 来自步骤 3 生成的 PM 配置
 
 ## 输出格式（**必须遵守，否则 Vibe Agent Team 无法写入成员**）
 
@@ -211,20 +206,25 @@ config.json 内容（**必须包含两个成员**：Team Lead 与 PM，且每个
 **要求**：
 1. 整个 stdout **只能包含这一个代码块**，不要在代码块前后输出任何说明文字、表格或「团队创建成功」类总结。
 2. JSON 必须与上文 `config.json` 结构一致，含 `name`、`description`、`createdAt`、`leadAgentId`、`members` 数组（含两个成员：Team Lead 与 PM）等字段。
+3. `name` 使用项目展示名 `project_name`；`description` 使用精简后的 `project_description_summary`，不要把整段原始需求无差别塞进去。
+4. `generate-teammate` 返回的 Team Lead / PM JSON 只用于中间计算，**不要**把这些中间代码块直接输出到最终 stdout。
 
 **禁止**：
 - 不要输出纯 JSON（无 markdown 包裹）
 - 不要在代码块前后添加任何文字
 - 不要输出 `date` 命令的原始输出
+- 不要把 Team Lead / PM 的中间 JSON 代码块拼接到最终输出里
 
 若输出违反本节约定，用户界面会出现「Could not find JSON in skill output」且成员数为 0。
 
 ## 注意事项
 
 - team-name 必须是合法的文件夹名称
+- 顶层 `name` 使用项目展示名；`team-name` 只用于目录与 `cwd`
+- `project_description_summary` / `project-context-summary` 应先由原始 `project-description` 提炼而来，再用于成员生成与团队描述
 - **PM 的 name（英文）必须与 Team Lead 的 name 不同**
 - 每个 member 必须带 `role_type` 字段（"teamlead" 或 "pm"）
 - 确保返回 JSON 格式正确（无尾随逗号）
 - 时间戳使用 `$(date +%s000)` 生成，不要单独执行 date 命令
 - workspace-path 使用调用时传入的实际路径
-- 各角色 prompt 需体现上文「角色与消息路由约定」，以便系统按用户问题类型（产品→PM、进度/决策→Team Lead、技术→开发）正确路由
+- 各角色 prompt 需体现上文「角色与消息路由约定」，并能看出当前项目背景，以便系统按用户问题类型（产品→PM、进度/决策→Team Lead、技术→开发）正确路由

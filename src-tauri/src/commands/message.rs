@@ -528,7 +528,11 @@ pub async fn get_messages(
                  FROM messages m
                  LEFT JOIN agents a ON m.sender_id = a.id
                  WHERE m.project_id = ?1
-                   AND m.message_type NOT IN ('init', 'result')
+                   AND m.message_type != 'init'
+                   AND (
+                     m.message_type != 'result'
+                     OR COALESCE(m.json_content, '') LIKE '%\"type\":\"result\",\"subtype\":\"success\"%'
+                   )
                    AND m.created_at < ?2
                  ORDER BY m.created_at DESC
                  LIMIT ?3"
@@ -561,7 +565,11 @@ pub async fn get_messages(
                  FROM messages m
                  LEFT JOIN agents a ON m.sender_id = a.id
                  WHERE m.project_id = ?1
-                   AND m.message_type NOT IN ('init', 'result')
+                   AND m.message_type != 'init'
+                   AND (
+                     m.message_type != 'result'
+                     OR COALESCE(m.json_content, '') LIKE '%\"type\":\"result\",\"subtype\":\"success\"%'
+                   )
                  ORDER BY m.created_at DESC
                  LIMIT ?2"
             ))
