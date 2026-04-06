@@ -21,6 +21,7 @@ export const ROLE_TYPE_OPTIONS = [
   { value: "teamlead", label: "Team Lead",                  labelZh: "技术架构师" },
   { value: "pm",       label: "Product Manager",            labelZh: "产品经理" },
   { value: "frontend", label: "Web Frontend Developer",     labelZh: "Web 前端" },
+  { value: "desktop",  label: "Desktop Developer",          labelZh: "桌面端开发" },
   { value: "mobile",   label: "Mobile Developer",           labelZh: "移动端开发" },
   { value: "backend",  label: "Backend Developer",          labelZh: "后端开发" },
   { value: "qa",       label: "QA Engineer",                labelZh: "测试工程师" },

@@ -20,7 +20,19 @@ import {
   type PresetProjectTokenUsage,
   parseClaudeContent,
 } from '@/lib/api';
-import { buildAskUserQuestionPayload, normalizeAskUserQuestions } from '@/lib/askUserQuestion';
+import {
+  buildAnsweredToolUseMap,
+  buildAskUserAnswerKey,
+  buildAskUserQuestionPayload,
+  describeAskUserAnsweredState,
+  getAskUserAnsweredStateLabel,
+  getVibeTeammateRunIdFromJsonContent,
+  normalizeAskUserQuestions,
+} from '@/lib/askUserQuestion';
+import {
+  getNextProjectChatAutoScroll,
+  isProjectChatNearBottom,
+} from '@/lib/projectChatScroll';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -50,11 +62,57 @@ interface ToolUseCardProps {
 }
 
 /** 项目聊天：等价于 Agent SDK `canUseTool` 里对 AskUserQuestion 返回 `updatedInput: { questions, answers }`；此处通过 stdin 发送 tool_result JSON。 */
-const AskUserQuestionBlock: React.FC<{
-  tool: ClaudeToolUseBlock;
+const MAIN_TEAMMATE_RUNNING: Member['status'] = 'running';
+
+/** 主 teammate 未在跑时先启动，便于 stdin 提交 AskUserQuestion（子任务进程 `task:…` 不在此启动） */
+async function ensureMainTeammateRunningForAskUser(params: {
+  projectId: string;
   projectAgentId: string;
-  onAnswered: (toolUseId: string) => void;
-}> = ({ tool, projectAgentId, onAnswered }) => {
+  agentId: string;
+  projectPath: string;
+  submitSessionId: string;
+  memberStatus?: Member['status'];
+}): Promise<void> {
+  if (params.submitSessionId.startsWith('task:')) return;
+  if (params.memberStatus === MAIN_TEAMMATE_RUNNING) return;
+  try {
+    await api.startTeammateAgent(
+      params.projectAgentId,
+      params.agentId,
+      params.projectPath,
+      params.projectId,
+    );
+    await new Promise((r) => setTimeout(r, 450));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.includes('already in use') || msg.includes('已在')) {
+      return;
+    }
+    throw e;
+  }
+}
+
+const AskUserQuestionBlock: React.FC<{
+  projectId: string;
+  tool: ClaudeToolUseBlock;
+  /** 发往 `submit_teammate_tool_result` 的 registry 键：主进程为 `project_agent_id`，子进程为 `json_content._vibe_teammate_run_id` */
+  submitSessionId: string;
+  /** 该成员在项目中的 `project_agents.id`，用于在未 running 时启动主进程 */
+  projectAgentId: string;
+  agentId: string;
+  projectPath: string;
+  memberStatus?: Member['status'];
+  onAnswered: (toolUseId: string, receiptMessage?: Message | null) => void;
+}> = ({
+  projectId,
+  tool,
+  submitSessionId,
+  projectAgentId,
+  agentId,
+  projectPath,
+  memberStatus,
+  onAnswered,
+}) => {
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const questions = normalizeAskUserQuestions(tool.input?.questions);
@@ -88,8 +146,22 @@ const AskUserQuestionBlock: React.FC<{
     const payload = built.payload;
     setSubmitting(true);
     try {
-      await api.submitTeammateToolResult(projectAgentId, tool.id, payload, false);
-      onAnswered(tool.id);
+      await ensureMainTeammateRunningForAskUser({
+        projectId,
+        projectAgentId,
+        agentId,
+        projectPath,
+        submitSessionId,
+        memberStatus,
+      });
+      const receiptMessage = await api.submitTeammateToolResult(
+        projectId,
+        submitSessionId,
+        tool.id,
+        payload,
+        false,
+      );
+      onAnswered(tool.id, receiptMessage);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -229,9 +301,18 @@ const ToolUseCard: React.FC<ToolUseCardProps> = ({ tool, status = 'pending' }) =
 
 /** 用于在项目聊天中把 AskUserQuestion 渲染为可点击表单 */
 interface AskUserQuestionHandlerProps {
+  projectId: string;
   projectAgentId: string;
+  /** 提交 tool_result 时发往的 registry run_id（缺省则等于 projectAgentId） */
+  submitSessionId: string;
+  agentId: string;
+  projectPath: string;
+  senderId: string;
+  questionCreatedAt: string;
+  memberStatus?: Member['status'];
+  messages: Pick<Message, 'sender_id' | 'created_at' | 'message_type'>[];
   answeredToolUseIds: Record<string, boolean>;
-  onToolAnswered: (toolUseId: string) => void;
+  onToolAnswered: (toolUseId: string, receiptMessage?: Message | null) => void;
 }
 
 // 渲染单个 content block
@@ -276,23 +357,53 @@ const ContentBlockRenderer: React.FC<ContentBlockRendererProps> = ({ block, askU
 
     case 'tool_use': {
       const tu = block as ClaudeToolUseBlock;
+      const answeredKey =
+        askUserHandler ? buildAskUserAnswerKey(askUserHandler.projectAgentId, tu.id) : '';
+      const answeredState = askUserHandler
+        ? describeAskUserAnsweredState({
+            sessionId: askUserHandler.projectAgentId,
+            toolUseId: tu.id,
+            senderId: askUserHandler.senderId,
+            questionCreatedAt: askUserHandler.questionCreatedAt,
+            answeredToolUseIds: askUserHandler.answeredToolUseIds,
+            messages: askUserHandler.messages,
+            memberStatus: askUserHandler.memberStatus,
+          })
+        : 'unanswered';
       if (
         tu.name === 'AskUserQuestion' &&
         askUserHandler &&
-        !askUserHandler.answeredToolUseIds[tu.id]
+        answeredState === 'unanswered'
       ) {
         return (
           <AskUserQuestionBlock
+            projectId={askUserHandler.projectId}
             tool={tu}
+            submitSessionId={askUserHandler.submitSessionId}
             projectAgentId={askUserHandler.projectAgentId}
+            agentId={askUserHandler.agentId}
+            projectPath={askUserHandler.projectPath}
+            memberStatus={askUserHandler.memberStatus}
             onAnswered={askUserHandler.onToolAnswered}
           />
         );
       }
-      if (tu.name === 'AskUserQuestion' && askUserHandler?.answeredToolUseIds[tu.id]) {
+      if (
+        tu.name === 'AskUserQuestion' &&
+        askUserHandler?.answeredToolUseIds[answeredKey] &&
+        answeredState !== 'unanswered'
+      ) {
+        const toneClass =
+          answeredState === 'error'
+            ? 'border-red-200 bg-red-50/90 text-red-800'
+            : answeredState === 'completed'
+              ? 'border-blue-200 bg-blue-50/90 text-blue-800'
+              : answeredState === 'stopped'
+                ? 'border-slate-200 bg-slate-50/90 text-slate-700'
+                : 'border-emerald-200 bg-emerald-50/90 text-emerald-800';
         return (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50/90 px-3 py-2 text-xs text-emerald-800">
-            已提交选择，Agent 正在继续处理…
+          <div className={cn('rounded-lg border px-3 py-2 text-xs', toneClass)}>
+            {getAskUserAnsweredStateLabel(answeredState)}
           </div>
         );
       }
@@ -506,6 +617,7 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
     pm: 'PM',
     backend: '后端',
     frontend: '前端',
+    desktop: '桌面端',
     mobile: '移动端',
     qa: 'QA',
     uiux: 'UI/UX',
@@ -550,8 +662,22 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
   const [dividerPosition, setDividerPosition] = useState(70);
   const [isDragging, setIsDragging] = useState(false);
 
-  /** 已提交的 AskUserQuestion tool_use_id，避免重复提交 */
+  /** 已提交的 AskUserQuestion 记录：`session_id::tool_use_id`，避免重开后重复提交 */
   const [answeredAskToolUseIds, setAnsweredAskToolUseIds] = useState<Record<string, boolean>>({});
+
+  const preserveCurrentAutoScroll = () => {
+    shouldAutoScrollRef.current = getNextProjectChatAutoScroll({
+      previousShouldAutoScroll: shouldAutoScrollRef.current,
+      reason: 'message-appended',
+    });
+  };
+
+  const enableAutoScrollForUserAction = () => {
+    shouldAutoScrollRef.current = getNextProjectChatAutoScroll({
+      previousShouldAutoScroll: shouldAutoScrollRef.current,
+      reason: 'user-initiated-append',
+    });
+  };
 
   // 从内容中解析第一个 @ 提及的展示名：@[project_agent_id]displayName → displayName，@name → name
   const parseTargetNameFromContent = (content: string): string | undefined => {
@@ -579,14 +705,13 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
       _sending: true,
     };
     setMessages(prev => [...prev, optimisticMsg]);
-    shouldAutoScrollRef.current = true;
+    enableAutoScrollForUserAction();
     setIsSending(true);
     try {
       const sentMessage = await api.sendMessage(projectId, text.trim());
       setMessages(prev =>
         prev.map(m => (m.id === optimisticId ? { ...sentMessage } : m))
       );
-      shouldAutoScrollRef.current = true;
     } catch (error) {
       console.error('Failed to send message:', error);
       const errMsg = error instanceof Error ? error.message : String(error);
@@ -642,8 +767,11 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
     const el = messagesContainerRef.current;
     if (!el) return;
 
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    shouldAutoScrollRef.current = distanceFromBottom < 100;
+    shouldAutoScrollRef.current = isProjectChatNearBottom({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
 
     if (el.scrollTop < 150 && hasMoreMessagesRef.current) {
       loadOlderMessages();
@@ -684,18 +812,27 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
     const fetchMessages = async () => {
       try {
         setLoadingMessages(true);
+        setAnsweredAskToolUseIds({});
         hasMoreMessagesRef.current = false;
         oldestCreatedAtRef.current = null;
-        shouldAutoScrollRef.current = true;
+        shouldAutoScrollRef.current = getNextProjectChatAutoScroll({
+          previousShouldAutoScroll: shouldAutoScrollRef.current,
+          reason: 'initial-load',
+        });
 
-        const result = await api.getMessages(projectId, PAGE_SIZE);
+        const [result, answeredToolUses] = await Promise.all([
+          api.getMessages(projectId, PAGE_SIZE),
+          api.getAnsweredToolUses(projectId),
+        ]);
         setMessages(result.messages);
+        setAnsweredAskToolUseIds(buildAnsweredToolUseMap(answeredToolUses));
         hasMoreMessagesRef.current = result.has_more;
         oldestCreatedAtRef.current = result.oldest_created_at;
         setHasMoreMessages(result.has_more);
       } catch (error) {
         console.error('Failed to fetch messages:', error);
         setMessages([]);
+        setAnsweredAskToolUseIds({});
       } finally {
         setLoadingMessages(false);
       }
@@ -710,7 +847,7 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
         setMessages(prev =>
           prev.some((m) => m.id === event.payload.id) ? prev : [...prev, event.payload]
         );
-        shouldAutoScrollRef.current = true;
+        preserveCurrentAutoScroll();
         // Refresh token stats when new response/synthesis arrives
         if (['response', 'synthesis'].includes(event.payload.message_type)) {
           refreshTokenUsage();
@@ -992,13 +1129,35 @@ export const ProjectChatView: React.FC<ProjectChatViewProps> = ({
                           msg.sender_id !== 'user'
                             ? projectMembers.find((m) => m.id === msg.sender_id)?.projectAgentId
                             : undefined;
+                        const memberForAsk =
+                          msg.sender_id !== 'user'
+                            ? projectMembers.find((m) => m.id === msg.sender_id)
+                            : undefined;
+                        const vibeRunId = getVibeTeammateRunIdFromJsonContent(msg.json_content);
                         const askUserHandlerForMsg: AskUserQuestionHandlerProps | undefined =
-                          projectAgentIdForAsk
+                          projectAgentIdForAsk && memberForAsk?.id
                             ? {
+                                projectId,
                                 projectAgentId: projectAgentIdForAsk,
+                                submitSessionId: vibeRunId ?? projectAgentIdForAsk,
+                                agentId: memberForAsk.id,
+                                projectPath: selectedProject.workspace_path,
+                                senderId: msg.sender_id,
+                                questionCreatedAt: msg.created_at,
+                                memberStatus: memberForAsk?.status,
+                                messages,
                                 answeredToolUseIds: answeredAskToolUseIds,
-                                onToolAnswered: (toolUseId: string) => {
-                                  setAnsweredAskToolUseIds((prev) => ({ ...prev, [toolUseId]: true }));
+                                onToolAnswered: (toolUseId: string, receiptMessage?: Message | null) => {
+                                  const answeredKey = buildAskUserAnswerKey(projectAgentIdForAsk, toolUseId);
+                                  setAnsweredAskToolUseIds((prev) => ({ ...prev, [answeredKey]: true }));
+                                  if (receiptMessage) {
+                                    setMessages((prev) =>
+                                      prev.some((existing) => existing.id === receiptMessage.id)
+                                        ? prev
+                                        : [...prev, receiptMessage]
+                                    );
+                                    enableAutoScrollForUserAction();
+                                  }
                                 },
                               }
                             : undefined;

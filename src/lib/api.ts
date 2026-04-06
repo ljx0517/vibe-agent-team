@@ -665,6 +665,11 @@ export interface ClaudeToolResultBlock {
   is_error?: boolean;
 }
 
+export interface AnsweredToolUseRecord {
+  session_id: string;
+  tool_use_id: string;
+}
+
 /** Claude thinking content block (reasoning) */
 export interface ClaudeThinkingBlock {
   type: 'thinking';
@@ -789,6 +794,7 @@ export function parseClaudeContent(jsonContent: string | undefined): ClaudeConte
     if (msgType === 'result' && (parsed.result || parsed.permission_denials)) {
       const blocks: ClaudeContentBlock[] = [];
       const denials = parsed.permission_denials;
+      let hasAskUserQuestion = false;
       if (Array.isArray(denials)) {
         for (const d of denials as Array<{
           tool_name?: string;
@@ -807,10 +813,11 @@ export function parseClaudeContent(jsonContent: string | undefined): ClaudeConte
               name: 'AskUserQuestion',
               input: d.tool_input,
             });
+            hasAskUserQuestion = true;
           }
         }
       }
-      if (typeof parsed.result === 'string' && parsed.result.length > 0) {
+      if (!hasAskUserQuestion && typeof parsed.result === 'string' && parsed.result.length > 0) {
         blocks.push({ type: 'text', text: parsed.result });
       }
       if (blocks.length > 0) {
@@ -2616,19 +2623,45 @@ export const api = {
   },
 
   /**
+   * Start the resident teammate process for a project member (registry key = `project_agent_id`).
+   */
+  async startTeammateAgent(
+    projectAgentId: string,
+    agentId: string,
+    projectPath: string,
+    projectId: string,
+    model?: string,
+  ): Promise<string> {
+    try {
+      return await apiCall<string>("start_teammate_agent", {
+        projectAgentId,
+        agentId,
+        projectPath,
+        projectId,
+        model,
+      });
+    } catch (error) {
+      console.error("Failed to start teammate agent:", error);
+      throw error;
+    }
+  },
+
+  /**
    * Send a tool_result to a running teammate (or task subagent) stdin — used for `AskUserQuestion` UI answers.
-   * @param sessionId - `project_agent_id` for main teammate, or `task:{project_agent_id}:{task_id}` for subagents
+   * @param sessionId - Registry stdin target: main teammate `project_agent_id`, or task subagent `task:{project_agent_id}:{task_id}`. Prefer `getVibeTeammateRunIdFromJsonContent(msg.json_content)` when present so answers reach the process that issued the tool call.
    * @param toolUseId - Tool use id from the assistant message (`tool_use.id`)
    * @param resultContent - JSON string: `{ "questions": [...], "answers": { "<question>": "<label>" } }`
    */
   async submitTeammateToolResult(
+    projectId: string,
     sessionId: string,
     toolUseId: string,
     resultContent: string,
     isError: boolean = false
-  ): Promise<void> {
+  ): Promise<Message | null> {
     try {
-      await apiCall<void>("submit_teammate_tool_result", {
+      return await apiCall<Message | null>("submit_teammate_tool_result", {
+        projectId,
         sessionId,
         toolUseId,
         resultContent,
@@ -2636,6 +2669,17 @@ export const api = {
       });
     } catch (error) {
       console.error("Failed to submit teammate tool result:", error);
+      throw error;
+    }
+  },
+
+  async getAnsweredToolUses(projectId: string): Promise<AnsweredToolUseRecord[]> {
+    try {
+      return await apiCall<AnsweredToolUseRecord[]>("get_answered_tool_uses", {
+        projectId,
+      });
+    } catch (error) {
+      console.error("Failed to load answered tool uses:", error);
       throw error;
     }
   },

@@ -174,8 +174,14 @@ export async function apiCall<T>(command: string, params?: any): Promise<T> {
         code: error?.code,
         stack: error?.stack,
       });
-      // Fall through to web mode only if not a tauri-only command
+      // Tauri-only commands must surface the invoke error.
       if (isTauriOnly) {
+        throw error;
+      }
+      // Desktop Tauri: never fall through to REST — unknown/missing REST routes and huge query
+      // strings (e.g. submit_teammate_tool_result) cause misleading WebKit errors like
+      // "The string did not match the expected pattern" and hide the real backend message.
+      if (!isWeb) {
         throw error;
       }
     }

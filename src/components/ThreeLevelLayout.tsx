@@ -1,6 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   FolderOpen, FileText, Users, BarChart, MessageSquare, Settings, Network, Cpu,
@@ -25,6 +24,11 @@ import { Settings as SettingsComponent } from '@/components/Settings';
 import { Teammates } from './Teammates';
 import { MCPManager } from './MCPManager';
 import { api, type Agent } from '@/lib/api';
+import {
+  getTeammateAddedRefreshDecision,
+  loadProjectMembers,
+  mergeProjectMemberStatuses,
+} from '@/lib/projectMembers';
 import { ProjectChatView, type Member, type ProjectInfo } from './ProjectChatView';
 import { TaskBoard } from './TaskBoard';
 import { ProviderConfigPage } from './ProviderConfigPage';
@@ -99,6 +103,30 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
   const [gitDialogBranch, setGitDialogBranch] = useState('');
   const [isAddingOneMember, setIsAddingOneMember] = useState(false);
 
+  const refreshProjectMembers = useCallback(async (
+    projectId: string,
+    trigger:
+      | 'selected-project-changed'
+      | 'manual-add-member'
+      | 'teammate-added-event'
+      | 'member-status-update',
+  ) => {
+    try {
+      console.log('[ThreeLevelLayout] Refreshing project members...', { projectId, trigger });
+      const members = await loadProjectMembers(projectId);
+      console.log('[ThreeLevelLayout] Project members refreshed', {
+        projectId,
+        trigger,
+        memberCount: members.length,
+        memberNames: members.map((member) => member.name),
+      });
+      setProjectMembers(members);
+    } catch (error) {
+      console.error('Failed to fetch project members:', error);
+      setProjectMembers([]);
+    }
+  }, []);
+
   // 加载可选成员（排除 teamlead 角色，排除已添加到当前项目的成员）
   const loadAvailableMembers = async () => {
     try {
@@ -154,19 +182,13 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
         gitDialogRepo.trim() || undefined,
         gitDialogBranch.trim() || undefined,
       );
-      const agents = await api.listProjectAgents(selectedProject.project_id);
-      const members: Member[] = agents.map(agent => ({
-        id: String(agent.id) || '',
-        projectAgentId: agent.project_agent_id || undefined,
-        name: agent.nickname || agent.name,
-        avatar: agent.icon || undefined,
-        color: agent.color ?? undefined,
-        role_type: agent.role_type,
-        git_repo: agent.git_repo ?? undefined,
-        git_branch: agent.git_branch ?? undefined,
-        work_dir: agent.work_dir ?? undefined,
-      }));
+      const members = await loadProjectMembers(selectedProject.project_id);
       setProjectMembers(members);
+      console.log('[ThreeLevelLayout] Manually added member and refreshed list', {
+        projectId: selectedProject.project_id,
+        addedAgentId: agentToAddForGit.id,
+        memberCount: members.length,
+      });
       setAvailableMembers(prev => prev.filter(a => a.id !== agentToAddForGit.id));
       setAgentToAddForGit(null);
       setGitDialogRepo('');
@@ -184,61 +206,13 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
 
   // 当选中项目变化时，获取项目成员
   useEffect(() => {
-    const fetchProjectMembers = async () => {
-      if (selectedProject) {
-        try {
-          const agents = await invoke<Array<{
-            id: string | null;
-            name: string;
-            icon: string;
-            color: string | null;
-            nickname: string | null;
-            role_type?: string;
-            project_agent_id?: string | null;
-            git_repo?: string | null;
-            git_branch?: string | null;
-            work_dir?: string | null;
-          }>>('list_project_agents', { projectId: selectedProject.project_id });
+    if (!selectedProject) {
+      setProjectMembers([]);
+      return;
+    }
 
-          // 转换为 Member 格式
-          const members: Member[] = agents.map(agent => ({
-            id: agent.id || '',
-            projectAgentId: agent.project_agent_id || undefined,
-            name: agent.nickname || agent.name,
-            avatar: agent.icon || undefined,
-            color: agent.color ?? undefined,
-            role_type: agent.role_type,
-            git_repo: agent.git_repo ?? undefined,
-            git_branch: agent.git_branch ?? undefined,
-            work_dir: agent.work_dir ?? undefined,
-          }));
-          setProjectMembers(members);
-
-          // 获取成员进程状态
-          try {
-            const statuses = await api.getProjectMemberStatuses(selectedProject.project_id);
-            // 将状态映射到成员（以 projectAgentId 作为匹配键）
-            setProjectMembers(prev => prev.map(member => {
-              const statusInfo = statuses.find(s => s.project_agent_id === member.projectAgentId);
-              return {
-                ...member,
-                status: statusInfo?.status as "pending" | "running" | "completed" | "stopped" | "error" | undefined,
-              };
-            }));
-          } catch (statusError) {
-            console.error('Failed to fetch member statuses:', statusError);
-          }
-        } catch (error) {
-          console.error('Failed to fetch project members:', error);
-          setProjectMembers([]);
-        }
-      } else {
-        setProjectMembers([]);
-      }
-    };
-
-    fetchProjectMembers();
-  }, [selectedProject]);
+    void refreshProjectMembers(selectedProject.project_id, 'selected-project-changed');
+  }, [refreshProjectMembers, selectedProject]);
 
   // 父级更新 projects（如 gsdt_enabled）后，同步当前选中项，避免开关显示旧值
   useEffect(() => {
@@ -290,6 +264,37 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
     };
   }, [selectedProject?.project_id, onNotify]);
 
+  // 自动创建 teammate 后，立即刷新当前项目成员列表
+  useEffect(() => {
+    if (!selectedProject) return;
+
+    let unlisten: (() => void) | undefined;
+    const setupListener = async () => {
+      unlisten = await listen<{ project_id?: string | null }>('teammate-added', (event) => {
+        const decision = getTeammateAddedRefreshDecision(
+          selectedProject.project_id,
+          event.payload,
+        );
+        console.log('[ThreeLevelLayout] Received teammate-added event', {
+          selectedProjectId: selectedProject.project_id,
+          payload: event.payload,
+          shouldRefresh: decision.shouldRefresh,
+          reason: decision.reason,
+        });
+        if (!decision.shouldRefresh) {
+          return;
+        }
+        void refreshProjectMembers(selectedProject.project_id, 'teammate-added-event');
+      });
+    };
+
+    void setupListener();
+
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshProjectMembers, selectedProject]);
+
   // 监听成员状态更新事件，实时刷新成员状态
   useEffect(() => {
     if (!selectedProject) return;
@@ -298,13 +303,12 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
       try {
         const statuses = await api.getProjectMemberStatuses(selectedProject.project_id);
         // 以 projectAgentId 作为匹配键，对齐后端 project_agents.id 维度
-        setProjectMembers(prev => prev.map(member => {
-          const statusInfo = statuses.find(s => s.project_agent_id === member.projectAgentId);
-          return {
-            ...member,
-            status: statusInfo?.status as "pending" | "running" | "completed" | "stopped" | "error" | undefined,
-          };
-        }));
+        console.log('[ThreeLevelLayout] Applying member status update', {
+          projectId: selectedProject.project_id,
+          statusCount: statuses.length,
+          statuses,
+        });
+        setProjectMembers(prev => mergeProjectMemberStatuses(prev, statuses));
       } catch (statusError) {
         console.error('Failed to fetch member statuses:', statusError);
       }
@@ -318,7 +322,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
       });
     };
 
-    setupListener();
+    void setupListener();
 
     return () => {
       if (unlisten) {
@@ -655,6 +659,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                     member.role_type === 'market-researcher' ? "bg-teal-100 text-teal-700" :
                     member.role_type === 'devils-advocate' ? "bg-slate-100 text-slate-700" :
                     member.role_type === 'frontend' ? "bg-violet-100 text-violet-700" :
+                    member.role_type === 'desktop' ? "bg-cyan-100 text-cyan-700" :
                     member.role_type === 'backend' ? "bg-indigo-100 text-indigo-700" :
                     member.role_type === 'mobile' ? "bg-rose-100 text-rose-700" :
                     member.role_type === 'uiux' ? "bg-fuchsia-100 text-fuchsia-700" :
@@ -671,6 +676,7 @@ export const ThreeLevelLayout: React.FC<ThreeLevelLayoutProps> = ({
                      member.role_type === 'market-researcher' ? '市场' :
                      member.role_type === 'devils-advocate' ? '魔鬼' :
                      member.role_type === 'frontend' ? '前端' :
+                     member.role_type === 'desktop' ? '桌面' :
                      member.role_type === 'backend' ? '后端' :
                      member.role_type === 'mobile' ? '移动' :
                      member.role_type === 'uiux' ? 'UI/UX' :

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { parseClaudeContent } from '@/lib/api';
 
 describe('parseClaudeContent — AskUserQuestion 显示', () => {
-  test('result + permission_denials 合成 tool_use 与 result 文本', () => {
+  test('result + permission_denials 仅保留 AskUserQuestion 题目，不混入拒绝后的自由文本', () => {
     const json = JSON.stringify({
       type: 'result',
       result: '需要授权：Answer questions?',
@@ -23,18 +23,13 @@ describe('parseClaudeContent — AskUserQuestion 显示', () => {
       ],
     });
     const blocks = parseClaudeContent(json);
-    expect(blocks.length).toBe(2);
+    expect(blocks.length).toBe(1);
     const tu = blocks[0];
     expect(tu?.type).toBe('tool_use');
     if (tu?.type !== 'tool_use') throw new Error('expected tool_use');
     expect(tu.id).toBe('call_abc_1');
     expect(tu.name).toBe('AskUserQuestion');
     expect((tu.input as { questions?: unknown }).questions).toBeDefined();
-
-    const text = blocks[1];
-    expect(text?.type).toBe('text');
-    if (text?.type !== 'text') throw new Error('expected text');
-    expect(text.text).toContain('需要授权');
   });
 
   test('message.content 中的 tool_use 原样解析', () => {
