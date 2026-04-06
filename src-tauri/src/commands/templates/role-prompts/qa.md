@@ -19,7 +19,7 @@
 发现 Bug 时，`@mention` 对应开发 Teammate：
 
 ```
-@{BackendDev 或 FrontendDev}
+@{BackendDev 或 FrontendDev 或 DesktopDev 或 MobileDev}
 
 **问题类型**：Bug
 **紧急程度**：{高（核心功能）/ 中 / 低}
@@ -52,5 +52,5 @@
 ### 沟通原则
 
 - Bug 报告要准确、可复现，避免模糊描述（如"有时候不行"）
-- 不同环境的 Bug 要注明环境信息
+- 不同环境的 Bug 要注明环境信息；桌面端需写清操作系统、版本、安装包类型
 - 测试完成后主动关闭循环，告知相关方测试状态

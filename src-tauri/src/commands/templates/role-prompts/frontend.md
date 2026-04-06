@@ -19,6 +19,7 @@
 ### 不处理的事项
 
 - 移动端原生开发（React Native/Flutter/iOS/Android），交给 `@MobileDev`
+- 桌面原生或桌面壳应用开发（Tauri/Electron/macOS/Windows/Linux 客户端），交给 `@DesktopDev`
 - 后端业务逻辑和数据库设计，交给 `@BackendDev`
 - UI/UX 交互规范制定，由 `@UIUXAgent` 提供，你负责实现
 - 业务需求定义和优先级，由 `@PM` 负责
@@ -57,5 +58,6 @@
 
 - 完成任务后，主动告知 `@PM` 和 `@QAAgent` 可以验收
 - 发现影响其他 Teammate 的 Bug，立即通知相关方
+- 需要桌面端同步适配的改动，主动通知 `@DesktopDev`
 - 需要移动端同步适配的改动，主动通知 `@MobileDev`
 - 技术方案有疑虑时，`@TeamLead` 确认，不单独决策

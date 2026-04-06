@@ -4,6 +4,189 @@
 
 ### Author: Jaxon
 
+### 修复：自动创建 teammate 后成员列表未即时刷新，容易误判为 `project_agents` 未落库
+
+- **原因**：后端在 `create_teammate_agent_core()` 中其实已经正确写入 `agents` 与 `project_agents`，运行时数据库里也能看到新生成的 `Lily` / `Pearl` 席位；真正的问题是前端 `ThreeLevelLayout.tsx` 只在“选中项目切换”和 `member-status-update:*` 时刷新成员列表，没有消费后端已经发出的 `teammate-added` 事件，所以自动建人后侧栏仍停留在旧列表，视觉上像“没有关联到项目”。
+- **行为**：新增 `src/lib/projectMembers.ts`，把项目成员列表加载、`project_agent_id` 状态合并、`teammate-added` 刷新判定统一收口；`ThreeLevelLayout.tsx` 现在在初始加载、手动添加成员、自动创建 teammate、成员状态变更时都复用同一套刷新逻辑，并监听 `teammate-added` 事件即时回填当前项目成员列表。
+- **可观测性**：进一步补齐“自动建人通知链路”日志。`message_middleware.rs` 现在会明确记录 `teammate-added` 的 emit 请求、payload 关键字段与 emit 成功/失败；`projectMembers.ts` 与 `ThreeLevelLayout.tsx` 会记录成员列表加载数量、状态合并结果、收到 `teammate-added` 后是否刷新以及未刷新的原因，便于直接从日志判断问题卡在“落库 / emit / 前端监听 / 前端刷新”的哪一层。
+- **测试**：新增 `bun test src/lib/projectMembers.test.ts`；并用 `bunx tsc --noEmit --pretty false 2>&1 | rg "src/components/ThreeLevelLayout.tsx|src/lib/projectMembers"` 确认改动文件无新增类型错误（全量 `bun run check` 仍被仓库里既有 TS 报错阻塞）。
+
+### 修复：`AskUserQuestion` 提交后被拆成两轮输入，且 `hook_*` 系统消息误记为普通回复
+
+- **原因**：`submit_teammate_tool_result` 之前会先发送一条 `tool_result`，再额外发送一条普通 user 文本作为兜底，Claude CLI 会把它们视为两个独立 user turn，导致同一次答题出现两轮 `init/response`；同时 `message_middleware.rs` 只把 `system/init` 特判为初始化消息，像 `hook_started`、`hook_response` 这类不可见系统事件会落入默认 `response` 分支，被保存并推到项目聊天。
+- **行为**：`process/registry.rs` 现在把 `tool_result` 与补偿说明合并进同一个 stream-json user 消息，`submit_teammate_tool_result` 不再二次写 stdin；`message_middleware.rs` 新增可见 system subtype 白名单，仅保留 `task_started` / `task_progress` / `task_notification` 走可见回复路径，其余 `system/*` 统一按 `init` 处理并跳过前端 emit。
+- **测试**：新增/更新 `cargo test build_tool_result_message_stream_json_shape -- --nocapture`、`cargo test test_parse_agent_output_treats_non_visible_system_messages_as_init -- --nocapture`
+
+### 修复：`AskUserQuestion` 的 `permission_denials` 结果不再把误导性的自由文本混入题目卡片
+
+- **原因**：在 teammate 的 `Claude Code CLI + stream-json` 适配路径里，`AskUserQuestion` 会先以 `result + permission_denials` 的形式回到前端；`parseClaudeContent` 之前会同时把它解析成 `tool_use` 题目块和 `result` 文本，导致像“你有其他想法或者想直接开始开发吗？”这类拒绝后的自由文本与真正的选择题一起显示，用户会误以为 Agent 已经绕过题目继续推进。
+- **行为**：`src/lib/api.ts` 现在对 `result + permission_denials` 做特判：只要其中成功合成出 `AskUserQuestion` 题目块，就不再额外渲染 `result` 文本；项目聊天会直接展示选择题卡片，等用户回答后再显示后续真实回复。
+- **测试**：`bun test src/lib/parseClaudeContent.askUserQuestion.test.ts`
+
+### 修复：同一 Claude `message.id` 的 text / tool_use / thinking 不再互相覆盖，原始 `AskUserQuestion` 可正常落库
+
+- **原因**：`message_middleware.rs` 之前直接把 assistant payload 的 `message.id` 当作消息主键；而 Claude stream-json 在同一轮里会复用这个 `message.id` 依次输出 `thinking`、`text`、`tool_use`。由于 `messages` 表写入策略是 `INSERT OR IGNORE`，后到达的 `tool_use` 往往会被当成重复行丢弃，项目聊天只能依赖更晚到来的 `permission_denials` 结果去“补出”问题卡片。
+- **行为**：`message_middleware.rs` 现在会基于原始 assistant stdout 行内容，为带有 Claude `message.id` 的 assistant 消息派生稳定但不同的存储 ID；这样同一 payload id 下的 `thinking`、说明文本、`tool_use` 可以并存，而完全相同的重复行仍会被 `INSERT OR IGNORE` 去重。`AskUserQuestion` 的原始 `tool_use` 因此能更早进入项目聊天。
+- **测试**：新增 `cargo test test_derive_storage_message_id_distinguishes_assistant_blocks_with_same_payload_id -- --nocapture`、`cargo test test_derive_storage_message_id_is_stable_for_same_output -- --nocapture`
+
+### 修复：`AskUserQuestion` 被 CLI 拒绝后，本轮误导性的 assistant 自由文本不再进入项目聊天
+
+- **原因**：即使原始 `tool_use` 已能正常落库，Claude CLI 在返回 `is_error: true` 的 `tool_result` 后，仍可能继续生成一小段“工具失败后的自由文本”，例如“你有其他想法或者想直接开始开发吗？”。这些内容属于错误分支的自说自话，不应与真正等待用户作答的题目卡并列显示。
+- **行为**：`message_middleware.rs` 现在会在看到已登记的 `AskUserQuestion` 收到错误 `tool_result` 后，临时 suppress 该 run 本轮剩余的 `assistant/thinking/result` 输出，并在本轮 `result` 到达或用户真实提交答案时清理 suppress 状态。这样用户只会看到原始问题卡，而不会再被错误分支的自由文本干扰。
+- **测试**：新增 `cargo test test_extract_ask_user_tool_use_ids_from_assistant_output -- --nocapture`、`cargo test test_extract_error_tool_result_id_from_user_output -- --nocapture`、`cargo test test_should_suppress_output_while_waiting_for_ask_user -- --nocapture`
+
+### 修复：用户同意开发 /「继续」后 PM 误承担编码 — 明确组队优先与 GSDT 边界
+
+- **问题**：计划写入后用户输入「继续」时，模型易将无 `@` 路由到 PM 的消息理解为「由 PM 直接开发」，与「先 `/plan-dev-team` 或 `[CREATE_AGENT:...]` 建 teammate，再由专门开发 agent 实现」的产品设计不符；开启 GSDT 时 middleware 注入的「自动执行下一步（含 execute-phase）」也缺少 teammate 优先与 PM 不编码的约束。
+- **行为**：`pm-base.md` 新增「用户同意开始开发之后」顺序说明；`pm-gsdt.md` 新增「Vibe Agent Team：执行阶段与开发的边界」；`message_middleware.rs` 在 `gsd_incomplete` 分支的系统提示中补充组队先于执行、PM 不写业务代码、通过 `@` 分配开发 teammate。
+- **补充（状态驱动，替代关键词启发式）**：根据工作区是否存在计划文件（根目录 `PLAN.md` 或 `.planning/phases/*/PLAN.md` / `*-PLAN.md`）以及数据库中是否存在开发向成员（`frontend`/`backend`/…/`teammate` 等），在路由到 PM 时注入：**有计划、无开发 teammate → 先 `/plan-dev-team` 或 `[CREATE_AGENT:...]`**；**有计划、有开发 teammate → 允许通过 `@` 推进开发**（PM 仍不写业务代码）。开启 GSDT 且 `gsd_incomplete` 时在同理增加「当前状态」前缀。移除 `is_likely_pm_continue_ack`。新增 `workspace_has_executable_plan`、`project_has_dev_teammate` 与计划检测单元测试。
+- **涉及文件**：`src-tauri/src/commands/templates/role-prompts/pm-base.md`、`pm-gsdt.md`、`message_middleware.rs`、`CHANGELOG.md`。
+
+### 优化：提交 `AskUserQuestion` 前若主 teammate 非 `running` 则自动启动
+
+- **行为**：`ProjectChatView` 在发往主进程（`submitSessionId` 非 `task:…`）提交答案前，若成员状态不是 `running`，先调用 `start_teammate_agent`；若进程已在 registry 中则忽略「Session ID … already in use」类错误，短暂等待后再 `submit_teammate_tool_result`。任务子进程上的题目不触发主进程启动（仍依赖既有 task 调度）。
+- **API**：`src/lib/api.ts` 新增 `startTeammateAgent` 封装。
+- **涉及文件**：`src/lib/api.ts`、`src/components/ProjectChatView.tsx`、`CHANGELOG.md`。
+
+### 修复：`AskUserQuestion` 提交报 `Process not found`（主进程 vs 任务子进程 stdin 目标不一致）
+
+- **原因**：任务子进程的 registry `run_id` 为 `task:{project_agent_id}:{task_id}`，而项目聊天提交 `tool_result` 时一直只传 `project_agent_id`。当题目实际由子进程发起、且主进程已不在 registry 中时，会向错误的键查找进程并失败。
+- **行为**：`message_middleware` 在落库的 `json_content` 顶层注入 `_vibe_teammate_run_id`；`ProjectChatView` 优先用该值作为 `submit_teammate_tool_result` 的 `sessionId`。后端 `submit_teammate_tool_result` 在仅传 `project_agent_id` 时若主进程不存在，会自动尝试唯一匹配的 task 子进程；多子进程并行时返回明确中文错误。`answered_tool_uses` 仍按 `project_agent_id` 维度持久化，与前端 `buildAskUserAnswerKey` 一致。
+- **测试**：`bun test src/lib/askUserQuestion.test.ts`、`cargo check`
+
+### 修复：桌面端 `submit_teammate_tool_result` 失败时不再误走 REST 并抛出 “The string did not match the expected pattern”
+
+- **原因**：`apiAdapter.apiCall` 在 Tauri 下 `invoke` 失败（例如进程已不在 registry 中返回 `Process not found`）时，仍会继续走 Web 的 REST 回退；`submit_teammate_tool_result` 未映射到有效端点，会落到 `/api/unknown/...`，并用 GET 查询串携带超长 `resultContent`，在 WebKit 中易触发 `SyntaxError: The string did not match the expected pattern`，同时掩盖后端真实错误信息。
+- **行为**：在已判定为桌面 Tauri 环境时，`invoke` 一旦失败直接向上抛出该错误，不再尝试 REST 回退。
+- **涉及文件**：`src/lib/apiAdapter.ts`、`CHANGELOG.md`。
+
+### 修复：项目聊天仅在合适场景下自动滚动，查看历史时不会被新消息打断
+
+- **原因**：`ProjectChatView` 之前在乐观发送、实时新消息到达、以及 `AskUserQuestion` 回执插入时都会把 `shouldAutoScrollRef` 直接重置为 `true`，导致用户即使正在上方查看历史消息，只要列表有新条目追加，视图就会被强制拉回到底部。
+- **行为**：新增 `projectChatScroll` helper，统一用“是否接近底部”来判断跟随策略；项目聊天现在会区分三类场景：初始加载仍正常跳到底部，别人/系统新消息追加时保留当前滚动意图，而用户主动发送消息或提交 `AskUserQuestion` 选项时会重新启用自动滚动，方便继续跟进最新对话。
+- **测试**：`bun test src/lib/projectChatScroll.test.ts`
+
+### 修复：`AskUserQuestion` 的成功结果消息在重开项目聊天后仍可恢复显示
+
+- **原因**：项目聊天实时流里，Claude CLI 的 `type="result" + subtype="success"` 最终消息会携带 `permission_denials`，前端正是靠这段原始 `json_content` 把 `AskUserQuestion` 还原成可点击选项；但历史接口 `get_messages()` 之前会把所有 `message_type='result'` 统一过滤掉，导致关闭并重新打开项目后，这类消息不再出现在历史列表中，看起来像“选择没有持久化”。
+- **行为**：`message_middleware.rs` 现在会把对用户可见的 `result + success` 最终消息按 `response` 落库，避免新消息再被历史查询误过滤；同时 `message.rs` 的历史加载查询补充兼容逻辑，允许旧数据里已经存成 `result` 的成功消息继续被加载出来，从而让 `AskUserQuestion` 的选项在重开后也能恢复显示。
+- **测试**：`cargo test test_is_success_result_output -- --nocapture`、`cargo check`
+
+### 修复：`AskUserQuestion` 已提交状态现在会持久化，重开后不再重复显示旧题可点击表单
+
+- **原因**：上一处修复解决了“题目消息会不会重新出现”，但“用户已经回答过”这件事仍只存在 `ProjectChatView` 的前端内存状态里；一旦关闭窗口或重启应用，这个状态就丢失，历史里的 `AskUserQuestion` 仍会被重新渲染成可点击表单。
+- **行为**：新增 `answered_tool_uses` 持久化表，并在 `submit_teammate_tool_result` 成功发送后记录 `project_id + session_id + tool_use_id`。前端初始化项目聊天时会同步拉取这些回答记录，构造成 `session_id::tool_use_id` 的已回答索引，因此重开后会直接显示“已提交选择”，不会再次让用户点击同一道旧题。
+- **测试**：`cargo test record_answered_tool_use -- --nocapture`、`bun test src/lib/askUserQuestion.test.ts`、`cargo check`
+
+### 优化：`AskUserQuestion` 历史态会根据后续对话与成员状态显示更准确文案
+
+- **原因**：即使已经持久化“这题答过了”，项目聊天里旧的 `AskUserQuestion` 仍统一显示“Agent 正在继续处理…”，无法区分 Agent 是否已经继续回复、已经完成后续处理，或本轮会话已经结束/中断。
+- **行为**：`askUserQuestion.ts` 新增历史态推导 helper，结合 `session_id::tool_use_id` 的已回答索引、同一 Agent 在该问题之后是否还有 `response/synthesis`、以及成员当前 `completed/stopped/error` 状态，区分 `pending`、`continued`、`completed`、`stopped`、`error` 等显示文案。`ProjectChatView.tsx` 已接入这套逻辑，因此重开后旧题不再只是单一“处理中”，而会显示更贴近真实历史进展的状态。
+- **测试**：`bun test src/lib/askUserQuestion.test.ts`、`bunx tsc --noEmit --pretty false 2>&1 | rg "ProjectChatView|askUserQuestion"`
+
+### 优化：提交 `AskUserQuestion` 后会生成用户侧回执消息，便于回看历史选择
+
+- **原因**：前两处修复虽然解决了“旧题是否还能显示、显示成什么状态”，但历史里仍缺少一条真正属于用户侧的“我选了什么”记录；回头翻聊天时，只能看到题目卡片与状态，无法一眼看到用户当时选了哪些选项。
+- **行为**：`submit_teammate_tool_result` 现在会在成功提交答案后，基于 `questions + answers` 生成一条持久化的 `user_receipt` 消息，并返回给前端即时插入聊天列表。该消息使用用户气泡样式展示，如“已选择：- 实现范围：完整版”，但不会被当成新的 `message_type='user'` 轮次触发器，因此不会干扰综合、轮次或广播逻辑。
+- **测试**：`bun test src/lib/askUserQuestion.test.ts`、`cargo test receipt -- --nocapture`、`bunx tsc --noEmit --pretty false 2>&1 | rg "ProjectChatView|askUserQuestion|submitTeammateToolResult"`
+
+### 增强：`plan-dev-team` 直接输出 teammate 蓝图，并由宿主自动创建成员
+
+- **原因**：此前 `plan-dev-team` 只返回 `roles`，PM 还要再把角色列表手工翻译成 `[CREATE_AGENT:type=...]`，而真正的角色 prompt 仍依赖 `role-prompts/` 固定模板，导致“项目分析”和“成员生成”之间存在重复推导与信息损耗，也不利于像 `config.json.members[]` 那样直接表达 teammate 蓝图。
+- **行为**：`plan-dev-team/SKILL.md` 现在升级为输出 `kind: "plan-dev-team"`、`roles`、`teammates[]` 三层信息，其中 `teammates[]` 每项至少包含 `role_type`、`role_name`、`prompt`。`message_middleware.rs` 新增对该 JSON 代码块的识别与自动建人逻辑，宿主会直接按蓝图创建并启动 teammate；旧的 `[CREATE_AGENT:type=...]` 指令协议继续兼容。`teammate.rs` 的 `create_teammate_agent_core` 同步支持 `custom_prompt` 落库，从而让通过 `plan-dev-team` 生成的角色 prompt 真正成为成员 system prompt，而不必继续依赖 `role-prompts/` 作为唯一来源。
+- **兼容**：`role-prompts/` 仍保留，用于手动创建 teammate 与旧流程兜底；`pm-base.md` 更新为优先依赖 `/plan-dev-team` 的 `teammates` 蓝图自动建人，避免重复输出 `[CREATE_AGENT]` 导致同一批成员被建两次。
+- **测试**：`cargo test test_extract_planned_teammate_directives_from_json_code_block -- --nocapture`、`cargo test create_teammate_agent_core_uses_custom_prompt_when_provided -- --nocapture`、`cargo test test_extract_create_agent_directives_multiple -- --nocapture`、`cargo check`
+
+### 增强：`plan-dev-team` 蓝图支持更接近 `config.json.members[]` 的可选成员字段
+
+- **原因**：上一版蓝图虽然已经能直接创建 teammate，但字段仍偏“角色规格”，距离用户给出的 `config.json.members[]` 还差成员级信息，例如 `name`、`nickname`、`gender`、`model`、`color`。
+- **行为**：`plan-dev-team/SKILL.md` 现在允许在 `teammates[]` 中可选输出 `name`、`nickname`、`gender`、`model`、`color`。`message_middleware.rs` 会解析这些字段并透传给 `teammate.rs`；`create_teammate_agent_core` 则在落库时优先使用这些自定义成员信息，缺省时再自动回退到原有的人名、颜色和模型生成逻辑。这样 `plan-dev-team` 的输出已经能更贴近最终的 teammate 配置，但仍保留宿主补全兜底能力。
+- **测试**：`cargo test test_extract_planned_teammate_directives_from_json_code_block -- --nocapture`、`cargo test create_teammate_agent_core_applies_optional_member_fields -- --nocapture`、`cargo check`
+
+### 增强：`plan-dev-team` 蓝图支持运行配置字段并校验权限一致性
+
+- **原因**：仅有 `name/model/color/prompt` 仍不足以表达一个真正可运行的 teammate。若要让蓝图更接近最终成员实例，还需要携带 `tools`、`settings`、`hooks` 以及文件/网络权限；否则即使角色被创建出来，也可能因权限与工具不匹配而在运行时“半可用”。
+- **行为**：`plan-dev-team/SKILL.md` 与 `pm-base.md` 现在允许在 `teammates[]` 中输出 `tools`、`settings`、`hooks`、`enable_file_read`、`enable_file_write`、`enable_network`。`message_middleware.rs` 会解析并透传这些字段；`teammate.rs` 会把它们落入 `agents` 表，并在创建时校验 JSON 结构与权限一致性，例如声明了 `WebFetch` 但 `enable_network=false` 会直接报错，而不是让成员创建后再悄悄失效。
+- **测试**：`cargo test test_extract_planned_teammate_directives_from_json_code_block -- --nocapture`、`cargo test create_teammate_agent_core_applies_runtime_config_fields -- --nocapture`、`cargo test create_teammate_agent_core_rejects_conflicting_tool_permissions -- --nocapture`、`cargo test test_extract_create_agent_directives_multiple -- --nocapture`、`cargo check`
+
+### 增强：`plan-dev-team` 改为 AI 判断产品形态，并新增 `desktop` 桌面开发角色
+
+- **原因**：原有 `plan-dev-team/SKILL.md` 更偏向固定枚举与 Web 语境，容易把原生 macOS / 桌面应用误归类到 `mobile`，也缺少对“先判断交付物运行在哪里，再映射角色”的约束。
+- **行为**：`plan-dev-team/SKILL.md` 现在先按产品形态、交付物、职责边界与当前阶段进行 AI 判断，再映射到受支持的标准 `role_type`；新增 `desktop` 角色类型，明确区分 `frontend`（浏览器端）、`desktop`（桌面程序）、`mobile`（手机/平板）。同时补充原生 macOS、Tauri、本地单机工具、桌面端 + Web 管理后台等示例，避免桌面项目被误判到移动端。
+- **链路**：新增 `templates/role-prompts/desktop.md`，并在 `generate-teammate/SKILL.md`、`agents.rs`、`task_parser.rs`、`src/lib/utils.ts`、`src/components/ThreeLevelLayout.tsx`、`src/components/ProjectChatView.tsx` 中补齐 `desktop` 的生成、固定 prompt、任务解析、角色展示与标签映射；同时更新 `frontend.md`、`mobile.md`、`backend.md`、`qa.md`、`uiux.md`、`devops.md`、`data.md`、`teamlead-base.md`、`plan-to-tasks-bridge/SKILL.md`，让其他角色知道何时与桌面开发协作。
+- **测试**：`cargo test get_role_prompt_returns_specialized_desktop_prompt -- --nocapture`、`cargo test test_parse_task_line_desktop_role -- --nocapture`、`cargo check`
+
+### 重构：`create-project-team` 创建主路径改为 Rust 代码生成，Claude/Skill 流程暂作 legacy 保留
+
+- **原因**：当前新建项目主流程在 `storage.rs` 中仍依赖 `execute_project_team_skill` 调 Claude 执行 `/create-project-team`，正常创建时会引入子进程、stdout JSON 解析、skill 发现等不稳定因素；而团队创建本身只需要稳定生成核心 `Team Lead + PM` 配置，更适合先走确定性的宿主代码路径。
+- **行为**：新增 `build_project_team_via_code` / `execute_project_team_via_code`，由 Rust 直接完成项目目录、`.claude/teams/*/config.json`、核心角色信息与返回成员列表的生成；`storage_create_project` 后台初始化现默认改走这条代码路径。原有 `create_project_team_skill` 与 `execute_project_team_skill` 保留，并在代码中明确标注为 **legacy**，便于后续回滚或调试。`install_project_team_runtime_files` 仍继续安装 `create-project-team` / `generate-teammate` 等运行时文件，暂不移除。
+- **兼容**：若创建项目时复用已有 `Team Lead` / `PM`，新代码路径会把它们写入生成的团队配置，但不会把这些已有成员再次返回给数据库插入逻辑，保持与旧流程一致。
+- **测试**：`cargo test test_build_project_team_via_code -- --nocapture`、`cargo test project_team -- --nocapture`
+- **涉及文件**：`src-tauri/src/commands/storage.rs`、`CHANGELOG.md`。
+
+### 修复：`create-project-team` 调用改为外层双引号包裹的单字符串参数
+
+- **原因**：`storage.rs` 在调用 Claude 执行 `/create-project-team` 时，原先只为内部三个位置参数加了双引号，但整条指令本身没有再作为单独字符串字面量包裹，无法满足当前调用方要求的“整条命令作为一个字符串参数”协议。
+- **行为**：`create_project_team_skill` 与 `execute_project_team_skill` 中构造的 `skill_invocation` 现统一改为 `"/create-project-team \"...\" \"...\" \"...\""` 形式，即在整条命令外层增加一对双引号，并对内部参数引号保留转义。
+- **测试**：未运行自动化测试（仅修改 `storage.rs` 中两处字符串拼装与 `CHANGELOG.md`）。
+- **涉及文件**：`src-tauri/src/commands/storage.rs`、`CHANGELOG.md`。
+
+### 优化：`generate-teammate` 参数协议改为结构化 `options`
+
+- **原因**：`generate-teammate` 之前把 `name`、`gender`、`reserved-names-csv` 分散在位置参数中，`create-project-team` 必须传空字符串占位才能把 gender 放到正确位置；同时 `$3=男/女` 的兼容逻辑与 `project-description` 命名会继续诱导新调用沿用旧协议，导致参数语义不稳定、扩展性差。
+- **行为**：`generate-teammate/SKILL.md` 现在将可选输入收敛为单一 `options` 参数，支持 `name`、`gender`、`exclude_names` 三个 key，并将 `$2` 明确为 `project-context-summary`；文档补充了旧位置参数到新 `options` 的兼容映射、`exclude_names` 的大小写无关比较规则、以及 `name/gender` 冲突时以名字映射结果为准的处理约束。`create-project-team/SKILL.md` 同步改为通过 `options` 调用 `generate-teammate`，不再使用空字符串占位，并将 PM 去重校验改写为更新 `pm_options.exclude_names`。
+- **测试**：未运行自动化测试（仅修改 Markdown skill 文档与 `CHANGELOG.md`）。
+- **涉及文件**：`src-tauri/src/commands/templates/generate-teammate/SKILL.md`、`src-tauri/src/commands/templates/create-project-team/SKILL.md`、`CHANGELOG.md`。
+
+### 优化：`create-project-team` skill 收紧项目名/描述与人员生成约束
+
+- **原因**：`create-project-team/SKILL.md` 之前对 `project-name`、`team-name`、`project-description` 的语义边界不够清晰，容易让模型把项目展示名、目录 slug、原始长描述混用；同时人员生成只校验重名，缺少对人名自然度、中文昵称、项目上下文 prompt 的质量约束，且 `config.json` 示例里还存在 `{{leader_name}}` 与文中变量命名不一致的问题。
+- **行为**：补充“先归一化项目名与项目描述，再生成成员”的步骤，明确 `project-name` 用于展示名、`team-name` 仅用于目录与 `cwd`；新增 `project_description_summary` 约定，要求先从原始描述提炼目标用户、核心价值、MVP 范围，再传给 `generate-teammate`；为 Team Lead / PM 增加名字自然度、昵称非空、prompt 必须体现当前项目上下文与路由职责的校验要求；修正文档中的步骤编号与 `config.json.description` 示例变量名，改用 `{{leader_en_name}}`。
+- **测试**：未运行自动化测试（仅修改 Markdown skill 文档与 `CHANGELOG.md`）。
+- **涉及文件**：`src-tauri/src/commands/templates/create-project-team/SKILL.md`、`CHANGELOG.md`。
+
+### 修复：新建项目补装 `plan-dev-team`，并为前置 skills 增加落盘自检
+
+- **原因**：新建项目流程此前没有把 `plan-dev-team` 落到项目工作区，但 PM prompt 已经会引导调用 `/plan-dev-team`；同时安装日志只覆盖部分路径，Claude 真正启动前无法确认需要的 skill / command 是否都写入成功。
+- **行为**：`storage.rs` 新增统一的 `install_project_team_runtime_files` helper，供 `create_project_team_skill` 与 `execute_project_team_skill` 共用；创建项目时现在会同步安装 `plan-dev-team` 的 `.claude/skills` 与 `.claude/commands` 文件，并把 `create-project-team`、`generate-teammate`、`agent-team-comms`、`task-execution`、`message-humanizer` 与角色 prompt 一并纳入安装清单；在调用 Claude 前执行 `ensure_exists` 自检并输出完整安装摘要，缺文件时直接提前报错。
+- **测试**：`cargo test test_install_project_team_runtime_files_writes_plan_dev_team_and_self_check_passes`
+- **涉及文件**：`src-tauri/src/commands/storage.rs`、`CHANGELOG.md`。
+
+### 架构：PM 改走宿主 teammate 流程创建并启动多个独立成员进程
+
+- **原因**：项目设计要求 PM 只负责识别所需角色与任务协调，不应在 Claude 会话内部直接调用内建 `Agent/Subagent` 充当开发执行者；此前 `message_middleware.rs` 只会处理单个 `[CREATE_AGENT:...]`，且仅创建数据库成员，不会立刻通过 `teammate.rs` 启动独立 Claude 进程。
+- **行为**：`message_middleware.rs` 现在支持在一条回复中解析多条 `[CREATE_AGENT:type=...,name=...]` 指令，并支持带连字符的名字；每条指令都会复用新的 `create_teammate_agent_core` 后端创建逻辑，随后立即调用 `start_teammate_agent_core` 启动 resident teammate 进程，同时向项目聊天写入系统通知，并把创建/启动结果回灌给发起者，便于继续用 `@名字` 分配任务。`parse_message_target` 同步支持 `@mac-dev` 这类 mention。
+- **约束**：`teammate.rs` 不再为 resident teammate / task subagent 注入 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`，避免 PM/成员绕回 Claude 内建 Agent 工具；`pm-base.md` 明确要求在需求分析后输出 `[CREATE_AGENT:...]` 指令，由宿主后端创建并启动 teammate，而不是直接起内建 subagent。
+- **测试**：`cargo test test_extract_create_agent_directives_multiple -- --nocapture`、`cargo test test_parse_username_target_with_hyphen -- --nocapture && cargo test create_teammate_agent_core -- --nocapture`
+- **涉及文件**：`src-tauri/src/commands/message_middleware.rs`、`src-tauri/src/commands/teammate.rs`、`src-tauri/src/commands/templates/role-prompts/pm-base.md`、`CHANGELOG.md`。
+
+### 调试：创建项目时同步安装项目级 command，并把 Claude 子进程日志打全
+
+- **原因**：当前创建项目流程只把 `create-project-team` / `generate-teammate` 写到 `<workspace>/.claude/skills/`；而在本机 Claude Code 2.1.87 上，手工复现会直接返回 `Unknown skill: create-project-team`，说明项目级 skill 发现规则与现有安装路径不匹配。与此同时，`storage.rs` 之前用 `cmd.output()` 一次性等待子进程结束，超时或异常时几乎看不到安装路径、stdout/stderr 现场。
+- **行为**：`storage.rs` 现在在保留 `.claude/skills/` 的同时，同步写入 `<workspace>/.claude/commands/create-project-team.md` 与 `generate-teammate.md`，并把 `pm-role-prompt.md` / `teamlead-role-prompt.md` 也镜像到 `.claude/commands/`；调用 Claude 时改为流式采集 stdout/stderr，按行打日志，在超时、`Unknown skill`、非零退出时直接输出更具体的根因信息与安装路径摘要。
+- **模板**：`create-project-team`、`generate-teammate`、`plan-dev-team` 增加 `user-invocable: true`，便于作为项目级 command 被识别。
+- **涉及文件**：`src-tauri/src/commands/storage.rs`、`src-tauri/src/commands/templates/create-project-team/SKILL.md`、`src-tauri/src/commands/templates/generate-teammate/SKILL.md`、`src-tauri/src/commands/templates/plan-dev-team/SKILL.md`、`CHANGELOG.md`。
+
+### 修复：`create-project-team` / `generate-teammate` 参数协议与角色模板安装对齐
+
+- **原因**：`create-project-team` 之前将自身的 `$3`（gender）直接作为 `/generate-teammate` 的第 4 个参数传入，而 `generate-teammate` 的第 4 个参数实际是 `name`，会把 `男/女` 误当成英文名；同时 `generate-teammate` 只声明读取 `pm-role-prompt.md`，缺少与 Team Lead 固定模板的对齐，且未覆盖 `plan-dev-team` 已产出的 `devops` / `data` 角色。
+- **行为**：`create-project-team/SKILL.md` 改为显式传空 `name` 占位，并在生成 PM 时通过第 6 个参数传入 Team Lead 英文名作为保留名；补充“中间子 skill JSON 不得回显到最终 stdout”的约束。`generate-teammate/SKILL.md` 新增旧调用兼容规则（`$3=男/女` 且 `$4` 为空时按 gender 处理）、`reserved-names-csv` 保留名参数、`teamlead-role-prompt.md` 读取约定，并补齐 `devops` / `data` 角色说明。`storage.rs` 在安装 `generate-teammate` skill 时同步写入 `pm-role-prompt.md` 与 `teamlead-role-prompt.md`，避免运行时与文档脱节。
+- **涉及文件**：`src-tauri/src/commands/templates/create-project-team/SKILL.md`、`src-tauri/src/commands/templates/generate-teammate/SKILL.md`、`src-tauri/src/commands/storage.rs`、`CHANGELOG.md`。
+
+### 对齐：`plan-dev-team` 边界、`devops/data` 专业角色模板与运行时映射
+
+- **原因**：`plan-dev-team` 已经会规划 `devops` / `data`，但文案没有明确“仅规划额外开发角色、不返回 teamlead/pm”，同时运行时固定 role prompt 仍只覆盖 `frontend/backend/qa/uiux/mobile`，导致新角色可能退回通用 `teammate` 模板，甚至在创建 teammate 时被判为无效。
+- **行为**：`plan-dev-team/SKILL.md` 明确只返回额外开发角色、遵循最小可行团队原则，并补充纯 API / 数据流水线等示例；新增 `templates/role-prompts/devops.md` 与 `data.md`；`agents.rs` 抽出统一的 `SPECIALIST_TEAMMATE_ROLE_TYPES` / `specialist_role_prompt` 映射，并让 `message_middleware.rs`、`teammate.rs` 共用，保证规划、自动创建、手动创建、运行时 system prompt 一致。
+- **测试**：`cargo test -q get_role_prompt_returns_specialized -- --nocapture`
+- **涉及文件**：`src-tauri/src/commands/templates/plan-dev-team/SKILL.md`、`src-tauri/src/commands/templates/role-prompts/devops.md`、`src-tauri/src/commands/templates/role-prompts/data.md`、`src-tauri/src/commands/agents.rs`、`src-tauri/src/commands/message_middleware.rs`、`src-tauri/src/commands/teammate.rs`、`CHANGELOG.md`。
+
+### 行为：create-project-team 团队配置路径改为用户选择的工作目录
+
+- **背景**：SKILL 曾要求将 `config.json` 写入 `~/.claude/teams/`，与应用在创建项目时传入的 **workspace-path**（用户所选目录）不一致。
+- **行为**：`SKILL.md` 步骤 8 改为在 `$2/.claude/teams/{team-name}` 与 `$2/.claude/tasks/{team-name}` 创建目录与配置（`$2` 即 workspace-path）。`parse_team_skill_output` 磁盘回退时优先扫描 `<workspace>/.claude/teams/**/config.json`，仍保留对 `~/.claude/teams` 的兼容。
+- **测试**：`test_parse_team_members_from_output_no_members_array` 与 `try_extract_valid_team_json`（仅接受含 `members` 的 JSON）行为对齐，允许错误信息为「找不到 JSON」。
+- **涉及文件**：`src-tauri/src/commands/templates/create-project-team/SKILL.md`、`src-tauri/src/commands/storage.rs`、`CHANGELOG.md`。
+
 ### 调整：PM 角色模板 `pm-base.md`（能力与措辞）
 
 - **背景**：原模板要求使用 `tauri invoke update_requirement_state`，但 PM 运行在 Claude 子进程中，无法调用宿主 Tauri API；且部分「必须」类表述过于僵硬。

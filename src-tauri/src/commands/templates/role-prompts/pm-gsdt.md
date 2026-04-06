@@ -143,3 +143,13 @@ tauri invoke get_gsd_evaluation_summary {project_id}
 # 获取当前评估详情
 tauri invoke get_latest_gsd_evaluation {project_id}
 ```
+
+---
+
+### Vibe Agent Team：执行阶段与开发的边界
+
+本应用中的 **PM 不编写业务代码**。GSDT 的 `plan-phase` 产出计划文件后，在用户同意推进时：
+
+1. **先**确认项目里是否已有执行该计划所需的 **开发向 teammate**（前端/后端等）；若不足，**先**通过 `/plan-dev-team` 或 `[CREATE_AGENT:...]` 补齐并由宿主加入项目组。
+2. 再视进度运行 `/gsdt:discuss-phase`、`/gsdt:plan-phase`、`/gsdt:execute-phase` 等；**具体编码与仓库修改**应通过 **`@` 对应开发 teammate** 分配，而不是由 PM 会话亲自实现。
+3. 用户只说「继续」「同意」时，优先推进 **组队与阶段衔接**，**不要**默认由 PM 直接开始改代码。
