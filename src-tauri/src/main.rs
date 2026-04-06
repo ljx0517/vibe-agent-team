@@ -8,28 +8,28 @@ mod process;
 
 use checkpoint::state::CheckpointState;
 use commands::agents::{
-    cleanup_finished_processes, create_agent, delete_agent, execute_agent, export_agent,
-    export_agent_to_file, fetch_github_agent_content, fetch_github_agents,
-    get_agent, get_agent_run, get_agent_run_with_real_time_metrics, get_claude_binary_path,
-    get_live_session_output, get_session_output, get_session_status, import_agent,
-    import_agent_from_file, import_agent_from_github, init_database, kill_agent_session,
-    list_agent_runs, list_agent_runs_with_metrics, list_agents, list_claude_installations, list_teamleads, list_pms,
-    list_project_agents, list_running_sessions, load_agent_session_history, set_claude_binary_path,
-    stream_session_output, update_agent, add_agent_to_project, is_agent_in_project,
-    update_project_agent_session, get_project_agent_session, AgentDb,
+    AgentDb, add_agent_to_project, cleanup_finished_processes, create_agent, delete_agent,
+    execute_agent, export_agent, export_agent_to_file, fetch_github_agent_content,
+    fetch_github_agents, get_agent, get_agent_run, get_agent_run_with_real_time_metrics,
+    get_claude_binary_path, get_live_session_output, get_project_agent_session, get_session_output,
+    get_session_status, import_agent, import_agent_from_file, import_agent_from_github,
+    init_database, is_agent_in_project, kill_agent_session, list_agent_runs,
+    list_agent_runs_with_metrics, list_agents, list_claude_installations, list_pms,
+    list_project_agents, list_running_sessions, list_teamleads, load_agent_session_history,
+    set_claude_binary_path, stream_session_output, update_agent, update_project_agent_session,
 };
 use commands::claude::{
-    cancel_claude_execution, check_auto_checkpoint, check_claude_version, cleanup_old_checkpoints,
-    clear_checkpoint_manager, continue_claude_code, create_checkpoint, create_project,
-    execute_claude_code, find_claude_md_files, fork_from_checkpoint, get_checkpoint_diff,
-    get_checkpoint_settings, get_checkpoint_state_stats, get_claude_session_output,
-    get_claude_settings, get_home_directory, get_hooks_config, get_project_sessions,
-    get_recently_modified_files, get_session_timeline, get_system_prompt, list_checkpoints,
-    list_directory_contents, list_projects, list_running_claude_sessions, load_session_history,
-    open_new_session, read_claude_md_file, restore_checkpoint, resume_claude_code,
-    save_claude_md_file, save_claude_settings, save_system_prompt, search_files,
-    track_checkpoint_message, track_session_messages, update_checkpoint_settings,
-    update_hooks_config, validate_hook_command, ClaudeProcessState,
+    ClaudeProcessState, cancel_claude_execution, check_auto_checkpoint, check_claude_version,
+    cleanup_old_checkpoints, clear_checkpoint_manager, continue_claude_code, create_checkpoint,
+    create_project, execute_claude_code, find_claude_md_files, fork_from_checkpoint,
+    get_checkpoint_diff, get_checkpoint_settings, get_checkpoint_state_stats,
+    get_claude_session_output, get_claude_settings, get_home_directory, get_hooks_config,
+    get_project_sessions, get_recently_modified_files, get_session_timeline, get_system_prompt,
+    list_checkpoints, list_directory_contents, list_projects, list_running_claude_sessions,
+    load_session_history, open_new_session, read_claude_md_file, restore_checkpoint,
+    resume_claude_code, save_claude_md_file, save_claude_settings, save_system_prompt,
+    search_files, track_checkpoint_message, track_session_messages, update_checkpoint_settings,
+    update_hooks_config, validate_hook_command,
 };
 use commands::mcp::{
     mcp_add, mcp_add_from_claude_desktop, mcp_add_json, mcp_get, mcp_get_server_status, mcp_list,
@@ -37,52 +37,51 @@ use commands::mcp::{
     mcp_serve, mcp_test_connection,
 };
 
-use commands::providers::{delete_provider, list_providers, upsert_provider};
-use commands::proxy::{apply_proxy_settings, get_proxy_settings, save_proxy_settings};
-use commands::storage::{
-    check_directory_status, storage_create_project, storage_list_projects, storage_set_project_gsdt_enabled,
-    create_workspace_marker, storage_delete_row, storage_delete_rows, storage_execute_sql, storage_insert_row,
-    storage_list_tables, storage_read_table, storage_reset_database, storage_update_row,
-    create_project_team_skill, complete_project_initialization,
-    storage_list_preset_projects, storage_create_preset_project,
+use commands::gsd_evaluation::{
+    add_gsd_evaluation_review, finalize_gsd_evaluation, generate_gsd_discussion_broadcast,
+    generate_gsd_evaluation_broadcast, generate_teamlead_evaluation_request, get_gsd_evaluation,
+    get_gsd_evaluation_reviews, get_gsd_evaluation_summary, get_latest_gsd_evaluation,
+    has_pending_gsd_evaluation, start_gsd_discussion, start_gsd_evaluation,
 };
-use commands::usage::{
-    get_session_stats, get_usage_by_date_range, get_usage_details, get_usage_stats,
-};
-use commands::teammate::{
-    get_project_member_statuses, get_teammate_status, send_to_teammate, start_teammate_agent,
-    stop_teammate_agent, submit_teammate_tool_result,
+use commands::gsdt::{
+    clear_gsdt_session, get_unfinished_gsdt_sessions, gsdt_execute_phase, list_gsdt_plans,
 };
 use commands::message::{
     get_messages, get_preset_project_token_usage, save_message_response, send_message,
 };
-use commands::tasks::{
-    list_tasks, create_task, update_task, delete_task,
-    confirm_task, interrupt_task, move_task, complete_testing, trigger_parse_tasks,
-    batch_confirm_tasks, assign_task,
-};
-use commands::gsdt::{list_gsdt_plans, gsdt_execute_phase, get_unfinished_gsdt_sessions, clear_gsdt_session};
-use commands::gsd_evaluation::{
-    start_gsd_evaluation, get_gsd_evaluation, get_latest_gsd_evaluation,
-    add_gsd_evaluation_review, get_gsd_evaluation_reviews,
-    finalize_gsd_evaluation, generate_gsd_evaluation_broadcast,
-    generate_teamlead_evaluation_request, has_pending_gsd_evaluation,
-    get_gsd_evaluation_summary, start_gsd_discussion,
-    generate_gsd_discussion_broadcast,
-};
+use commands::providers::{delete_provider, list_providers, upsert_provider};
+use commands::proxy::{apply_proxy_settings, get_proxy_settings, save_proxy_settings};
 use commands::requirements::{
-    create_requirement_state, get_requirement_state, update_requirement_state,
-    trigger_gsd_for_requirement, add_requirement_review, get_requirement_reviews,
-    start_requirement_review, get_current_review_round,
-    generate_review_broadcast_content, finalize_requirements, trigger_gsd_after_finalized,
-    check_gsd_ready,
+    add_requirement_review, check_gsd_ready, create_requirement_state, finalize_requirements,
+    generate_review_broadcast_content, get_current_review_round, get_requirement_reviews,
+    get_requirement_state, start_requirement_review, trigger_gsd_after_finalized,
+    trigger_gsd_for_requirement, update_requirement_state,
+};
+use commands::storage::{
+    check_directory_status, complete_project_initialization, create_project_team_skill,
+    create_workspace_marker, storage_create_preset_project, storage_create_project,
+    storage_delete_row, storage_delete_rows, storage_execute_sql, storage_insert_row,
+    storage_list_preset_projects, storage_list_projects, storage_list_tables, storage_read_table,
+    storage_reset_database, storage_set_project_gsdt_enabled, storage_update_row,
+};
+use commands::tasks::{
+    assign_task, batch_confirm_tasks, complete_testing, confirm_task, create_task, delete_task,
+    interrupt_task, list_tasks, move_task, trigger_parse_tasks, update_task,
+};
+use commands::teammate::{
+    create_teammate_agent, get_answered_tool_uses, get_project_member_statuses,
+    get_teammate_status, send_to_teammate, start_teammate_agent, stop_teammate_agent,
+    submit_teammate_tool_result,
+};
+use commands::usage::{
+    get_session_stats, get_usage_by_date_range, get_usage_details, get_usage_stats,
 };
 use process::ProcessRegistryState;
 use std::sync::Mutex;
-use tauri::{Manager, Listener};
+use tauri::{Listener, Manager};
 
 #[cfg(target_os = "macos")]
-use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
+use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy};
 
 fn main() {
     // Initialize logger
@@ -160,14 +159,16 @@ fn main() {
                  assignee_agent_name=NULL, assignee_agent_icon=NULL
                  WHERE status='in_progress'",
                 [],
-            ).ok();
+            )
+            .ok();
             // testing tasks keep their status but lose stale QA assignee → buttons re-enabled
             conn.execute(
                 "UPDATE tasks SET assignee_agent_id=NULL, assignee_project_agent_id=NULL,
                  assignee_agent_name=NULL, assignee_agent_icon=NULL
                  WHERE status='testing' AND assignee_project_agent_id IS NOT NULL",
                 [],
-            ).ok();
+            )
+            .ok();
 
             app.manage(AgentDb(std::sync::Arc::new(Mutex::new(conn))));
 
@@ -240,7 +241,11 @@ fn main() {
                 let registry = app_handle.state::<ProcessRegistryState>();
                 if let Ok(processes) = registry.0.get_all_running_processes() {
                     for process_info in processes {
-                        log::info!("Killing process: {} (PID: {})", process_info.run_id, process_info.pid);
+                        log::info!(
+                            "Killing process: {} (PID: {})",
+                            process_info.run_id,
+                            process_info.pid
+                        );
                         let _ = std::process::Command::new("kill")
                             .arg("-9")
                             .arg(process_info.pid.to_string())
@@ -380,8 +385,10 @@ fn main() {
             save_proxy_settings,
             // Teammate Agent
             start_teammate_agent,
+            create_teammate_agent,
             send_to_teammate,
             submit_teammate_tool_result,
+            get_answered_tool_uses,
             stop_teammate_agent,
             get_teammate_status,
             get_project_member_statuses,

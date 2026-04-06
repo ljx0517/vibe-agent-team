@@ -3,7 +3,7 @@ use chrono;
 use dirs;
 use log::{debug, error, info, warn};
 use reqwest;
-use rusqlite::{params, Connection, Result as SqliteResult};
+use rusqlite::{Connection, Result as SqliteResult, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::io::{BufRead, BufReader};
@@ -37,12 +37,12 @@ pub struct Agent {
     pub system_prompt: String,
     pub default_task: Option<String>,
     pub model: String,
-    pub tools: Option<String>,       // JSON array of tools
+    pub tools: Option<String>, // JSON array of tools
     pub enable_file_read: bool,
     pub enable_file_write: bool,
     pub enable_network: bool,
-    pub hooks: Option<String>, // JSON string of hooks configuration
-    pub settings: Option<String>, // JSON string of agent settings
+    pub hooks: Option<String>,     // JSON string of hooks configuration
+    pub settings: Option<String>,  // JSON string of agent settings
     pub role_type: Option<String>, // "teamlead" or "teammate"
     pub created_at: String,
     pub updated_at: String,
@@ -238,7 +238,8 @@ pub async fn get_agent_run_with_metrics(run: AgentRun) -> AgentRunWithMetrics {
 
 /// 判断当前是否为测试环境（通过环境变量，便于真实调用 LLM 的测试使用独立测试 DB）
 fn is_test_run() -> bool {
-    std::env::var("VIBE_AGENT_TEAM_TEST").is_ok() || std::env::var("VIBE_AGENT_TEAM_TEST_DB").is_ok()
+    std::env::var("VIBE_AGENT_TEAM_TEST").is_ok()
+        || std::env::var("VIBE_AGENT_TEAM_TEST_DB").is_ok()
 }
 
 /// 返回当前应使用的数据库文件路径。测试模式下使用独立测试 DB，不触碰正式数据。
@@ -472,10 +473,7 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         [],
     );
     let _ = conn.execute("ALTER TABLE projects ADD COLUMN preset_id TEXT", []);
-    let _ = conn.execute(
-        "ALTER TABLE projects ADD COLUMN init_error TEXT",
-        [],
-    );
+    let _ = conn.execute("ALTER TABLE projects ADD COLUMN init_error TEXT", []);
 
     // Create messages table
     conn.execute(
@@ -490,6 +488,20 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
             json_content TEXT,
             message_type TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS answered_tool_uses (
+            project_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            tool_use_id TEXT NOT NULL,
+            result_content TEXT NOT NULL,
+            is_error INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (project_id, session_id, tool_use_id),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         )",
         [],
@@ -532,16 +544,10 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
     )?;
 
     // Migration: add touches_files column if it doesn't exist
-    let _ = conn.execute(
-        "ALTER TABLE tasks ADD COLUMN touches_files TEXT",
-        [],
-    );
+    let _ = conn.execute("ALTER TABLE tasks ADD COLUMN touches_files TEXT", []);
 
     // Migration: add wave column if it doesn't exist
-    let _ = conn.execute(
-        "ALTER TABLE tasks ADD COLUMN wave INTEGER",
-        [],
-    );
+    let _ = conn.execute("ALTER TABLE tasks ADD COLUMN wave INTEGER", []);
 
     conn.execute(
         "CREATE TRIGGER IF NOT EXISTS update_task_timestamp
@@ -574,7 +580,10 @@ pub fn init_database_with_path(db_path: &std::path::Path) -> SqliteResult<Connec
         )",
         [],
     )?;
-    let _ = conn.execute("ALTER TABLE gsd_assignments ADD COLUMN touches_files TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE gsd_assignments ADD COLUMN touches_files TEXT",
+        [],
+    );
 
     // Requirement states: tracks requirement gathering workflow
     // States: init -> collecting -> reviewing -> finalized
@@ -697,7 +706,9 @@ pub async fn list_agents(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
                 color: row.get(3)?,
                 nickname: row.get(4)?,
                 gender: row.get(5)?,
-                agent_type: row.get::<_, String>(6).unwrap_or_else(|_| "general-purpose".to_string()),
+                agent_type: row
+                    .get::<_, String>(6)
+                    .unwrap_or_else(|_| "general-purpose".to_string()),
                 system_prompt: row.get(7)?,
                 default_task: row.get(8)?,
                 model: row
@@ -725,8 +736,6 @@ pub async fn list_agents(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
     Ok(agents)
 }
 
-
-
 /// Create a new agent
 /// List teamlead agents (role_type = 'teamlead')
 #[tauri::command]
@@ -745,7 +754,9 @@ pub async fn list_teamleads(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String
                 color: row.get(3)?,
                 nickname: row.get(4)?,
                 gender: row.get(5)?,
-                agent_type: row.get::<_, String>(6).unwrap_or_else(|_| "general-purpose".to_string()),
+                agent_type: row
+                    .get::<_, String>(6)
+                    .unwrap_or_else(|_| "general-purpose".to_string()),
                 system_prompt: row.get(7)?,
                 default_task: row.get(8)?,
                 model: row
@@ -789,7 +800,9 @@ pub async fn list_pms(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
                 color: row.get(3)?,
                 nickname: row.get(4)?,
                 gender: row.get(5)?,
-                agent_type: row.get::<_, String>(6).unwrap_or_else(|_| "general-purpose".to_string()),
+                agent_type: row
+                    .get::<_, String>(6)
+                    .unwrap_or_else(|_| "general-purpose".to_string()),
                 system_prompt: row.get(7)?,
                 default_task: row.get(8)?,
                 model: row
@@ -882,7 +895,10 @@ fn clone_repo_for_agent(url: &str, branch: &str, dest_path: &Path) -> Result<(),
     let dest_path = dest_path.to_path_buf();
     if dest_path.exists() {
         if dest_path.join(".git").exists() {
-            log::info!("clone_repo_for_agent: path already exists and is git repo, skipping: {:?}", dest_path);
+            log::info!(
+                "clone_repo_for_agent: path already exists and is git repo, skipping: {:?}",
+                dest_path
+            );
             return Ok(());
         }
         return Err(format!(
@@ -896,7 +912,14 @@ fn clone_repo_for_agent(url: &str, branch: &str, dest_path: &Path) -> Result<(),
     let url = url.to_string();
     let branch = branch.to_string();
     let output = StdCommand::new("git")
-        .args(["clone", "-b", &branch, "--", &url, dest_path.to_str().unwrap_or("")])
+        .args([
+            "clone",
+            "-b",
+            &branch,
+            "--",
+            &url,
+            dest_path.to_str().unwrap_or(""),
+        ])
         .output()
         .map_err(|e| format!("执行 git clone 失败: {}", e))?;
     if !output.status.success() {
@@ -936,7 +959,11 @@ pub async fn add_agent_to_project(
 
     // Enforce unique name per project: get agent name and check no other member has it
     let agent_name: String = conn
-        .query_row("SELECT name FROM agents WHERE id = ?1", params![agent_id], |row| row.get(0))
+        .query_row(
+            "SELECT name FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )
         .map_err(|e| {
             if let rusqlite::Error::QueryReturnedNoRows = e {
                 "Agent not found".to_string()
@@ -952,8 +979,13 @@ pub async fn add_agent_to_project(
     }
 
     let project_agent_uuid = Uuid::new_v4().to_string();
-    log::info!("[PIPELINE] add_agent_to_project: project={}, agent_id={}, agent_name={}, project_agent_id={}",
-        project_id, agent_id, agent_name, project_agent_uuid);
+    log::info!(
+        "[PIPELINE] add_agent_to_project: project={}, agent_id={}, agent_name={}, project_agent_id={}",
+        project_id,
+        agent_id,
+        agent_name,
+        project_agent_uuid
+    );
 
     // Insert into project_agents table
     let result = conn.execute(
@@ -961,17 +993,27 @@ pub async fn add_agent_to_project(
         params![project_agent_uuid, project_id, agent_id, project_prompt, git_repo, git_branch],
     );
     match result {
-        Ok(rows) => log::info!("add_agent_to_project: inserted {} rows, id={}", rows, project_agent_uuid),
+        Ok(rows) => log::info!(
+            "add_agent_to_project: inserted {} rows, id={}",
+            rows,
+            project_agent_uuid
+        ),
         Err(e) => log::error!("add_agent_to_project: failed to insert: {}", e),
     }
 
     // Auto-clone when git_repo and git_branch are set
     let (git_repo, git_branch) = match (git_repo.as_deref(), git_branch.as_deref()) {
-        (Some(r), Some(b)) if !r.trim().is_empty() && !b.trim().is_empty() => (r.trim().to_string(), b.trim().to_string()),
+        (Some(r), Some(b)) if !r.trim().is_empty() && !b.trim().is_empty() => {
+            (r.trim().to_string(), b.trim().to_string())
+        }
         _ => return Ok(()),
     };
     let working_dir: String = conn
-        .query_row("SELECT working_dir FROM projects WHERE id = ?1", params![&project_id], |row| row.get(0))
+        .query_row(
+            "SELECT working_dir FROM projects WHERE id = ?1",
+            params![&project_id],
+            |row| row.get(0),
+        )
         .map_err(|e| format!("项目不存在或无 working_dir: {}", e))?;
     let dir_name = compute_agent_work_dir_name(&git_branch, &agent_name);
     let agent_work_dir = Path::new(&working_dir).join(&dir_name);
@@ -987,7 +1029,10 @@ pub async fn add_agent_to_project(
         params![&agent_work_dir_str, &project_agent_uuid],
     )
     .map_err(|e| e.to_string())?;
-    log::info!("add_agent_to_project: cloned repo to work_dir={}", agent_work_dir_str);
+    log::info!(
+        "add_agent_to_project: cloned repo to work_dir={}",
+        agent_work_dir_str
+    );
 
     Ok(())
 }
@@ -1011,7 +1056,10 @@ pub async fn update_project_agent_session(
             if rows == 0 {
                 return Err(format!("Project agent not found: {}", project_agent_id));
             }
-            log::info!("Updated session_id for project_agent_id={}", project_agent_id);
+            log::info!(
+                "Updated session_id for project_agent_id={}",
+                project_agent_id
+            );
         }
         Err(e) => {
             log::error!("Failed to update session_id: {}", e);
@@ -1043,10 +1091,7 @@ pub async fn get_project_agent_session(
 
 /// Check if an agent belongs to any project
 #[tauri::command]
-pub async fn is_agent_in_project(
-    db: State<'_, AgentDb>,
-    agent_id: String,
-) -> Result<bool, String> {
+pub async fn is_agent_in_project(db: State<'_, AgentDb>, agent_id: String) -> Result<bool, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     let count: i32 = conn
@@ -1079,7 +1124,7 @@ pub async fn list_project_agents(
              FROM agents a
              INNER JOIN project_agents pa ON a.id = pa.agent_id
              WHERE pa.project_id = ?1
-             ORDER BY a.created_at DESC"
+             ORDER BY a.created_at DESC",
         )
         .map_err(|e| e.to_string())?;
 
@@ -1757,7 +1802,10 @@ async fn spawn_agent_system(
                                     ) {
                                         Ok(rows) => {
                                             if rows > 0 {
-                                                info!("✅ Updated agent run {} with session ID immediately", run_id_for_stdout);
+                                                info!(
+                                                    "✅ Updated agent run {} with session ID immediately",
+                                                    run_id_for_stdout
+                                                );
                                             }
                                         }
                                         Err(e) => {
@@ -2483,7 +2531,11 @@ pub async fn list_claude_installations(
 pub fn pm_role_prompt(gsdt_enabled: bool) -> String {
     let base = include_str!("templates/role-prompts/pm-base.md");
     if gsdt_enabled {
-        format!("{}{}", base, include_str!("templates/role-prompts/pm-gsdt.md"))
+        format!(
+            "{}{}",
+            base,
+            include_str!("templates/role-prompts/pm-gsdt.md")
+        )
     } else {
         base.to_string()
     }
@@ -2493,7 +2545,11 @@ pub fn pm_role_prompt(gsdt_enabled: bool) -> String {
 pub fn teamlead_role_prompt(gsdt_enabled: bool) -> String {
     let base = include_str!("templates/role-prompts/teamlead-base.md");
     if gsdt_enabled {
-        format!("{}{}", base, include_str!("templates/role-prompts/teamlead-gsdt.md"))
+        format!(
+            "{}{}",
+            base,
+            include_str!("templates/role-prompts/teamlead-gsdt.md")
+        )
     } else {
         base.to_string()
     }
@@ -2538,17 +2594,37 @@ pub fn apply_gsdt_policy_to_stored_prompt(
     format!("{}{}", prefix, stripped)
 }
 
+/// Specialist teammate role types that have dedicated fixed prompt templates.
+pub(crate) const SPECIALIST_TEAMMATE_ROLE_TYPES: &[&str] = &[
+    "frontend",
+    "desktop",
+    "backend",
+    "qa",
+    "uiux",
+    "mobile",
+    "devops",
+    "data",
+];
+
+/// Returns the dedicated fixed role prompt for specialist teammate roles.
+pub(crate) fn specialist_role_prompt(role_type: &str) -> Option<&'static str> {
+    match role_type {
+        "frontend" => Some(include_str!("templates/role-prompts/frontend.md")),
+        "desktop" => Some(include_str!("templates/role-prompts/desktop.md")),
+        "mobile" => Some(include_str!("templates/role-prompts/mobile.md")),
+        "backend" => Some(include_str!("templates/role-prompts/backend.md")),
+        "qa" => Some(include_str!("templates/role-prompts/qa.md")),
+        "uiux" => Some(include_str!("templates/role-prompts/uiux.md")),
+        "devops" => Some(include_str!("templates/role-prompts/devops.md")),
+        "data" => Some(include_str!("templates/role-prompts/data.md")),
+        _ => None,
+    }
+}
+
 /// Returns the fixed role prompt for the given role_type, embedded at compile time.
 /// Note: `pm` and `teamlead` are composed via [`pm_role_prompt`] / [`teamlead_role_prompt`]; not returned here.
 fn get_role_prompt(role_type: &str) -> &'static str {
-    match role_type {
-        "frontend" => include_str!("templates/role-prompts/frontend.md"),
-        "mobile"   => include_str!("templates/role-prompts/mobile.md"),
-        "backend"  => include_str!("templates/role-prompts/backend.md"),
-        "qa"       => include_str!("templates/role-prompts/qa.md"),
-        "uiux"     => include_str!("templates/role-prompts/uiux.md"),
-        _          => include_str!("templates/role-prompts/teammate.md"),
-    }
+    specialist_role_prompt(role_type).unwrap_or(include_str!("templates/role-prompts/teammate.md"))
 }
 
 /// Combines the agent's personal system prompt from DB with the fixed role prompt template.
@@ -2562,7 +2638,11 @@ fn build_system_prompt(agent_system_prompt: &str, role_type: &str) -> String {
     if agent_system_prompt.trim().is_empty() {
         role_prompt
     } else {
-        format!("{}\n\n---\n\n{}", agent_system_prompt.trim_end(), role_prompt)
+        format!(
+            "{}\n\n---\n\n{}",
+            agent_system_prompt.trim_end(),
+            role_prompt
+        )
     }
 }
 
@@ -3000,4 +3080,48 @@ async fn create_agent_internal(
         .map_err(|e| e.to_string())?;
 
     Ok(agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_role_prompt;
+
+    #[test]
+    fn get_role_prompt_returns_specialized_desktop_prompt() {
+        let prompt = get_role_prompt("desktop");
+        assert!(
+            prompt.contains("Desktop Developer"),
+            "expected Desktop-specific prompt, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Teammate（团队成员）"),
+            "desktop should not fall back to generic teammate prompt"
+        );
+    }
+
+    #[test]
+    fn get_role_prompt_returns_specialized_devops_prompt() {
+        let prompt = get_role_prompt("devops");
+        assert!(
+            prompt.contains("DevOps"),
+            "expected DevOps-specific prompt, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Teammate（团队成员）"),
+            "devops should not fall back to generic teammate prompt"
+        );
+    }
+
+    #[test]
+    fn get_role_prompt_returns_specialized_data_prompt() {
+        let prompt = get_role_prompt("data");
+        assert!(
+            prompt.contains("Data"),
+            "expected Data-specific prompt, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Teammate（团队成员）"),
+            "data should not fall back to generic teammate prompt"
+        );
+    }
 }

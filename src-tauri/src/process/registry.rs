@@ -131,26 +131,36 @@ pub fn build_user_message(text: &str) -> String {
     build_claude_message(&parsed).to_string()
 }
 
-/// Build a stream-json `user` message carrying a single `tool_result` block (for teammate stdin).
+/// Build a stream-json `user` message carrying the AskUserQuestion `tool_result` plus a
+/// same-turn fallback text block (for teammate stdin).
 ///
 /// **Parity with Agent SDK:** In `@anthropic-ai/claude-agent-sdk`, `AskUserQuestion` is satisfied inside
 /// [`canUseTool`](https://platform.claude.com/docs/en/agent-sdk/user-input) by returning
 /// `PermissionResultAllow` with `updated_input: { questions, answers }`. This app runs the **Claude Code
 /// CLI** as a subprocess (no in-process `canUseTool`), so we deliver the same payload as the string body
-/// of `tool_result` after the user answers in the project chat UI.
+/// of `tool_result` after the user answers in the project chat UI. For the CLI `permission_denials`
+/// path, we also append a plain-text explanation in the SAME user turn so the model sees one
+/// continuation rather than two separate user messages.
 ///
 /// `content` is typically JSON: `{"questions":[...],"answers":{ "<question text>": "<label(s)>" }}`, or an error string.
 pub fn build_tool_result_message(tool_use_id: &str, content: &str, is_error: bool) -> String {
+    let mut blocks = vec![serde_json::json!({
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "content": content,
+        "is_error": is_error
+    })];
+    if !is_error {
+        blocks.push(serde_json::json!({
+            "type": "text",
+            "text": build_ask_user_question_followup_user_text(tool_use_id, content)
+        }));
+    }
     serde_json::json!({
         "type": "user",
         "message": {
             "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": tool_use_id,
-                "content": content,
-                "is_error": is_error
-            }]
+            "content": blocks
         }
     })
     .to_string()
@@ -387,6 +397,20 @@ impl ProcessRegistry {
         let prefix = format!("task:{}:", project_agent_id);
         Ok(processes.contains_key(project_agent_id)
             || processes.keys().any(|k| k.starts_with(&prefix)))
+    }
+
+    /// Registered task subagent run_ids for this teammate (`task:{project_agent_id}:{task_id}`).
+    pub fn find_task_subagent_run_ids_for_project_agent(
+        &self,
+        project_agent_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let prefix = format!("task:{}:", project_agent_id);
+        let processes = self.processes.lock().map_err(|e| e.to_string())?;
+        Ok(processes
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect())
     }
 
     /// Register a new running agent process
@@ -1157,6 +1181,13 @@ mod tests {
         assert_eq!(v["message"]["content"][0]["tool_use_id"], "tool-use-id-7");
         assert_eq!(v["message"]["content"][0]["content"], body);
         assert_eq!(v["message"]["content"][0]["is_error"], false);
+        assert_eq!(v["message"]["content"][1]["type"], "text");
+        let followup = v["message"]["content"][1]["text"]
+            .as_str()
+            .expect("followup text");
+        assert!(followup.contains("tool-use-id-7"));
+        assert!(followup.contains("结构化 JSON"));
+        assert!(followup.contains(body));
     }
 
     #[test]

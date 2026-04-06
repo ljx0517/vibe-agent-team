@@ -1,14 +1,18 @@
-use super::agents::{is_agent_name_unique_in_project, pm_role_prompt, teamlead_role_prompt, AgentDb};
+use super::agents::{
+    AgentDb, is_agent_name_unique_in_project, pm_role_prompt, teamlead_role_prompt,
+};
 use super::name_generator::{get_random_color, random_english_name};
+use super::teammate::create_command_with_env;
 use anyhow::Result;
-use rusqlite::{params, types::ValueRef, Connection, Result as SqliteResult};
+use rusqlite::{Connection, Result as SqliteResult, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value as JsonValue};
+use serde_json::{Map, Value as JsonValue, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 /// Represents metadata about a database table
@@ -401,14 +405,15 @@ pub async fn storage_delete_rows(
             .collect::<Result<Vec<_>, _>>()?;
 
         // Execute delete
-        let deleted = conn.execute(
-            &query,
-            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
-        )
-        .map_err(|e| {
-            let _ = conn.execute("ROLLBACK", []);
-            format!("Failed to delete row: {}", e)
-        })?;
+        let deleted = conn
+            .execute(
+                &query,
+                rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            )
+            .map_err(|e| {
+                let _ = conn.execute("ROLLBACK", []);
+                format!("Failed to delete row: {}", e)
+            })?;
 
         total_deleted += deleted;
     }
@@ -629,6 +634,483 @@ fn truncate_for_user_message(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn write_project_command_markdown(
+    workspace_path: &str,
+    command_name: &str,
+    markdown: &str,
+) -> Result<PathBuf, String> {
+    let commands_dir = std::path::Path::new(workspace_path)
+        .join(".claude")
+        .join("commands");
+    std::fs::create_dir_all(&commands_dir)
+        .map_err(|e| format!("Failed to create project command directory: {}", e))?;
+    let command_path = commands_dir.join(format!("{}.md", command_name));
+    std::fs::write(&command_path, markdown)
+        .map_err(|e| format!("Failed to write project command {}: {}", command_name, e))?;
+    Ok(command_path)
+}
+
+fn write_project_command_sidecar(
+    workspace_path: &str,
+    file_name: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    let commands_dir = std::path::Path::new(workspace_path)
+        .join(".claude")
+        .join("commands");
+    std::fs::create_dir_all(&commands_dir)
+        .map_err(|e| format!("Failed to create project command directory: {}", e))?;
+    let file_path = commands_dir.join(file_name);
+    std::fs::write(&file_path, content).map_err(|e| {
+        format!(
+            "Failed to write project command sidecar {}: {}",
+            file_name, e
+        )
+    })?;
+    Ok(file_path)
+}
+
+fn write_project_skill_markdown(
+    workspace_path: &str,
+    skill_name: &str,
+    markdown: &str,
+) -> Result<PathBuf, String> {
+    let skill_dir = std::path::Path::new(workspace_path)
+        .join(".claude")
+        .join("skills")
+        .join(skill_name);
+    std::fs::create_dir_all(&skill_dir)
+        .map_err(|e| format!("Failed to create skill directory for {}: {}", skill_name, e))?;
+    let skill_path = skill_dir.join("SKILL.md");
+    std::fs::write(&skill_path, markdown)
+        .map_err(|e| format!("Failed to write {} SKILL.md: {}", skill_name, e))?;
+    Ok(skill_path)
+}
+
+fn write_project_skill_sidecar(
+    workspace_path: &str,
+    skill_name: &str,
+    file_name: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    let skill_dir = std::path::Path::new(workspace_path)
+        .join(".claude")
+        .join("skills")
+        .join(skill_name);
+    std::fs::create_dir_all(&skill_dir).map_err(|e| {
+        format!(
+            "Failed to create skill directory for {} sidecar {}: {}",
+            skill_name, file_name, e
+        )
+    })?;
+    let file_path = skill_dir.join(file_name);
+    std::fs::write(&file_path, content).map_err(|e| {
+        format!(
+            "Failed to write {} sidecar {}: {}",
+            skill_name, file_name, e
+        )
+    })?;
+    Ok(file_path)
+}
+
+#[derive(Debug, Clone)]
+struct ProjectTeamRuntimeInstallManifest {
+    create_project_team_skill_path: PathBuf,
+    create_project_team_pm_prompt_path: PathBuf,
+    generate_teammate_skill_path: PathBuf,
+    generate_teammate_pm_prompt_path: PathBuf,
+    generate_teammate_teamlead_prompt_path: PathBuf,
+    plan_dev_team_skill_path: PathBuf,
+    agent_team_comms_skill_path: PathBuf,
+    agent_team_comms_examples_path: PathBuf,
+    agent_team_comms_team_roles_path: PathBuf,
+    agent_team_comms_git_workflow_path: PathBuf,
+    task_execution_skill_path: PathBuf,
+    message_humanizer_skill_path: PathBuf,
+}
+
+impl ProjectTeamRuntimeInstallManifest {
+    fn labeled_paths(&self) -> Vec<(&'static str, &PathBuf)> {
+        vec![
+            ("create_skill", &self.create_project_team_skill_path),
+            ("create_pm_prompt", &self.create_project_team_pm_prompt_path),
+            ("generate_skill", &self.generate_teammate_skill_path),
+            ("generate_pm_prompt", &self.generate_teammate_pm_prompt_path),
+            (
+                "generate_teamlead_prompt",
+                &self.generate_teammate_teamlead_prompt_path,
+            ),
+            ("plan_skill", &self.plan_dev_team_skill_path),
+            ("agent_team_comms_skill", &self.agent_team_comms_skill_path),
+            (
+                "agent_team_comms_examples",
+                &self.agent_team_comms_examples_path,
+            ),
+            (
+                "agent_team_comms_team_roles",
+                &self.agent_team_comms_team_roles_path,
+            ),
+            (
+                "agent_team_comms_git_workflow",
+                &self.agent_team_comms_git_workflow_path,
+            ),
+            ("task_execution_skill", &self.task_execution_skill_path),
+            (
+                "message_humanizer_skill",
+                &self.message_humanizer_skill_path,
+            ),
+        ]
+    }
+
+    fn ensure_exists(&self) -> Result<(), String> {
+        for (label, path) in self.labeled_paths() {
+            if !path.exists() {
+                return Err(format!("missing {} at {}", label, path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    fn summary(&self) -> String {
+        self.labeled_paths()
+            .into_iter()
+            .map(|(label, path)| format!("{}={}", label, path.display()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn log_project_team_runtime_installation(
+    label: &str,
+    manifest: &ProjectTeamRuntimeInstallManifest,
+) -> Result<(), String> {
+    manifest
+        .ensure_exists()
+        .map_err(|e| format!("项目创建前置文件自检失败：{}", e))?;
+    log::info!(
+        "[project-team] {} install self-check ok: {}",
+        label,
+        manifest.summary()
+    );
+    Ok(())
+}
+
+fn install_project_team_runtime_files(
+    workspace_path: &str,
+    gsdt_enabled: bool,
+) -> Result<ProjectTeamRuntimeInstallManifest, String> {
+    // 即使主流程已经改走 Rust 代码生成核心 Team Lead / PM，
+    // 这里仍暂时保留并安装 `create-project-team` / `generate-teammate`
+    // 等项目级运行时文件，供 legacy 回滚、手动调试与后续 PM 技能链路使用。
+    let create_project_team_skill_path = write_project_skill_markdown(
+        workspace_path,
+        "create-project-team",
+        include_str!("templates/create-project-team/SKILL.md"),
+    )?;
+    let create_project_team_pm_prompt_path = write_project_skill_sidecar(
+        workspace_path,
+        "create-project-team",
+        "pm-role-prompt.md",
+        &pm_role_prompt(gsdt_enabled),
+    )?;
+
+    let agent_team_comms_skill_path = write_project_skill_markdown(
+        workspace_path,
+        "agent-team-comms",
+        include_str!("templates/agent-team-comms/SKILL.md"),
+    )?;
+    let agent_team_comms_examples_path = write_project_skill_sidecar(
+        workspace_path,
+        "agent-team-comms",
+        "examples.md",
+        include_str!("templates/agent-team-comms/examples.md"),
+    )?;
+    let agent_team_comms_team_roles_path = write_project_skill_sidecar(
+        workspace_path,
+        "agent-team-comms",
+        "team-roles.md",
+        include_str!("templates/agent-team-comms/team-roles.md"),
+    )?;
+    let agent_team_comms_git_workflow_path = write_project_skill_sidecar(
+        workspace_path,
+        "agent-team-comms",
+        "git-workflow.md",
+        include_str!("templates/agent-team-comms/git-workflow.md"),
+    )?;
+
+    let task_execution_skill_path = write_project_skill_markdown(
+        workspace_path,
+        "task-execution",
+        include_str!("templates/task-execution/SKILL.md"),
+    )?;
+    let message_humanizer_skill_path = write_project_skill_markdown(
+        workspace_path,
+        "message-humanizer",
+        include_str!("templates/message-humanizer/SKILL.md"),
+    )?;
+
+    let generate_teammate_pm_prompt_content = pm_role_prompt(gsdt_enabled);
+    let generate_teammate_teamlead_prompt_content = teamlead_role_prompt(gsdt_enabled);
+    let generate_teammate_skill_path = write_project_skill_markdown(
+        workspace_path,
+        "generate-teammate",
+        include_str!("templates/generate-teammate/SKILL.md"),
+    )?;
+    let generate_teammate_pm_prompt_path = write_project_skill_sidecar(
+        workspace_path,
+        "generate-teammate",
+        "pm-role-prompt.md",
+        &generate_teammate_pm_prompt_content,
+    )?;
+    let generate_teammate_teamlead_prompt_path = write_project_skill_sidecar(
+        workspace_path,
+        "generate-teammate",
+        "teamlead-role-prompt.md",
+        &generate_teammate_teamlead_prompt_content,
+    )?;
+    let plan_dev_team_skill_path = write_project_skill_markdown(
+        workspace_path,
+        "plan-dev-team",
+        include_str!("templates/plan-dev-team/SKILL.md"),
+    )?;
+
+    Ok(ProjectTeamRuntimeInstallManifest {
+        create_project_team_skill_path,
+        create_project_team_pm_prompt_path,
+        generate_teammate_skill_path,
+        generate_teammate_pm_prompt_path,
+        generate_teammate_teamlead_prompt_path,
+        plan_dev_team_skill_path,
+        agent_team_comms_skill_path,
+        agent_team_comms_examples_path,
+        agent_team_comms_team_roles_path,
+        agent_team_comms_git_workflow_path,
+        task_execution_skill_path,
+        message_humanizer_skill_path,
+    })
+}
+
+fn detect_unknown_skill_message(stdout: &str, stderr: &str) -> Option<String> {
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .find(|line| line.contains("Unknown skill:"))
+        .map(|line| line.trim().to_string())
+}
+
+async fn run_claude_command_with_logging(
+    mut cmd: tokio::process::Command,
+    project_id: &str,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    use std::sync::{Arc, Mutex};
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 Claude Code：{}", e))?;
+    let pid = child.id().unwrap_or(0);
+    log::info!(
+        "[project-team] Claude process spawned: project_id={} label={} pid={}",
+        project_id,
+        label,
+        pid
+    );
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Claude Code stdout 未启用".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Claude Code stderr 未启用".to_string())?;
+
+    let stdout_capture = Arc::new(Mutex::new(String::new()));
+    let stderr_capture = Arc::new(Mutex::new(String::new()));
+
+    let stdout_capture_task = Arc::clone(&stdout_capture);
+    let project_id_stdout = project_id.to_string();
+    let label_stdout = label.to_string();
+    let stdout_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut line_count = 0usize;
+        while let Ok(Some(line)) = lines.next_line().await {
+            line_count += 1;
+            if let Ok(mut captured) = stdout_capture_task.lock() {
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+            if line_count <= 8 {
+                log::info!(
+                    "[project-team] Claude stdout project_id={} label={} line#{}: {}",
+                    project_id_stdout,
+                    label_stdout,
+                    line_count,
+                    truncate_for_user_message(&line, 300)
+                );
+            } else if line_count == 9 {
+                log::info!(
+                    "[project-team] Claude stdout project_id={} label={} has >8 lines; suppressing further per-line logs",
+                    project_id_stdout,
+                    label_stdout
+                );
+            }
+            if line.contains("Unknown skill:") {
+                log::error!(
+                    "[project-team] Claude stdout reported unknown skill: project_id={} label={} msg={}",
+                    project_id_stdout,
+                    label_stdout,
+                    line
+                );
+            }
+        }
+        line_count
+    });
+
+    let stderr_capture_task = Arc::clone(&stderr_capture);
+    let project_id_stderr = project_id.to_string();
+    let label_stderr = label.to_string();
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut line_count = 0usize;
+        while let Ok(Some(line)) = lines.next_line().await {
+            line_count += 1;
+            if let Ok(mut captured) = stderr_capture_task.lock() {
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+            if line_count <= 8 {
+                log::warn!(
+                    "[project-team] Claude stderr project_id={} label={} line#{}: {}",
+                    project_id_stderr,
+                    label_stderr,
+                    line_count,
+                    truncate_for_user_message(&line, 300)
+                );
+            } else if line_count == 9 {
+                log::warn!(
+                    "[project-team] Claude stderr project_id={} label={} has >8 lines; suppressing further per-line logs",
+                    project_id_stderr,
+                    label_stderr
+                );
+            }
+            if line.contains("Unknown skill:") {
+                log::error!(
+                    "[project-team] Claude stderr reported unknown skill: project_id={} label={} msg={}",
+                    project_id_stderr,
+                    label_stderr,
+                    line
+                );
+            }
+        }
+        line_count
+    });
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(wait_res) => wait_res.map_err(|e| format!("等待 Claude Code 退出失败：{}", e))?,
+        Err(_) => {
+            log::error!(
+                "[project-team] Claude process timed out: project_id={} label={} pid={} timeout_s={}",
+                project_id,
+                label,
+                pid,
+                timeout.as_secs()
+            );
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stdout_lines = match stdout_task.await {
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!(
+                        "[project-team] stdout task join failed after timeout: {}",
+                        e
+                    );
+                    0
+                }
+            };
+            let stderr_lines = match stderr_task.await {
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!(
+                        "[project-team] stderr task join failed after timeout: {}",
+                        e
+                    );
+                    0
+                }
+            };
+            let stdout_text = stdout_capture
+                .lock()
+                .map(|captured| captured.clone())
+                .unwrap_or_default();
+            let stderr_text = stderr_capture
+                .lock()
+                .map(|captured| captured.clone())
+                .unwrap_or_default();
+            log::error!(
+                "[project-team] Timeout details: project_id={} label={} stdout_lines={} stderr_lines={} stdout_preview={} stderr_preview={}",
+                project_id,
+                label,
+                stdout_lines,
+                stderr_lines,
+                truncate_for_user_message(&stdout_text, 400),
+                truncate_for_user_message(&stderr_text, 400)
+            );
+            let detail =
+                detect_unknown_skill_message(&stdout_text, &stderr_text).unwrap_or_else(|| {
+                    if !stderr_text.trim().is_empty() {
+                        format!("stderr: {}", truncate_for_user_message(&stderr_text, 240))
+                    } else if !stdout_text.trim().is_empty() {
+                        format!("stdout: {}", truncate_for_user_message(&stdout_text, 240))
+                    } else {
+                        "Claude 没有输出任何可见日志".to_string()
+                    }
+                });
+            return Err(format!(
+                "Claude Code 执行超时（{} 秒）。{}",
+                timeout.as_secs(),
+                detail
+            ));
+        }
+    };
+
+    let stdout_lines = match stdout_task.await {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("[project-team] stdout task join failed: {}", e);
+            0
+        }
+    };
+    let stderr_lines = match stderr_task.await {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("[project-team] stderr task join failed: {}", e);
+            0
+        }
+    };
+    let stdout_text = stdout_capture
+        .lock()
+        .map(|captured| captured.clone())
+        .unwrap_or_default();
+    let stderr_text = stderr_capture
+        .lock()
+        .map(|captured| captured.clone())
+        .unwrap_or_default();
+    log::info!(
+        "[project-team] Claude process finished: project_id={} label={} pid={} exit={:?} stdout_lines={} stderr_lines={} stdout_len={} stderr_len={}",
+        project_id,
+        label,
+        pid,
+        status.code(),
+        stdout_lines,
+        stderr_lines,
+        stdout_text.len(),
+        stderr_text.len()
+    );
+
+    Ok((status, stdout_text, stderr_text))
+}
+
 /// 项目后台初始化失败：写入 `init_error`、结束「初始化中」状态，并通知前端（不再走完成流程）。
 fn record_project_initialization_failure(app: &AppHandle, project_id: &str, error: &str) {
     if let Ok(conn) = init_database(app) {
@@ -740,7 +1222,8 @@ pub async fn create_workspace_marker(path: String) -> Result<(), String> {
         })?;
     }
     let docs_dir = workspace_dir.join("docs");
-    fs::create_dir_all(&docs_dir).map_err(|e| format!("创建 .vibe-team-workspace/docs 失败: {}", e))?;
+    fs::create_dir_all(&docs_dir)
+        .map_err(|e| format!("创建 .vibe-team-workspace/docs 失败: {}", e))?;
 
     Ok(())
 }
@@ -748,7 +1231,7 @@ pub async fn create_workspace_marker(path: String) -> Result<(), String> {
 /// Selected teamlead info when creating a project
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SelectedTeamlead {
-    pub id: String,           // agent id
+    pub id: String, // agent id
     pub name: String,
     pub nickname: Option<String>,
     pub gender: Option<String>,
@@ -766,7 +1249,7 @@ pub struct CreateProjectInput {
     pub work_dir: String,
     pub prompt: Option<String>,
     pub teamlead: Option<SelectedTeamlead>, // If provided, use existing teamlead instead of creating new one
-    pub pm: Option<SelectedTeamlead>,       // If provided, use existing PM instead of creating new one
+    pub pm: Option<SelectedTeamlead>, // If provided, use existing PM instead of creating new one
     /// When true, auto-install GSDT (Get Shit Done Team) in workspace; default false.
     #[serde(default)]
     pub gsdt_enabled: Option<bool>,
@@ -791,12 +1274,20 @@ pub async fn storage_create_project(
     input: CreateProjectInput,
 ) -> Result<CreateProjectResult, String> {
     log::info!("[PIPELINE] ====== PROJECT CREATION START ======");
-    log::info!("[PIPELINE] project_name={}, work_dir={}", input.name, input.work_dir);
+    log::info!(
+        "[PIPELINE] project_name={}, work_dir={}",
+        input.name,
+        input.work_dir
+    );
 
     let project_id = Uuid::new_v4().to_string();
     let workspace_id = Uuid::new_v4().to_string();
 
-    log::info!("[PIPELINE] project_id={}, workspace_id={}", project_id, workspace_id);
+    log::info!(
+        "[PIPELINE] project_id={}, workspace_id={}",
+        project_id,
+        workspace_id
+    );
 
     let gsdt_enabled = input.gsdt_enabled.unwrap_or(false);
     let gsdt_auto_start = input.gsdt_auto_start.unwrap_or(false);
@@ -845,11 +1336,14 @@ pub async fn storage_create_project(
     tokio::spawn(async move {
         // Small delay to ensure frontend has updated its project list
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        let _ = app_for_deferred.emit("project-progress", serde_json::json!({
-            "project_id": project_id_for_deferred,
-            "step": "starting",
-            "message": "启动后台任务..."
-        }));
+        let _ = app_for_deferred.emit(
+            "project-progress",
+            serde_json::json!({
+                "project_id": project_id_for_deferred,
+                "step": "starting",
+                "message": "启动后台任务..."
+            }),
+        );
     });
 
     let app_clone = app.clone();
@@ -864,13 +1358,17 @@ pub async fn storage_create_project(
 
     // Execute skill in background task (non-blocking)
     tokio::spawn(async move {
-        log::info!("[Background Task] Starting project team skill for project: {}", project_name);
+        log::info!(
+            "[Background Task] Starting project team skill for project: {}",
+            project_name
+        );
         log::info!("[Background Task] Project ID: {}", project_id_clone);
         log::info!("[Background Task] Working directory: {}", project_path);
         log::info!("[Background Task] GSDT enabled: {}", gsdt_enabled);
 
-        // Execute the skill（失败则写入 init_error、通知前端并中止，不再保存成员或标记完成）
-        let members = match execute_project_team_skill(
+        // 2026-04: 创建项目主路径改为 Rust 代码生成，避免正常创建流程依赖 Claude/Skill stdout JSON。
+        // legacy 的 `execute_project_team_skill` 仍保留在下方，暂时用于回滚/调试，不再作为默认入口。
+        let members = match execute_project_team_via_code(
             &app_clone,
             project_id_clone.clone(),
             project_name.clone(),
@@ -885,7 +1383,7 @@ pub async fn storage_create_project(
             Ok(m) => m,
             Err(e) => {
                 log::error!(
-                    "[project-team] execute_project_team_skill failed: project_id={} project_name={} work_dir={} error={}",
+                    "[project-team] execute_project_team_via_code failed: project_id={} project_name={} work_dir={} error={}",
                     project_id_clone,
                     project_name,
                     project_path,
@@ -897,40 +1395,55 @@ pub async fn storage_create_project(
         };
 
         // Emit progress: executing claude completed
-        let _ = app_clone.emit("project-progress", serde_json::json!({
-            "project_id": project_id_clone,
-            "step": "executing_claude",
-            "message": "调用 Claude Code 完成，正在保存团队成员..."
-        }));
+        let _ = app_clone.emit(
+            "project-progress",
+            serde_json::json!({
+                "project_id": project_id_clone,
+                "step": "executing_claude",
+                "message": "调用 Claude Code 完成，正在保存团队成员..."
+            }),
+        );
 
         // Save members to agents table
         let total_members = members.len();
         match init_database(&app_clone) {
             Ok(conn) => {
                 // Emit progress: saving agents
-                let _ = app_clone.emit("project-progress", serde_json::json!({
-                    "project_id": project_id_clone,
-                    "step": "saving_agents",
-                    "message": format!("正在保存团队成员 ({}/{})...", 0, total_members)
-                }));
+                let _ = app_clone.emit(
+                    "project-progress",
+                    serde_json::json!({
+                        "project_id": project_id_clone,
+                        "step": "saving_agents",
+                        "message": format!("正在保存团队成员 ({}/{})...", 0, total_members)
+                    }),
+                );
 
                 let mut saved_count = 0;
                 for member in members {
                     // Enforce unique name per project: skip duplicate names in this batch
-                    if let Ok(unique) = is_agent_name_unique_in_project(&conn, &project_id_clone, &member.name, None) {
+                    if let Ok(unique) = is_agent_name_unique_in_project(
+                        &conn,
+                        &project_id_clone,
+                        &member.name,
+                        None,
+                    ) {
                         if !unique {
-                            log::error!("Skipping duplicate name in project: 「{}」 already exists in project", member.name);
+                            log::error!(
+                                "Skipping duplicate name in project: 「{}」 already exists in project",
+                                member.name
+                            );
                             continue;
                         }
                     }
                     // Use existing agent_id when user selected existing teamlead or existing pm
-                    let agent_id = if member.role_type == "teamlead" && existing_teamlead_id.is_some() {
-                        existing_teamlead_id.clone().unwrap()
-                    } else if member.role_type == "pm" && existing_pm_id.is_some() {
-                        existing_pm_id.clone().unwrap()
-                    } else {
-                        Uuid::new_v4().to_string()
-                    };
+                    let agent_id =
+                        if member.role_type == "teamlead" && existing_teamlead_id.is_some() {
+                            existing_teamlead_id.clone().unwrap()
+                        } else if member.role_type == "pm" && existing_pm_id.is_some() {
+                            existing_pm_id.clone().unwrap()
+                        } else {
+                            Uuid::new_v4().to_string()
+                        };
                     let color = member.color.clone();
                     let icon = color.clone().unwrap_or_else(|| "🤖".to_string());
                     let nickname = member.nickname.clone();
@@ -977,7 +1490,14 @@ pub async fn storage_create_project(
 
                 // If existing_teamlead is provided, link it to the new project (project_agents only)
                 if let Some(ref teamlead) = existing_teamlead {
-                    if is_agent_name_unique_in_project(&conn, &project_id_clone, &teamlead.name, None).unwrap_or(false) {
+                    if is_agent_name_unique_in_project(
+                        &conn,
+                        &project_id_clone,
+                        &teamlead.name,
+                        None,
+                    )
+                    .unwrap_or(false)
+                    {
                         log::info!("Linking existing teamlead to project: {}", teamlead.name);
                         let project_agent_uuid = Uuid::new_v4().to_string();
                         if let Err(e) = conn.execute(
@@ -990,12 +1510,17 @@ pub async fn storage_create_project(
                             log::info!("Existing teamlead linked to project via project_agents table");
                         }
                     } else {
-                        log::warn!("Skipping existing teamlead: name 「{}」 already exists in project", teamlead.name);
+                        log::warn!(
+                            "Skipping existing teamlead: name 「{}」 already exists in project",
+                            teamlead.name
+                        );
                     }
                 }
                 // If existing_pm is provided, link it to the new project (project_agents only)
                 if let Some(ref pm) = existing_pm {
-                    if is_agent_name_unique_in_project(&conn, &project_id_clone, &pm.name, None).unwrap_or(false) {
+                    if is_agent_name_unique_in_project(&conn, &project_id_clone, &pm.name, None)
+                        .unwrap_or(false)
+                    {
                         log::info!("Linking existing PM to project: {}", pm.name);
                         let project_agent_uuid = Uuid::new_v4().to_string();
                         if let Err(e) = conn.execute(
@@ -1008,7 +1533,10 @@ pub async fn storage_create_project(
                             log::info!("Existing PM linked to project via project_agents table");
                         }
                     } else {
-                        log::warn!("Skipping existing PM: name 「{}」 already exists in project", pm.name);
+                        log::warn!(
+                            "Skipping existing PM: name 「{}」 already exists in project",
+                            pm.name
+                        );
                     }
                 }
 
@@ -1061,11 +1589,11 @@ pub async fn storage_create_project(
                 );
             }
         }
-    }
-    Err(e) => {
-        log::error!("Failed to open database in background: {}", e);
-    }
-    }
+            }
+            Err(e) => {
+                log::error!("Failed to open database in background: {}", e);
+            }
+        }
     });
 
     log::info!("========== Project creation request completed ==========");
@@ -1203,11 +1731,7 @@ pub async fn storage_set_project_gsdt_enabled(
                 Err(e) => (false, Some(e.to_string())),
             };
             if success {
-                log::info!(
-                    "GSDT installed after enable for project {} in {}",
-                    pid,
-                    wp
-                );
+                log::info!("GSDT installed after enable for project {} in {}", pid, wp);
             } else {
                 log::warn!(
                     "GSDT install after enable failed for project {}: {:?}",
@@ -1234,6 +1758,8 @@ pub async fn storage_set_project_gsdt_enabled(
     Ok(())
 }
 
+/// Legacy command retained temporarily for manual rollback/debugging.
+/// Normal project creation has switched to `execute_project_team_via_code`.
 /// Create project team skill and invoke it
 /// This method:
 /// 1. Creates the SKILL.md file in .claude/skills/create-project-team/
@@ -1245,39 +1771,23 @@ pub async fn create_project_team_skill(
     project_description: String,
     workspace_path: String,
 ) -> Result<String, String> {
-    use std::path::Path;
-    use std::fs;
-
     log::info!("Creating project team skill for: {}", project_name);
 
-    // 1. Create skill directory
-    let skill_dir = Path::new(&workspace_path)
-        .join(".claude")
-        .join("skills")
-        .join("create-project-team");
-
-    fs::create_dir_all(&skill_dir)
-        .map_err(|e| format!("Failed to create skill directory: {}", e))?;
-
-    // 2. Write SKILL.md file from template
-    let skill_content = include_str!("templates/create-project-team/SKILL.md");
-    let skill_path = skill_dir.join("SKILL.md");
-    fs::write(&skill_path, skill_content)
-        .map_err(|e| format!("Failed to write SKILL.md: {}", e))?;
-
-    log::info!("SKILL.md created at: {:?}", skill_path);
+    let install_manifest = install_project_team_runtime_files(&workspace_path, false)?;
+    log_project_team_runtime_installation("legacy", &install_manifest)?;
 
     // 3. Find Claude binary and invoke the skill
     let claude_path = crate::claude_binary::find_claude_binary(&app)?;
 
     // Build the skill invocation command
     let skill_invocation = format!(
-        "/create-project-team \"{}\" \"{}\" {}",
+        "\"/create-project-team \\\"{}\\\" \\\"{}\\\" \\\"{}\\\"\"",
         project_name, project_description, workspace_path
     );
 
     // Step 2: Execute the skill via claude CLI (no --init, directory already created above)
-    let mut cmd = tokio::process::Command::new(&claude_path);
+    let mut cmd = create_command_with_env(&claude_path);
+    cmd.kill_on_drop(true);
     cmd.arg("--print")
         .arg("--dangerously-skip-permissions")
         .arg(&skill_invocation)
@@ -1286,25 +1796,45 @@ pub async fn create_project_team_skill(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    log::info!("Executing: claude --print --dangerously-skip-permissions {}", skill_invocation);
+    log::info!(
+        "Executing: claude --print --dangerously-skip-permissions {}",
+        skill_invocation
+    );
 
-    let output = tokio::time::timeout(
+    let (status, stdout, stderr) = run_claude_command_with_logging(
+        cmd,
+        project_name.as_str(),
+        "create-project-team",
         std::time::Duration::from_secs(120),
-        cmd.output()
-    ).await
-        .map_err(|_| "Claude Code execution timed out (120s)".to_string())?
-        .map_err(|e| format!("Failed to execute Claude Code: {}", e))?;
+    )
+    .await?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(unknown_skill) = detect_unknown_skill_message(&stdout, &stderr) {
+        log::error!(
+            "[project-team] Claude did not discover project skill: project={} msg={} create_skill={} generate_skill={}",
+            project_name,
+            unknown_skill,
+            install_manifest.create_project_team_skill_path.display(),
+            install_manifest.generate_teammate_skill_path.display()
+        );
+        return Err(format!(
+            "Claude CLI 未识别项目命令：{}。请检查 `{}` 是否被当前 Claude 版本识别。",
+            unknown_skill,
+            install_manifest.create_project_team_skill_path.display()
+        ));
+    }
+
+    if !status.success() {
         log::error!("Claude Code execution failed: {}", stderr);
         return Err(format!("Skill execution failed: {}", stderr));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
     log::info!("Skill execution output: {}", stdout);
 
-    Ok(format!("Skill created and executed successfully. Output:\n{}", stdout))
+    Ok(format!(
+        "Skill created and executed successfully. Output:\n{}",
+        stdout
+    ))
 }
 
 /// Team member data from skill output.
@@ -1326,6 +1856,282 @@ pub struct TeamMember {
     pub role_type: String, // "teamlead" or "teammate", "mobile" .etc
 }
 
+#[derive(Debug)]
+struct CodeProjectTeamBuildResult {
+    team_name: String,
+    config_path: PathBuf,
+    members_to_create: Vec<TeamMember>,
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn normalize_project_name(project_name: &str) -> String {
+    project_name.trim().to_string()
+}
+
+fn summarize_project_description(project_name: &str, project_description: &str) -> String {
+    let normalized = project_description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() {
+        return format!(
+            "这是一个名为「{}」的新项目，当前处于 MVP 规划阶段。",
+            project_name
+        );
+    }
+
+    let max_chars = 180usize;
+    let summary: String = normalized.chars().take(max_chars).collect();
+    if normalized.chars().count() > max_chars {
+        format!("{}…", summary.trim_end())
+    } else {
+        normalized
+    }
+}
+
+fn slugify_project_team_name(project_name: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_dash = false;
+    for ch in project_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            previous_dash = false;
+        } else if !previous_dash {
+            slug.push('-');
+            previous_dash = true;
+        }
+    }
+
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "project-team".to_string()
+    } else {
+        slug
+    }
+}
+
+fn allocate_project_team_name(project_name: &str, workspace_path: &str) -> String {
+    let base = slugify_project_team_name(project_name);
+    let workspace_root = Path::new(workspace_path);
+    let teams_root = workspace_root.join(".claude").join("teams");
+
+    for idx in 0usize.. {
+        let candidate = if idx == 0 {
+            base.clone()
+        } else {
+            format!("{}-{}", base, idx + 1)
+        };
+        if !workspace_root.join(&candidate).exists() && !teams_root.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+
+    unreachable!("project team name allocation should always terminate")
+}
+
+fn default_core_member_prompt(role_type: &str, gsdt_enabled: bool) -> String {
+    match role_type {
+        "teamlead" => teamlead_role_prompt(gsdt_enabled),
+        "pm" => pm_role_prompt(gsdt_enabled),
+        other => panic!(
+            "unsupported core role_type for project team codegen: {}",
+            other
+        ),
+    }
+}
+
+fn build_selected_core_member(
+    selected: &SelectedTeamlead,
+    role_type: &str,
+    project_name: &str,
+    team_cwd: &str,
+    gsdt_enabled: bool,
+) -> TeamMember {
+    let fallback_prompt = default_core_member_prompt(role_type, gsdt_enabled);
+    TeamMember {
+        agent_id: format!("{}@{}", selected.name, project_name),
+        name: selected.name.clone(),
+        nickname: selected
+            .nickname
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| Some(selected.name.clone())),
+        gender: selected
+            .gender
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| Some("男".to_string())),
+        agent_type: "general-purpose".to_string(),
+        model: Some(
+            selected
+                .model
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "sonnet".to_string()),
+        ),
+        prompt: Some(if selected.prompt.trim().is_empty() {
+            fallback_prompt
+        } else {
+            selected.prompt.clone()
+        }),
+        color: Some(selected.color.clone().unwrap_or_else(get_random_color)),
+        cwd: Some(team_cwd.to_string()),
+        role_type: role_type.to_string(),
+    }
+}
+
+fn build_generated_core_member(
+    role_type: &str,
+    project_name: &str,
+    team_cwd: &str,
+    gsdt_enabled: bool,
+    excluded_names: &[String],
+) -> TeamMember {
+    let generated = loop {
+        let candidate = random_english_name(None);
+        if !excluded_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&candidate.en))
+        {
+            break candidate;
+        }
+    };
+
+    TeamMember {
+        agent_id: format!("{}@{}", generated.en, project_name),
+        name: generated.en.clone(),
+        nickname: Some(generated.zh.clone()),
+        gender: Some(generated.gender.clone()),
+        agent_type: "general-purpose".to_string(),
+        model: Some("sonnet".to_string()),
+        prompt: Some(default_core_member_prompt(role_type, gsdt_enabled)),
+        color: Some(get_random_color()),
+        cwd: Some(team_cwd.to_string()),
+        role_type: role_type.to_string(),
+    }
+}
+
+fn team_member_to_config_json(member: &TeamMember, joined_at: u64, team_cwd: &str) -> JsonValue {
+    json!({
+        "agentId": member.agent_id.clone(),
+        "name": member.name.clone(),
+        "nickname": member.nickname.clone().unwrap_or_else(|| member.name.clone()),
+        "gender": member.gender.clone().unwrap_or_default(),
+        "agentType": member.agent_type.clone(),
+        "color": member.color.clone().unwrap_or_default(),
+        "model": member.model.clone().unwrap_or_default(),
+        "role_type": member.role_type.clone(),
+        "prompt": member.prompt.clone().unwrap_or_default(),
+        "joinedAt": joined_at,
+        "tmuxPaneId": "",
+        "cwd": member.cwd.clone().unwrap_or_else(|| team_cwd.to_string()),
+        "subscriptions": Vec::<String>::new(),
+    })
+}
+
+fn build_project_team_via_code(
+    project_name: &str,
+    project_description: &str,
+    workspace_path: &str,
+    existing_teamlead: Option<SelectedTeamlead>,
+    existing_pm: Option<SelectedTeamlead>,
+    gsdt_enabled: bool,
+) -> Result<CodeProjectTeamBuildResult, String> {
+    use std::fs;
+
+    let project_name = normalize_project_name(project_name);
+    if project_name.is_empty() {
+        return Err("项目名称不能为空".to_string());
+    }
+
+    let project_description_summary =
+        summarize_project_description(&project_name, project_description);
+    let team_name = allocate_project_team_name(&project_name, workspace_path);
+    let workspace_root = Path::new(workspace_path);
+    let team_dir = workspace_root.join(&team_name);
+    let team_cwd = team_dir.display().to_string();
+    let config_dir = workspace_root
+        .join(".claude")
+        .join("teams")
+        .join(&team_name);
+    let tasks_dir = workspace_root
+        .join(".claude")
+        .join("tasks")
+        .join(&team_name);
+    let config_path = config_dir.join("config.json");
+
+    fs::create_dir_all(&team_dir).map_err(|e| format!("创建项目代码目录失败: {}", e))?;
+    fs::create_dir_all(&config_dir).map_err(|e| format!("创建团队配置目录失败: {}", e))?;
+    fs::create_dir_all(&tasks_dir).map_err(|e| format!("创建团队任务目录失败: {}", e))?;
+
+    let teamlead_member = existing_teamlead
+        .as_ref()
+        .map(|selected| {
+            build_selected_core_member(selected, "teamlead", &project_name, &team_cwd, gsdt_enabled)
+        })
+        .unwrap_or_else(|| {
+            build_generated_core_member("teamlead", &project_name, &team_cwd, gsdt_enabled, &[])
+        });
+
+    let pm_excluded_names = vec![teamlead_member.name.clone()];
+    let pm_member = existing_pm
+        .as_ref()
+        .map(|selected| {
+            build_selected_core_member(selected, "pm", &project_name, &team_cwd, gsdt_enabled)
+        })
+        .unwrap_or_else(|| {
+            build_generated_core_member(
+                "pm",
+                &project_name,
+                &team_cwd,
+                gsdt_enabled,
+                &pm_excluded_names,
+            )
+        });
+
+    let created_at = current_unix_ms();
+    let config_json = json!({
+        "name": project_name.clone(),
+        "description": format!(
+            "{}｜团队：Team Lead {}, PM {}",
+            project_description_summary,
+            teamlead_member.name.clone(),
+            pm_member.name.clone()
+        ),
+        "createdAt": created_at,
+        "leadAgentId": teamlead_member.agent_id.clone(),
+        "leadSessionId": Uuid::new_v4().to_string(),
+        "configPath": config_path.display().to_string(),
+        "members": [
+            team_member_to_config_json(&teamlead_member, created_at, &team_cwd),
+            team_member_to_config_json(&pm_member, created_at, &team_cwd),
+        ],
+    });
+    let config_str = serde_json::to_string_pretty(&config_json)
+        .map_err(|e| format!("序列化团队配置失败: {}", e))?;
+    std::fs::write(&config_path, config_str).map_err(|e| format!("写入团队配置失败: {}", e))?;
+
+    let mut members_to_create = Vec::new();
+    if existing_teamlead.is_none() {
+        members_to_create.push(teamlead_member);
+    }
+    if existing_pm.is_none() {
+        members_to_create.push(pm_member);
+    }
+
+    Ok(CodeProjectTeamBuildResult {
+        team_name,
+        config_path,
+        members_to_create,
+    })
+}
+
 /// When `VIBE_PROJECT_SKILL_TIMING=1` or `true`, logs phase durations for [`execute_project_team_skill`].
 fn project_skill_timing_enabled() -> bool {
     matches!(
@@ -1334,6 +2140,141 @@ fn project_skill_timing_enabled() -> bool {
     )
 }
 
+/// Primary Rust implementation used by project creation.
+/// It deterministically creates the Team Lead / PM config on disk and returns only
+/// the members that still need DB rows (reused existing core roles are excluded).
+pub async fn execute_project_team_via_code(
+    app: &AppHandle,
+    project_id: String,
+    project_name: String,
+    project_description: String,
+    workspace_path: String,
+    existing_teamlead: Option<SelectedTeamlead>,
+    existing_pm: Option<SelectedTeamlead>,
+    gsdt_enabled: bool,
+) -> Result<Vec<TeamMember>, String> {
+    let timing_start = Instant::now();
+
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "preparing",
+            "message": "准备环境..."
+        }),
+    );
+
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "writing_skill",
+            "message": "写入项目运行时文件..."
+        }),
+    );
+
+    let install_manifest = install_project_team_runtime_files(&workspace_path, gsdt_enabled)?;
+    let install_label = format!("project_id={} create-project-team-code", project_id);
+    log_project_team_runtime_installation(&install_label, &install_manifest)?;
+
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "building_team_config",
+            "message": "使用内置代码生成核心团队..."
+        }),
+    );
+
+    let build_result = build_project_team_via_code(
+        &project_name,
+        &project_description,
+        &workspace_path,
+        existing_teamlead,
+        existing_pm,
+        gsdt_enabled,
+    )?;
+    log::info!(
+        "[project-team] code path built config: project_id={} team_name={} config_path={} members_to_create={}",
+        project_id,
+        build_result.team_name,
+        build_result.config_path.display(),
+        build_result.members_to_create.len()
+    );
+
+    if gsdt_enabled {
+        let cwd_resolved = std::path::Path::new(&workspace_path)
+            .canonicalize()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| workspace_path.clone());
+        log::info!(
+            "GSDT install: target cwd = {} (user work_dir; Command::current_dir for install)",
+            cwd_resolved
+        );
+        let _ = app.emit(
+            "project-progress",
+            serde_json::json!({
+                "project_id": project_id,
+                "step": "installing_gsd",
+                "message": "正在安装 GSDT (Get Shit Done Team)..."
+            }),
+        );
+        let gsd_result = install_gsdt_in_workspace(app, &workspace_path);
+        match gsd_result {
+            Ok(ref out) if out.status.success() => {
+                log::info!("GSDT installed successfully in {}", cwd_resolved);
+            }
+            Ok(ref out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                log::warn!(
+                    "GSDT install failed (project creation succeeded): {}",
+                    stderr
+                );
+                let _ = app.emit("project-progress", serde_json::json!({
+                    "project_id": project_id,
+                    "step": "installing_gsd",
+                    "message": "GSDT 安装失败，可稍后在项目根手动执行: npx gsdt@latest --claude --local（或 node third/cli-tools/get-shit-done-team/bin/install.js --claude --local）"
+                }));
+            }
+            Err(e) => {
+                log::warn!(
+                    "GSDT install skipped (node/npx not available or error): {}",
+                    e
+                );
+                let _ = app.emit("project-progress", serde_json::json!({
+                    "project_id": project_id,
+                    "step": "installing_gsd",
+                    "message": "GSDT 安装跳过（node/npx 不可用），可稍后手动执行: npx gsdt@latest --claude --local"
+                }));
+            }
+        }
+    } else {
+        log::info!(
+            "gsdt_enabled=false: skipping GSDT install and any GSDT CLI invocation for this project"
+        );
+        let _ = app.emit(
+            "project-progress",
+            serde_json::json!({
+                "project_id": project_id,
+                "step": "installing_gsd",
+                "message": "未启用 GSDT，跳过安装"
+            }),
+        );
+    }
+
+    if project_skill_timing_enabled() {
+        log::info!(
+            "[project-skill-timing] project_id={} total_ms={}",
+            project_id,
+            timing_start.elapsed().as_millis()
+        );
+    }
+
+    Ok(build_result.members_to_create)
+}
+
+/// Legacy Claude/Skill implementation retained temporarily for manual rollback/debugging.
+/// Normal project creation has switched to `execute_project_team_via_code`.
 /// Execute project team skill and parse members from output
 pub async fn execute_project_team_skill(
     app: &AppHandle,
@@ -1345,115 +2286,35 @@ pub async fn execute_project_team_skill(
     existing_pm: Option<SelectedTeamlead>,
     gsdt_enabled: bool,
 ) -> Result<Vec<TeamMember>, String> {
-    use std::path::Path;
     use std::fs;
 
     log::info!("Executing project team skill for: {}", project_name);
     let timing_start = Instant::now();
 
     // Emit progress: preparing
-    let _ = app.emit("project-progress", serde_json::json!({
-        "project_id": project_id,
-        "step": "preparing",
-        "message": "准备环境..."
-    }));
-
-    // 1. Create skill directory
-    let skill_dir = Path::new(&workspace_path)
-        .join(".claude")
-        .join("skills")
-        .join("create-project-team");
-
-    fs::create_dir_all(&skill_dir)
-        .map_err(|e| format!("Failed to create skill directory: {}", e))?;
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "preparing",
+            "message": "准备环境..."
+        }),
+    );
 
     // Emit progress: writing skill file
-    let _ = app.emit("project-progress", serde_json::json!({
-        "project_id": project_id,
-        "step": "writing_skill",
-        "message": "写入 Skill 文件..."
-    }));
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "writing_skill",
+            "message": "写入 Skill 文件..."
+        }),
+    );
 
-    // 2. Write SKILL.md file (same as create_project_team_skill)
-    let skill_content = include_str!("templates/create-project-team/SKILL.md");
-    let skill_path = skill_dir.join("SKILL.md");
-    fs::write(&skill_path, skill_content)
-        .map_err(|e| format!("Failed to write SKILL.md: {}", e))?;
-
-    // 2a. Write pm-role-prompt.md for PM prompt (skill 中 PM 的 prompt 与此文件一致)
-    let pm_prompt_path = skill_dir.join("pm-role-prompt.md");
-    fs::write(&pm_prompt_path, pm_role_prompt(gsdt_enabled))
-        .map_err(|e| format!("Failed to write pm-role-prompt.md: {}", e))?;
-    log::info!("pm-role-prompt.md created at: {:?}", pm_prompt_path);
-
-    log::info!("SKILL.md created at: {:?}", skill_path);
-
-    // 2b. Install agent-team-comms skill into .claude/skills/agent-team-comms/
-    //     使用 .claude/skills/ 作为统一的 skill 安装路径（与后台工具无关）
-    let agent_comms_skill_dir = Path::new(&workspace_path)
-        .join(".claude")
-        .join("skills")
-        .join("agent-team-comms");
-
-    fs::create_dir_all(&agent_comms_skill_dir)
-        .map_err(|e| format!("Failed to create agent-team-comms skill directory: {}", e))?;
-
-    fs::write(
-        agent_comms_skill_dir.join("SKILL.md"),
-        include_str!("templates/agent-team-comms/SKILL.md"),
-    ).map_err(|e| format!("Failed to write agent-team-comms SKILL.md: {}", e))?;
-
-    fs::write(
-        agent_comms_skill_dir.join("examples.md"),
-        include_str!("templates/agent-team-comms/examples.md"),
-    ).map_err(|e| format!("Failed to write agent-team-comms examples.md: {}", e))?;
-
-    fs::write(
-        agent_comms_skill_dir.join("team-roles.md"),
-        include_str!("templates/agent-team-comms/team-roles.md"),
-    ).map_err(|e| format!("Failed to write agent-team-comms team-roles.md: {}", e))?;
-
-    fs::write(
-        agent_comms_skill_dir.join("git-workflow.md"),
-        include_str!("templates/agent-team-comms/git-workflow.md"),
-    ).map_err(|e| format!("Failed to write agent-team-comms git-workflow.md: {}", e))?;
-
-    log::info!("agent-team-comms skill installed at: {:?}", agent_comms_skill_dir);
-
-    // 2c. Install task-execution skill into .claude/skills/task-execution/
-    let task_exec_skill_dir = Path::new(&workspace_path)
-        .join(".claude")
-        .join("skills")
-        .join("task-execution");
-
-    fs::create_dir_all(&task_exec_skill_dir)
-        .map_err(|e| format!("Failed to create task-execution skill directory: {}", e))?;
-
-    fs::write(
-        task_exec_skill_dir.join("SKILL.md"),
-        include_str!("templates/task-execution/SKILL.md"),
-    ).map_err(|e| format!("Failed to write task-execution SKILL.md: {}", e))?;
-
-    log::info!("task-execution skill installed at: {:?}", task_exec_skill_dir);
-
-    // 2d. When gsdt_enabled: PM/Team Lead 直接调用 /gsdt:next 而不是依赖 skill
-    // /gsdt:next 会自动检测项目状态并执行下一步（new-project/discuss/plan/execute 等）
-
-    // 2e. Install message-humanizer skill into .claude/skills/message-humanizer/
-    let msg_humanizer_skill_dir = Path::new(&workspace_path)
-        .join(".claude")
-        .join("skills")
-        .join("message-humanizer");
-
-    fs::create_dir_all(&msg_humanizer_skill_dir)
-        .map_err(|e| format!("Failed to create message-humanizer skill directory: {}", e))?;
-
-    fs::write(
-        msg_humanizer_skill_dir.join("SKILL.md"),
-        include_str!("templates/message-humanizer/SKILL.md"),
-    ).map_err(|e| format!("Failed to write message-humanizer SKILL.md: {}", e))?;
-
-    log::info!("message-humanizer skill installed at: {:?}", msg_humanizer_skill_dir);
+    // 2. Install all runtime skills/commands used during project creation.
+    let install_manifest = install_project_team_runtime_files(&workspace_path, gsdt_enabled)?;
+    let install_label = format!("project_id={} create-project-team", project_id);
+    log_project_team_runtime_installation(&install_label, &install_manifest)?;
 
     if project_skill_timing_enabled() {
         log::info!(
@@ -1465,11 +2326,14 @@ pub async fn execute_project_team_skill(
     let t_after_skill_files = Instant::now();
 
     // Emit progress: finding claude
-    let _ = app.emit("project-progress", serde_json::json!({
-        "project_id": project_id,
-        "step": "finding_claude",
-        "message": "查找 Claude..."
-    }));
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "finding_claude",
+            "message": "查找 Claude..."
+        }),
+    );
 
     // 3. Find Claude binary and invoke the skill
     let claude_path = crate::claude_binary::find_claude_binary(app)?;
@@ -1485,12 +2349,13 @@ pub async fn execute_project_team_skill(
 
     // Build the skill invocation command
     let skill_invocation = format!(
-        "/create-project-team \"{}\" \"{}\" {}",
+        "\"/create-project-team \\\"{}\\\" \\\"{}\\\" \\\"{}\\\"\"",
         project_name, project_description, workspace_path
     );
 
     // Step 2: Execute the skill via claude CLI (directory + skills already created above)
-    let mut cmd = tokio::process::Command::new(&claude_path);
+    let mut cmd = create_command_with_env(&claude_path);
+    cmd.kill_on_drop(true);
     cmd.arg("--print")
         .arg("--dangerously-skip-permissions")
         .arg(&skill_invocation)
@@ -1500,30 +2365,39 @@ pub async fn execute_project_team_skill(
         .stderr(std::process::Stdio::piped());
 
     log::info!("Executing Claude Code...");
-    log::debug!("Claude command: claude --print --dangerously-skip-permissions {}", skill_invocation);
+    log::debug!(
+        "Claude command: claude --print --dangerously-skip-permissions {}",
+        skill_invocation
+    );
     log::info!("Working directory: {}", workspace_path);
 
     // Emit initial progress: executing_claude (40%)
     let app_for_progress = app.clone();
     let project_id_for_progress = project_id.clone();
-    let _ = app_for_progress.emit("project-progress", serde_json::json!({
-        "project_id": project_id_for_progress,
-        "step": "executing_claude",
-        "message": "正在调用 Claude Code... (40%)"
-    }));
+    let _ = app_for_progress.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id_for_progress,
+            "step": "executing_claude",
+            "message": "正在调用 Claude Code... (40%)"
+        }),
+    );
 
     // Spawn background task to send random progress updates while Claude is executing
     let app_for_random_progress = app.clone();
     let project_id_for_random = project_id.clone();
     let handle = tokio::task::spawn_blocking(move || {
-        use std::time::Duration;
         use rand::Rng;
+        use std::time::Duration;
 
         let mut rng = rand::thread_rng();
 
         // Random number of progress updates: 5-10
         let num_updates = rng.gen_range(5..=10);
-        log::info!("[Random Progress] Will send {} progress updates", num_updates);
+        log::info!(
+            "[Random Progress] Will send {} progress updates",
+            num_updates
+        );
 
         for i in 1..=num_updates {
             // Wait for random duration (0.5s - 2s) between updates
@@ -1534,27 +2408,42 @@ pub async fn execute_project_team_skill(
             let progress = 40 + (i as f64 / num_updates as f64 * 50.0) as u32;
             let message = format!("正在调用 Claude Code... ({}%)", progress);
 
-            log::info!("[Random Progress] Emitting event with project_id: {}", project_id_for_random);
-            let _ = app_for_random_progress.emit("project-progress", serde_json::json!({
-                "project_id": project_id_for_random,
-                "step": "executing_claude",
-                "message": message
-            }));
+            log::info!(
+                "[Random Progress] Emitting event with project_id: {}",
+                project_id_for_random
+            );
+            let _ = app_for_random_progress.emit(
+                "project-progress",
+                serde_json::json!({
+                    "project_id": project_id_for_random,
+                    "step": "executing_claude",
+                    "message": message
+                }),
+            );
 
-            log::info!("[Random Progress] Sent progress update {}/{}: {}%", i, num_updates, progress);
+            log::info!(
+                "[Random Progress] Sent progress update {}/{}: {}%",
+                i,
+                num_updates,
+                progress
+            );
         }
 
-        log::info!("[Random Progress] Completed all {} progress updates", num_updates);
+        log::info!(
+            "[Random Progress] Completed all {} progress updates",
+            num_updates
+        );
     });
 
-    let output_res = tokio::time::timeout(
+    let claude_result = run_claude_command_with_logging(
+        cmd,
+        project_id.as_str(),
+        "create-project-team",
         std::time::Duration::from_secs(120),
-        cmd.output()
     )
     .await;
-
     let claude_subprocess_ms = t_before_claude_subprocess.elapsed().as_millis();
-    let timed_out = output_res.is_err();
+    let timed_out = matches!(&claude_result, Err(err) if err.contains("超时"));
     if project_skill_timing_enabled() {
         log::info!(
             "[project-skill-timing] project_id={} claude_subprocess_ms={} timed_out={}",
@@ -1564,23 +2453,37 @@ pub async fn execute_project_team_skill(
         );
     }
 
-    let output = output_res
-        .map_err(|_| {
-            "Claude Code 执行超时（120 秒）。请检查网络与 Claude CLI 是否可用，或稍后重试。".to_string()
-        })?
-        .map_err(|e| format!("无法启动 Claude Code：{}", e))?;
+    let (status, stdout, stderr_text) = match claude_result {
+        Ok(output) => output,
+        Err(e) => {
+            handle.abort();
+            return Err(e);
+        }
+    };
 
     // Wait for random progress task to finish
     let _ = handle.await;
 
-    let stderr_text = String::from_utf8_lossy(&output.stderr).to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if let Some(unknown_skill) = detect_unknown_skill_message(&stdout, &stderr_text) {
+        log::error!(
+            "[project-team] Claude did not discover project skill: project_id={} msg={} create_skill={} generate_skill={}",
+            project_id,
+            unknown_skill,
+            install_manifest.create_project_team_skill_path.display(),
+            install_manifest.generate_teammate_skill_path.display()
+        );
+        return Err(format!(
+            "Claude CLI 未识别项目命令：{}。请检查 `{}` 是否被当前 Claude 版本支持。",
+            unknown_skill,
+            install_manifest.create_project_team_skill_path.display()
+        ));
+    }
 
-    if !output.status.success() {
+    if !status.success() {
         log::error!(
             "[project-team] Claude Code 非零退出: project_id={} exit={:?} stderr_len={} stderr_preview={}",
             project_id,
-            output.status.code(),
+            status.code(),
             stderr_text.len(),
             truncate_for_user_message(&stderr_text, 700)
         );
@@ -1604,47 +2507,48 @@ pub async fn execute_project_team_skill(
         stdout.len(),
         project_id
     );
-    log::info!(
-        "[project-team] Claude stdout:\n{}",
-        stdout
-    );
+    log::info!("[project-team] Claude stdout:\n{}", stdout);
 
     // Emit progress: parsing json
-    let _ = app.emit("project-progress", serde_json::json!({
-        "project_id": project_id,
-        "step": "parsing_json",
-        "message": "正在解析 JSON..."
-    }));
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "parsing_json",
+            "message": "正在解析 JSON..."
+        }),
+    );
 
-    // 4. Parse the config.json from output（或 ~/.claude/teams 磁盘回退）。解析失败则返回 Err，由上层通知前端并中止。
+    // 4. Parse the config.json from output（或工作区/用户主目录下 .claude/teams 磁盘回退）。解析失败则返回 Err，由上层通知前端并中止。
     log::info!("Parsing JSON from Claude output...");
     let (mut members, config_path_from_skill) = parse_team_skill_output(
         &stdout,
         Some(&project_name),
         Some(project_id.as_str()),
+        Some(workspace_path.as_str()),
     )
-        .map_err(|parse_err| {
-            log::error!(
-                "[project-team] parse_team_skill_output failed: project_id={} claude_ok={} err={}",
-                project_id,
-                output.status.success(),
-                parse_err
-            );
-            if !output.status.success() {
-                let detail = stderr_text.trim();
-                if detail.is_empty() {
-                    format!("创建团队失败：Claude 未成功执行。{}", parse_err)
-                } else {
-                    format!(
-                        "创建团队失败：Claude 未成功执行。{}（详情：{}）",
-                        parse_err,
-                        truncate_for_user_message(detail, 400)
-                    )
-                }
+    .map_err(|parse_err| {
+        log::error!(
+            "[project-team] parse_team_skill_output failed: project_id={} claude_ok={} err={}",
+            project_id,
+            status.success(),
+            parse_err
+        );
+        if !status.success() {
+            let detail = stderr_text.trim();
+            if detail.is_empty() {
+                format!("创建团队失败：Claude 未成功执行。{}", parse_err)
             } else {
-                format!("创建团队失败：{}", parse_err)
+                format!(
+                    "创建团队失败：Claude 未成功执行。{}（详情：{}）",
+                    parse_err,
+                    truncate_for_user_message(detail, 400)
+                )
             }
-        })?;
+        } else {
+            format!("创建团队失败：{}", parse_err)
+        }
+    })?;
 
     log::info!(
         "Parsed {} team member(s) from skill output (before ensure_teamlead_and_pm)",
@@ -1657,7 +2561,10 @@ pub async fn execute_project_team_skill(
 
     // 5. If existing_teamlead is provided, replace lead agent's name, nickname, gender
     if let Some(ref teamlead) = existing_teamlead {
-        log::info!("Replacing lead agent with existing teamlead: {}", teamlead.name);
+        log::info!(
+            "Replacing lead agent with existing teamlead: {}",
+            teamlead.name
+        );
         for member in members.iter_mut() {
             if member.role_type == "teamlead" {
                 member.name = teamlead.name.clone();
@@ -1665,8 +2572,12 @@ pub async fn execute_project_team_skill(
                 member.gender = teamlead.gender.clone();
                 // Also update agent_id to match the existing teamlead
                 member.agent_id = format!("{}@{}", teamlead.name, project_name);
-                log::info!("Lead agent replaced: name={}, nickname={}, gender={}",
-                    member.name, member.nickname.as_deref().unwrap_or(""), member.gender.as_deref().unwrap_or(""));
+                log::info!(
+                    "Lead agent replaced: name={}, nickname={}, gender={}",
+                    member.name,
+                    member.nickname.as_deref().unwrap_or(""),
+                    member.gender.as_deref().unwrap_or("")
+                );
                 break;
             }
         }
@@ -1680,29 +2591,59 @@ pub async fn execute_project_team_skill(
 
                 // Re-read the existing config.json
                 if let Ok(config_content) = fs::read_to_string(&config_path) {
-                    if let Ok(mut config_json) = serde_json::from_str::<serde_json::Value>(&config_content) {
+                    if let Ok(mut config_json) =
+                        serde_json::from_str::<serde_json::Value>(&config_content)
+                    {
                         // Update leadAgentId
-                        if let Some(lead_member) = members.iter().find(|m| m.role_type == "teamlead") {
+                        if let Some(lead_member) =
+                            members.iter().find(|m| m.role_type == "teamlead")
+                        {
                             if let Some(obj) = config_json.get_mut("leadAgentId") {
                                 *obj = serde_json::Value::String(lead_member.agent_id.clone());
                             }
 
                             // Update members array
-                            if let Some(members_arr) = config_json.get_mut("members").and_then(|m| m.as_array_mut()) {
+                            if let Some(members_arr) = config_json
+                                .get_mut("members")
+                                .and_then(|m| m.as_array_mut())
+                            {
                                 for m in members_arr {
-                                    if let Some(agent_id) = m.get("agentId").and_then(|v| v.as_str()) {
-                                        if agent_id.contains(&project_name) || agent_id.contains("lead") {
+                                    if let Some(agent_id) =
+                                        m.get("agentId").and_then(|v| v.as_str())
+                                    {
+                                        if agent_id.contains(&project_name)
+                                            || agent_id.contains("lead")
+                                        {
                                             if let Some(obj) = m.as_object_mut() {
-                                                obj.insert("agentId".to_string(), serde_json::Value::String(lead_member.agent_id.clone()));
-                                                obj.insert("name".to_string(), serde_json::Value::String(lead_member.name.clone()));
+                                                obj.insert(
+                                                    "agentId".to_string(),
+                                                    serde_json::Value::String(
+                                                        lead_member.agent_id.clone(),
+                                                    ),
+                                                );
+                                                obj.insert(
+                                                    "name".to_string(),
+                                                    serde_json::Value::String(
+                                                        lead_member.name.clone(),
+                                                    ),
+                                                );
                                                 if let Some(nickname) = &lead_member.nickname {
-                                                    obj.insert("nickname".to_string(), serde_json::Value::String(nickname.clone()));
+                                                    obj.insert(
+                                                        "nickname".to_string(),
+                                                        serde_json::Value::String(nickname.clone()),
+                                                    );
                                                 }
                                                 if let Some(gender) = &lead_member.gender {
-                                                    obj.insert("gender".to_string(), serde_json::Value::String(gender.clone()));
+                                                    obj.insert(
+                                                        "gender".to_string(),
+                                                        serde_json::Value::String(gender.clone()),
+                                                    );
                                                 }
                                                 if let Some(prompt) = &lead_member.prompt {
-                                                    obj.insert("prompt".to_string(), serde_json::Value::String(prompt.clone()));
+                                                    obj.insert(
+                                                        "prompt".to_string(),
+                                                        serde_json::Value::String(prompt.clone()),
+                                                    );
                                                 }
                                             }
                                         }
@@ -1711,11 +2652,14 @@ pub async fn execute_project_team_skill(
                             }
 
                             // Write updated config.json
-                            if let Ok(updated_content) = serde_json::to_string_pretty(&config_json) {
+                            if let Ok(updated_content) = serde_json::to_string_pretty(&config_json)
+                            {
                                 if let Err(e) = fs::write(&config_path, updated_content) {
                                     log::error!("Failed to write config.json: {}", e);
                                 } else {
-                                    log::info!("Successfully updated config.json with replaced teamlead info");
+                                    log::info!(
+                                        "Successfully updated config.json with replaced teamlead info"
+                                    );
                                 }
                             }
                         }
@@ -1736,8 +2680,12 @@ pub async fn execute_project_team_skill(
                 member.nickname = pm.nickname.clone();
                 member.gender = pm.gender.clone();
                 member.agent_id = format!("{}@{}", pm.name, project_name);
-                log::info!("PM agent replaced: name={}, nickname={}, gender={}",
-                    member.name, member.nickname.as_deref().unwrap_or(""), member.gender.as_deref().unwrap_or(""));
+                log::info!(
+                    "PM agent replaced: name={}, nickname={}, gender={}",
+                    member.name,
+                    member.nickname.as_deref().unwrap_or(""),
+                    member.gender.as_deref().unwrap_or("")
+                );
                 break;
             }
         }
@@ -1747,22 +2695,44 @@ pub async fn execute_project_team_skill(
             let config_path = std::path::Path::new(config_path_str);
             if config_path.exists() {
                 if let Ok(config_content) = fs::read_to_string(&config_path) {
-                    if let Ok(mut config_json) = serde_json::from_str::<serde_json::Value>(&config_content) {
+                    if let Ok(mut config_json) =
+                        serde_json::from_str::<serde_json::Value>(&config_content)
+                    {
                         if let Some(pm_member) = members.iter().find(|m| m.role_type == "pm") {
-                            if let Some(members_arr) = config_json.get_mut("members").and_then(|m| m.as_array_mut()) {
+                            if let Some(members_arr) = config_json
+                                .get_mut("members")
+                                .and_then(|m| m.as_array_mut())
+                            {
                                 for m in members_arr {
                                     if m.get("role_type").and_then(|v| v.as_str()) == Some("pm") {
                                         if let Some(obj) = m.as_object_mut() {
-                                            obj.insert("agentId".to_string(), serde_json::Value::String(pm_member.agent_id.clone()));
-                                            obj.insert("name".to_string(), serde_json::Value::String(pm_member.name.clone()));
+                                            obj.insert(
+                                                "agentId".to_string(),
+                                                serde_json::Value::String(
+                                                    pm_member.agent_id.clone(),
+                                                ),
+                                            );
+                                            obj.insert(
+                                                "name".to_string(),
+                                                serde_json::Value::String(pm_member.name.clone()),
+                                            );
                                             if let Some(nickname) = &pm_member.nickname {
-                                                obj.insert("nickname".to_string(), serde_json::Value::String(nickname.clone()));
+                                                obj.insert(
+                                                    "nickname".to_string(),
+                                                    serde_json::Value::String(nickname.clone()),
+                                                );
                                             }
                                             if let Some(gender) = &pm_member.gender {
-                                                obj.insert("gender".to_string(), serde_json::Value::String(gender.clone()));
+                                                obj.insert(
+                                                    "gender".to_string(),
+                                                    serde_json::Value::String(gender.clone()),
+                                                );
                                             }
                                             if let Some(prompt) = &pm_member.prompt {
-                                                obj.insert("prompt".to_string(), serde_json::Value::String(prompt.clone()));
+                                                obj.insert(
+                                                    "prompt".to_string(),
+                                                    serde_json::Value::String(prompt.clone()),
+                                                );
                                             }
                                         }
                                         break;
@@ -1784,12 +2754,20 @@ pub async fn execute_project_team_skill(
     if existing_teamlead.is_some() {
         let original_count = members.len();
         members.retain(|m| m.role_type != "teamlead");
-        log::info!("Filtered out teamlead member: {} -> {} members", original_count, members.len());
+        log::info!(
+            "Filtered out teamlead member: {} -> {} members",
+            original_count,
+            members.len()
+        );
     }
     if existing_pm.is_some() {
         let original_count = members.len();
         members.retain(|m| m.role_type != "pm");
-        log::info!("Filtered out pm member: {} -> {} members", original_count, members.len());
+        log::info!(
+            "Filtered out pm member: {} -> {} members",
+            original_count,
+            members.len()
+        );
     }
 
     if project_skill_timing_enabled() {
@@ -1812,11 +2790,14 @@ pub async fn execute_project_team_skill(
             "GSDT install: target cwd = {} (user work_dir; Command::current_dir for install)",
             cwd_resolved
         );
-        let _ = app.emit("project-progress", serde_json::json!({
-            "project_id": project_id,
-            "step": "installing_gsd",
-            "message": "正在安装 GSDT (Get Shit Done Team)..."
-        }));
+        let _ = app.emit(
+            "project-progress",
+            serde_json::json!({
+                "project_id": project_id,
+                "step": "installing_gsd",
+                "message": "正在安装 GSDT (Get Shit Done Team)..."
+            }),
+        );
         let gsd_result = install_gsdt_in_workspace(app, &workspace_path);
         match gsd_result {
             Ok(ref out) if out.status.success() => {
@@ -1824,7 +2805,10 @@ pub async fn execute_project_team_skill(
             }
             Ok(ref out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                log::warn!("GSDT install failed (project creation succeeded): {}", stderr);
+                log::warn!(
+                    "GSDT install failed (project creation succeeded): {}",
+                    stderr
+                );
                 let _ = app.emit("project-progress", serde_json::json!({
                     "project_id": project_id,
                     "step": "installing_gsd",
@@ -1832,7 +2816,10 @@ pub async fn execute_project_team_skill(
                 }));
             }
             Err(e) => {
-                log::warn!("GSDT install skipped (node/npx not available or error): {}", e);
+                log::warn!(
+                    "GSDT install skipped (node/npx not available or error): {}",
+                    e
+                );
                 let _ = app.emit("project-progress", serde_json::json!({
                     "project_id": project_id,
                     "step": "installing_gsd",
@@ -1848,12 +2835,17 @@ pub async fn execute_project_team_skill(
             );
         }
     } else {
-        log::info!("gsdt_enabled=false: skipping GSDT install and any GSDT CLI invocation for this project");
-        let _ = app.emit("project-progress", serde_json::json!({
-            "project_id": project_id,
-            "step": "installing_gsd",
-            "message": "未启用 GSDT，跳过安装"
-        }));
+        log::info!(
+            "gsdt_enabled=false: skipping GSDT install and any GSDT CLI invocation for this project"
+        );
+        let _ = app.emit(
+            "project-progress",
+            serde_json::json!({
+                "project_id": project_id,
+                "step": "installing_gsd",
+                "message": "未启用 GSDT，跳过安装"
+            }),
+        );
     }
 
     if project_skill_timing_enabled() {
@@ -1880,7 +2872,10 @@ fn gsdt_install_js_candidates(app: &AppHandle) -> Vec<PathBuf> {
         }
     };
 
-    if let Ok(p) = app.path().resolve("gsdt/bin/install.js", BaseDirectory::Resource) {
+    if let Ok(p) = app
+        .path()
+        .resolve("gsdt/bin/install.js", BaseDirectory::Resource)
+    {
         push_if_file(p);
     }
 
@@ -1961,7 +2956,11 @@ fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str, gsd
 
     if !has_teamlead {
         let name = random_english_name(None);
-        log::info!("No teamlead in skill output, adding default Team Lead '{}' for project {}", name.en, project_name);
+        log::info!(
+            "No teamlead in skill output, adding default Team Lead '{}' for project {}",
+            name.en,
+            project_name
+        );
         members.insert(
             0,
             TeamMember {
@@ -1986,7 +2985,11 @@ fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str, gsd
                 break n;
             }
         };
-        log::info!("No PM in skill output, adding default PM '{}' for project {}", name.en, project_name);
+        log::info!(
+            "No PM in skill output, adding default PM '{}' for project {}",
+            name.en,
+            project_name
+        );
         members.push(TeamMember {
             agent_id: format!("{}@{}", name.en, project_name),
             name: name.en.clone(),
@@ -2002,11 +3005,13 @@ fn ensure_teamlead_and_pm(members: &mut Vec<TeamMember>, project_name: &str, gsd
     }
 }
 
-/// Parse team config JSON from Claude stdout and optional disk fallback (`~/.claude/teams`).
+/// Parse team config JSON from Claude stdout and optional disk fallback
+/// (`<workspace>/.claude/teams` 优先，其次 `~/.claude/teams` 兼容旧路径）。
 fn parse_team_skill_output(
     output: &str,
     project_name: Option<&str>,
     project_id_for_log: Option<&str>,
+    workspace_path: Option<&str>,
 ) -> Result<(Vec<TeamMember>, Option<String>), String> {
     let pid = project_id_for_log.unwrap_or("-");
     log::debug!(
@@ -2017,10 +3022,10 @@ fn parse_team_skill_output(
 
     let from_stdout = try_extract_valid_team_json(output);
     let from_disk = project_name.and_then(|pn| {
-        let disk = try_read_team_config_json_for_project(pn);
+        let disk = try_read_team_config_json_for_project(pn, workspace_path);
         if disk.is_none() {
             log::debug!(
-                "[project-team] No ~/.claude/teams/**/config.json matched project name {:?} (project_id={})",
+                "[project-team] No **/.claude/teams/**/config.json matched project name {:?} (project_id={})",
                 pn,
                 pid
             );
@@ -2039,7 +3044,7 @@ fn parse_team_skill_output(
         }
         (None, Some(s)) => {
             log::info!(
-                "[project-team] No usable team JSON in stdout; using ~/.claude/teams/**/config.json (project_id={} name_match={:?} json_len={})",
+                "[project-team] No usable team JSON in stdout; using disk fallback **/.claude/teams/**/config.json (project_id={} name_match={:?} json_len={})",
                 pid,
                 project_name,
                 s.len()
@@ -2095,8 +3100,9 @@ fn parse_team_skill_output(
 fn parse_team_members_from_output(
     output: &str,
     project_name: Option<&str>,
+    workspace_path: Option<&str>,
 ) -> Result<Vec<TeamMember>, String> {
-    parse_team_skill_output(output, project_name, None).map(|(m, _)| m)
+    parse_team_skill_output(output, project_name, None, workspace_path).map(|(m, _)| m)
 }
 
 /// Build [`TeamMember`] list from skill/config JSON (`leadAgentId` + `members` array).
@@ -2211,10 +3217,7 @@ fn team_members_from_parsed_json(
             .get("color")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let cwd = m
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let cwd = m.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
 
         members.push(TeamMember {
             agent_id,
@@ -2233,25 +3236,60 @@ fn team_members_from_parsed_json(
     Ok(members)
 }
 
-/// Read `~/.claude/teams/*/config.json` where top-level `name` matches `project_name` (newest mtime wins).
-fn try_read_team_config_json_for_project(project_name: &str) -> Option<String> {
-    let home = dirs::home_dir()?;
-    let teams_dir = home.join(".claude").join("teams");
-    let rd = std::fs::read_dir(&teams_dir).ok()?;
-    let mut candidates: Vec<(std::time::SystemTime, String)> = Vec::new();
+/// Scan `teams_dir/*/config.json` where top-level `name` matches `project_name` (collects into `candidates`).
+fn push_matching_team_configs(
+    teams_dir: &std::path::Path,
+    project_name: &str,
+    candidates: &mut Vec<(std::time::SystemTime, String)>,
+) {
+    let rd = match std::fs::read_dir(teams_dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
     for entry in rd.flatten() {
         let path = entry.path().join("config.json");
         if !path.is_file() {
             continue;
         }
-        let content = std::fs::read_to_string(&path).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&content).ok()?;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let v: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
         if v.get("name").and_then(|n| n.as_str()) != Some(project_name) {
             continue;
         }
-        let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+        let Some(mtime) = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+        else {
+            continue;
+        };
         candidates.push((mtime, content));
     }
+}
+
+/// Read `<workspace>/.claude/teams/*/config.json` and `~/.claude/teams/*/config.json` where top-level `name`
+/// matches `project_name` (newest mtime wins across all locations).
+fn try_read_team_config_json_for_project(
+    project_name: &str,
+    workspace_path: Option<&str>,
+) -> Option<String> {
+    let mut candidates: Vec<(std::time::SystemTime, String)> = Vec::new();
+
+    if let Some(ws) = workspace_path {
+        let teams_dir = std::path::Path::new(ws).join(".claude").join("teams");
+        push_matching_team_configs(&teams_dir, project_name, &mut candidates);
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let teams_dir = home.join(".claude").join("teams");
+        push_matching_team_configs(&teams_dir, project_name, &mut candidates);
+    }
+
     if candidates.is_empty() {
         return None;
     }
@@ -2450,7 +3488,8 @@ fn extract_team_json_from_markdown_fences(output: &str) -> Option<String> {
         let close_rel = after_nl.find("```")?;
         let body = after_nl[..close_rel].trim();
         let rest = &after_nl[close_rel + 3..];
-        if (lang_line.eq_ignore_ascii_case("json") || lang_line.is_empty()) && body.starts_with('{') {
+        if (lang_line.eq_ignore_ascii_case("json") || lang_line.is_empty()) && body.starts_with('{')
+        {
             if let Some(norm) = normalize_team_json_string(body) {
                 return Some(norm);
             }
@@ -2547,21 +3586,29 @@ pub async fn storage_list_preset_projects() -> Result<Vec<PresetProjectInfo>, St
         let config: PresetProjectConfig = serde_json::from_str(json_str)
             .map_err(|e| format!("Failed to parse preset config: {}", e))?;
 
-        let variants: Vec<PresetVariantInfo> = config.variants.iter().map(|v| {
-            let variant_members: Vec<&PresetMember> = config.members.iter()
-                .filter(|m| v.member_keys.contains(&m.key))
-                .collect();
-            PresetVariantInfo {
-                id: v.id.clone(),
-                name: v.name.clone(),
-                description: v.description.clone(),
-                member_count: variant_members.len(),
-                member_roles: variant_members.iter().map(|m| m.name.clone()).collect(),
-            }
-        }).collect();
+        let variants: Vec<PresetVariantInfo> = config
+            .variants
+            .iter()
+            .map(|v| {
+                let variant_members: Vec<&PresetMember> = config
+                    .members
+                    .iter()
+                    .filter(|m| v.member_keys.contains(&m.key))
+                    .collect();
+                PresetVariantInfo {
+                    id: v.id.clone(),
+                    name: v.name.clone(),
+                    description: v.description.clone(),
+                    member_count: variant_members.len(),
+                    member_roles: variant_members.iter().map(|m| m.name.clone()).collect(),
+                }
+            })
+            .collect();
 
         let default_variant = variants.first();
-        let member_count = default_variant.map(|v| v.member_count).unwrap_or(config.members.len());
+        let member_count = default_variant
+            .map(|v| v.member_count)
+            .unwrap_or(config.members.len());
         let member_roles = default_variant
             .map(|v| v.member_roles.clone())
             .unwrap_or_else(|| config.members.iter().map(|m| m.name.clone()).collect());
@@ -2591,18 +3638,27 @@ pub async fn storage_create_preset_project(
     variant: Option<String>,
 ) -> Result<CreateProjectResult, String> {
     log::info!("[PRESET] ====== PRESET PROJECT CREATION START ======");
-    log::info!("[PRESET] preset_id={}, project_name={}, variant={:?}, work_dir={}", preset_id, project_name, variant, work_dir);
+    log::info!(
+        "[PRESET] preset_id={}, project_name={}, variant={:?}, work_dir={}",
+        preset_id,
+        project_name,
+        variant,
+        work_dir
+    );
 
     let mut config: PresetProjectConfig = match preset_id.as_str() {
-        "review-analysis-group" => serde_json::from_str(
-            include_str!("templates/preset-projects/review-analysis-group.json")
-        ).map_err(|e| format!("Failed to parse preset config: {}", e))?,
-        "market-analysis-group" => serde_json::from_str(
-            include_str!("templates/preset-projects/market-analysis-group.json")
-        ).map_err(|e| format!("Failed to parse preset config: {}", e))?,
-        "startup-evaluation-group" => serde_json::from_str(
-            include_str!("templates/preset-projects/startup-evaluation-group.json")
-        ).map_err(|e| format!("Failed to parse preset config: {}", e))?,
+        "review-analysis-group" => serde_json::from_str(include_str!(
+            "templates/preset-projects/review-analysis-group.json"
+        ))
+        .map_err(|e| format!("Failed to parse preset config: {}", e))?,
+        "market-analysis-group" => serde_json::from_str(include_str!(
+            "templates/preset-projects/market-analysis-group.json"
+        ))
+        .map_err(|e| format!("Failed to parse preset config: {}", e))?,
+        "startup-evaluation-group" => serde_json::from_str(include_str!(
+            "templates/preset-projects/startup-evaluation-group.json"
+        ))
+        .map_err(|e| format!("Failed to parse preset config: {}", e))?,
         _ => return Err(format!("Unknown preset_id: {}", preset_id)),
     };
 
@@ -2611,9 +3667,12 @@ pub async fn storage_create_preset_project(
         if let Some(v) = config.variants.iter().find(|v| &v.id == variant_id) {
             let keys = &v.member_keys;
             config.members.retain(|m| keys.contains(&m.key));
-            log::info!("[PRESET] variant={}, members filtered to {}: {:?}",
-                variant_id, config.members.len(),
-                config.members.iter().map(|m| &m.name).collect::<Vec<_>>());
+            log::info!(
+                "[PRESET] variant={}, members filtered to {}: {:?}",
+                variant_id,
+                config.members.len(),
+                config.members.iter().map(|m| &m.name).collect::<Vec<_>>()
+            );
         }
     }
 
@@ -2623,7 +3682,11 @@ pub async fn storage_create_preset_project(
     // 1. Insert project + workspace
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let display_name = if project_name.trim().is_empty() { &config.name } else { &project_name };
+        let display_name = if project_name.trim().is_empty() {
+            &config.name
+        } else {
+            &project_name
+        };
         conn.execute(
             "INSERT INTO projects (id, name, project_code, description, working_dir, prompt, initializing, gsdt_enabled, preset_id, created_at, updated_at)
              VALUES (?1, ?2, NULL, ?3, ?4, NULL, 0, ?5, ?6, datetime('now'), datetime('now'))",
@@ -2641,7 +3704,8 @@ pub async fn storage_create_preset_project(
             "INSERT INTO workspaces (id, name, path, created_at, updated_at)
              VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
             params![workspace_id, display_name, work_dir],
-        ).map_err(|e| format!("创建工作空间失败: {}", e))?;
+        )
+        .map_err(|e| format!("创建工作空间失败: {}", e))?;
     }
 
     // 2. Ensure workspace directories exist
@@ -2674,31 +3738,73 @@ pub async fn storage_create_preset_project(
             let prompt_content = match member_config.prompt_template.as_str() {
                 // 开发评审组
                 "review-lead.md" => include_str!("templates/analyser-role-prompts/review-lead.md"),
-                "product-planner.md" => include_str!("templates/analyser-role-prompts/product-planner.md"),
-                "requirements-analyst.md" => include_str!("templates/analyser-role-prompts/requirements-analyst.md"),
-                "tech-architect.md" => include_str!("templates/analyser-role-prompts/tech-architect.md"),
+                "product-planner.md" => {
+                    include_str!("templates/analyser-role-prompts/product-planner.md")
+                }
+                "requirements-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/requirements-analyst.md")
+                }
+                "tech-architect.md" => {
+                    include_str!("templates/analyser-role-prompts/tech-architect.md")
+                }
                 "ux-expert.md" => include_str!("templates/analyser-role-prompts/ux-expert.md"),
-                "risk-analyst.md" => include_str!("templates/analyser-role-prompts/risk-analyst.md"),
-                "devils-advocate.md" => include_str!("templates/analyser-role-prompts/devils-advocate.md"),
-                "business-market-analyst.md" => include_str!("templates/analyser-role-prompts/business-market-analyst.md"),
+                "risk-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/risk-analyst.md")
+                }
+                "devils-advocate.md" => {
+                    include_str!("templates/analyser-role-prompts/devils-advocate.md")
+                }
+                "business-market-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/business-market-analyst.md")
+                }
                 // 市场分析组
-                "market-review-lead.md" => include_str!("templates/analyser-role-prompts/market-review-lead.md"),
-                "market-analyst.md" => include_str!("templates/analyser-role-prompts/market-analyst.md"),
-                "business-strategist.md" => include_str!("templates/analyser-role-prompts/business-strategist.md"),
-                "user-researcher.md" => include_str!("templates/analyser-role-prompts/user-researcher.md"),
-                "competitor-analyst.md" => include_str!("templates/analyser-role-prompts/competitor-analyst.md"),
-                "market-risk-analyst.md" => include_str!("templates/analyser-role-prompts/market-risk-analyst.md"),
-                "market-devils-advocate.md" => include_str!("templates/analyser-role-prompts/market-devils-advocate.md"),
+                "market-review-lead.md" => {
+                    include_str!("templates/analyser-role-prompts/market-review-lead.md")
+                }
+                "market-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/market-analyst.md")
+                }
+                "business-strategist.md" => {
+                    include_str!("templates/analyser-role-prompts/business-strategist.md")
+                }
+                "user-researcher.md" => {
+                    include_str!("templates/analyser-role-prompts/user-researcher.md")
+                }
+                "competitor-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/competitor-analyst.md")
+                }
+                "market-risk-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/market-risk-analyst.md")
+                }
+                "market-devils-advocate.md" => {
+                    include_str!("templates/analyser-role-prompts/market-devils-advocate.md")
+                }
                 // 创业评估组
-                "startup-review-lead.md" => include_str!("templates/analyser-role-prompts/startup-review-lead.md"),
-                "investment-analyst.md" => include_str!("templates/analyser-role-prompts/investment-analyst.md"),
-                "financial-analyst.md" => include_str!("templates/analyser-role-prompts/financial-analyst.md"),
-                "tech-advisor.md" => include_str!("templates/analyser-role-prompts/tech-advisor.md"),
-                "startup-risk-analyst.md" => include_str!("templates/analyser-role-prompts/startup-risk-analyst.md"),
-                "startup-devils-advocate.md" => include_str!("templates/analyser-role-prompts/startup-devils-advocate.md"),
+                "startup-review-lead.md" => {
+                    include_str!("templates/analyser-role-prompts/startup-review-lead.md")
+                }
+                "investment-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/investment-analyst.md")
+                }
+                "financial-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/financial-analyst.md")
+                }
+                "tech-advisor.md" => {
+                    include_str!("templates/analyser-role-prompts/tech-advisor.md")
+                }
+                "startup-risk-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/startup-risk-analyst.md")
+                }
+                "startup-devils-advocate.md" => {
+                    include_str!("templates/analyser-role-prompts/startup-devils-advocate.md")
+                }
                 // 兼容旧字段（已重命名）
-                "business-analyst.md" => include_str!("templates/analyser-role-prompts/product-planner.md"),
-                "market-researcher.md" => include_str!("templates/analyser-role-prompts/requirements-analyst.md"),
+                "business-analyst.md" => {
+                    include_str!("templates/analyser-role-prompts/product-planner.md")
+                }
+                "market-researcher.md" => {
+                    include_str!("templates/analyser-role-prompts/requirements-analyst.md")
+                }
                 other => return Err(format!("Unknown prompt template: {}", other)),
             };
 
@@ -2724,9 +3830,15 @@ pub async fn storage_create_preset_project(
                 "INSERT INTO project_agents (id, project_id, agent_id, created_at, updated_at)
                  VALUES (?1, ?2, ?3, datetime('now'), datetime('now'))",
                 params![project_agent_id, project_id, agent_id],
-            ).map_err(|e| format!("创建 project_agent 失败: {}", e))?;
+            )
+            .map_err(|e| format!("创建 project_agent 失败: {}", e))?;
 
-            log::info!("[PRESET] agent_created: name={} ({}), role={}", name.en, member_config.name, member_config.role_type);
+            log::info!(
+                "[PRESET] agent_created: name={} ({}), role={}",
+                name.en,
+                member_config.name,
+                member_config.role_type
+            );
 
             created_members.push(TeamMember {
                 agent_id: agent_id.clone(),
@@ -2755,18 +3867,33 @@ pub async fn storage_create_preset_project(
 
         match skill_name.as_str() {
             "agent-team-comms" => {
-                std::fs::write(skill_dir.join("SKILL.md"), include_str!("templates/agent-team-comms/SKILL.md"))
-                    .map_err(|e| format!("Failed to write agent-team-comms SKILL.md: {}", e))?;
-                std::fs::write(skill_dir.join("examples.md"), include_str!("templates/agent-team-comms/examples.md"))
-                    .map_err(|e| format!("Failed to write examples.md: {}", e))?;
-                std::fs::write(skill_dir.join("team-roles.md"), include_str!("templates/agent-team-comms/team-roles.md"))
-                    .map_err(|e| format!("Failed to write team-roles.md: {}", e))?;
-                std::fs::write(skill_dir.join("git-workflow.md"), include_str!("templates/agent-team-comms/git-workflow.md"))
-                    .map_err(|e| format!("Failed to write git-workflow.md: {}", e))?;
+                std::fs::write(
+                    skill_dir.join("SKILL.md"),
+                    include_str!("templates/agent-team-comms/SKILL.md"),
+                )
+                .map_err(|e| format!("Failed to write agent-team-comms SKILL.md: {}", e))?;
+                std::fs::write(
+                    skill_dir.join("examples.md"),
+                    include_str!("templates/agent-team-comms/examples.md"),
+                )
+                .map_err(|e| format!("Failed to write examples.md: {}", e))?;
+                std::fs::write(
+                    skill_dir.join("team-roles.md"),
+                    include_str!("templates/agent-team-comms/team-roles.md"),
+                )
+                .map_err(|e| format!("Failed to write team-roles.md: {}", e))?;
+                std::fs::write(
+                    skill_dir.join("git-workflow.md"),
+                    include_str!("templates/agent-team-comms/git-workflow.md"),
+                )
+                .map_err(|e| format!("Failed to write git-workflow.md: {}", e))?;
             }
             "message-humanizer" => {
-                std::fs::write(skill_dir.join("SKILL.md"), include_str!("templates/message-humanizer/SKILL.md"))
-                    .map_err(|e| format!("Failed to write message-humanizer SKILL.md: {}", e))?;
+                std::fs::write(
+                    skill_dir.join("SKILL.md"),
+                    include_str!("templates/message-humanizer/SKILL.md"),
+                )
+                .map_err(|e| format!("Failed to write message-humanizer SKILL.md: {}", e))?;
             }
             other => {
                 log::warn!("[PRESET] Unknown skill: {}, skipping", other);
@@ -2776,14 +3903,21 @@ pub async fn storage_create_preset_project(
     }
 
     // 5. Emit completion
-    let _ = app.emit("project-progress", serde_json::json!({
-        "project_id": project_id,
-        "step": "completed",
-        "message": "完成！"
-    }));
+    let _ = app.emit(
+        "project-progress",
+        serde_json::json!({
+            "project_id": project_id,
+            "step": "completed",
+            "message": "完成！"
+        }),
+    );
     let _ = app.emit("project-initialized", &project_id);
 
-    log::info!("[PRESET] ====== PRESET PROJECT CREATION END ====== project_id={}, {} agents created", project_id, created_members.len());
+    log::info!(
+        "[PRESET] ====== PRESET PROJECT CREATION END ====== project_id={}, {} agents created",
+        project_id,
+        created_members.len()
+    );
 
     Ok(CreateProjectResult {
         project_id,
@@ -2825,7 +3959,8 @@ mod tests {
     fn test_parse_team_members_from_output_markdown_fence() {
         let json = sample_skill_output_json();
         let output = format!("团队创建成功。\n```json\n{}\n```\n", json);
-        let members = parse_team_members_from_output(&output, None).expect("parse should succeed");
+        let members =
+            parse_team_members_from_output(&output, None, None).expect("parse should succeed");
         assert_eq!(members.len(), 2);
     }
 
@@ -2833,7 +3968,8 @@ mod tests {
     fn test_parse_team_members_from_output() {
         let json = sample_skill_output_json();
         let output = format!("log line\n{}\nend", json);
-        let members = parse_team_members_from_output(&output, None).expect("parse should succeed");
+        let members =
+            parse_team_members_from_output(&output, None, None).expect("parse should succeed");
         assert_eq!(members.len(), 2);
 
         let lead = &members[0];
@@ -2859,7 +3995,8 @@ mod tests {
                 { "agentId": "other", "name": "Other" }
             ]
         }"#;
-        let members = parse_team_members_from_output(json, None).expect("parse should succeed");
+        let members =
+            parse_team_members_from_output(json, None, None).expect("parse should succeed");
         assert_eq!(members.len(), 2);
         assert_eq!(members[0].role_type, "teamlead");
         assert_eq!(members[1].role_type, "teammate");
@@ -2868,14 +4005,20 @@ mod tests {
     #[test]
     fn test_parse_team_members_from_output_no_members_array() {
         let json = r#"{"leadAgentId": "x"}"#;
-        let err = parse_team_members_from_output(json, None).unwrap_err();
-        assert!(err.contains("members") || err.contains("No members"));
+        let err = parse_team_members_from_output(json, None, None).unwrap_err();
+        // `try_extract_valid_team_json` 只接受含 `members` 数组的对象；无数组时可能无法从 stdout 提取任何 JSON。
+        assert!(
+            err.contains("members")
+                || err.contains("No members")
+                || err.contains("Could not find JSON"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
     fn test_parse_team_members_from_output_invalid_json() {
         let output = "not json at all { broken";
-        assert!(parse_team_members_from_output(output, None).is_err());
+        assert!(parse_team_members_from_output(output, None, None).is_err());
     }
 
     /// LLM 常在 prompt 字符串里输出未转义的换行，严格 JSON 会失败；应通过 repair 解析。
@@ -2893,7 +4036,8 @@ line2",
                 }
             ]
         }"#;
-        let members = parse_team_members_from_output(json, None).expect("repair should fix newline in string");
+        let members = parse_team_members_from_output(json, None, None)
+            .expect("repair should fix newline in string");
         assert_eq!(members.len(), 1);
         assert!(members[0].prompt.as_deref().unwrap().contains("line1"));
     }
@@ -2903,7 +4047,7 @@ line2",
     fn test_parse_team_members_skips_stray_brace_before_real_json() {
         let json = r#"not json { x
 {"leadAgentId":"only@p","members":[{"agentId":"only@p","name":"L","role_type":"teamlead"}]}"#;
-        let members = parse_team_members_from_output(json, None).expect("parse");
+        let members = parse_team_members_from_output(json, None, None).expect("parse");
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].name, "L");
     }
@@ -2913,7 +4057,7 @@ line2",
     fn test_parse_team_members_balanced_stops_at_first_object() {
         let json = r#"{"leadAgentId":"x@p","members":[{"agentId":"x@p","name":"X","role_type":"teamlead"}]}
 }"#;
-        let members = parse_team_members_from_output(json, None).expect("parse");
+        let members = parse_team_members_from_output(json, None, None).expect("parse");
         assert_eq!(members.len(), 1);
     }
 
@@ -2936,9 +4080,16 @@ line2",
         assert!(members.iter().any(|m| m.role_type == "teamlead"));
         assert!(members.iter().any(|m| m.role_type == "pm"));
         let pm = members.iter().find(|m| m.role_type == "pm").unwrap();
-        assert!(pm.name != "PM" && !pm.name.is_empty(), "PM should have random en name");
+        assert!(
+            pm.name != "PM" && !pm.name.is_empty(),
+            "PM should have random en name"
+        );
         assert_eq!(pm.agent_id, format!("{}@proj", pm.name));
-        assert!(pm.gender.as_deref().map_or(false, |g| g == "男" || g == "女"));
+        assert!(
+            pm.gender
+                .as_deref()
+                .map_or(false, |g| g == "男" || g == "女")
+        );
         assert!(pm.nickname.as_deref().map_or(false, |n| !n.is_empty()));
     }
 
@@ -2963,7 +4114,11 @@ line2",
         let tl = members.iter().find(|m| m.role_type == "teamlead").unwrap();
         assert!(!tl.name.is_empty());
         assert_eq!(tl.agent_id, format!("{}@proj", tl.name));
-        assert!(tl.gender.as_deref().map_or(false, |g| g == "男" || g == "女"));
+        assert!(
+            tl.gender
+                .as_deref()
+                .map_or(false, |g| g == "男" || g == "女")
+        );
     }
 
     #[test]
@@ -2996,5 +4151,139 @@ line2",
         ];
         ensure_teamlead_and_pm(&mut members, "proj", true);
         assert_eq!(members.len(), 2);
+    }
+
+    #[test]
+    fn test_build_project_team_via_code_writes_config_and_returns_new_members() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace_path = temp_dir.path().to_str().expect("workspace path");
+
+        let result = build_project_team_via_code(
+            "AI Helper",
+            "帮助独立开发者梳理需求并推进 MVP 开发。",
+            workspace_path,
+            None,
+            None,
+            false,
+        )
+        .expect("code path should build project team");
+
+        assert_eq!(result.team_name, "ai-helper");
+        assert_eq!(result.members_to_create.len(), 2);
+        assert!(result.config_path.exists(), "config.json should be written");
+        assert!(
+            temp_dir.path().join(&result.team_name).is_dir(),
+            "workspace project directory should be created"
+        );
+
+        let config = std::fs::read_to_string(&result.config_path).expect("read config");
+        let json: serde_json::Value = serde_json::from_str(&config).expect("config json");
+        let members = json
+            .get("members")
+            .and_then(|v| v.as_array())
+            .expect("members array");
+
+        assert_eq!(json.get("name").and_then(|v| v.as_str()), Some("AI Helper"));
+        assert_eq!(members.len(), 2);
+        assert_eq!(
+            members[0].get("role_type").and_then(|v| v.as_str()),
+            Some("teamlead")
+        );
+        assert_eq!(
+            members[1].get("role_type").and_then(|v| v.as_str()),
+            Some("pm")
+        );
+    }
+
+    #[test]
+    fn test_build_project_team_via_code_reuses_existing_core_members() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace_path = temp_dir.path().to_str().expect("workspace path");
+        let existing_teamlead = SelectedTeamlead {
+            id: "teamlead-1".to_string(),
+            name: "Olivia".to_string(),
+            nickname: Some("奥利维娅".to_string()),
+            gender: Some("女".to_string()),
+            prompt: "existing teamlead prompt".to_string(),
+            model: Some("sonnet".to_string()),
+            color: Some("#111111".to_string()),
+        };
+        let existing_pm = SelectedTeamlead {
+            id: "pm-1".to_string(),
+            name: "Emma".to_string(),
+            nickname: Some("艾玛".to_string()),
+            gender: Some("女".to_string()),
+            prompt: "existing pm prompt".to_string(),
+            model: Some("sonnet".to_string()),
+            color: Some("#222222".to_string()),
+        };
+
+        let result = build_project_team_via_code(
+            "Project X",
+            "一个需要保留现有核心角色的项目。",
+            workspace_path,
+            Some(existing_teamlead.clone()),
+            Some(existing_pm.clone()),
+            true,
+        )
+        .expect("code path should build project team");
+
+        assert!(
+            result.members_to_create.is_empty(),
+            "reused core members should not be returned for DB insertion"
+        );
+
+        let config = std::fs::read_to_string(&result.config_path).expect("read config");
+        let json: serde_json::Value = serde_json::from_str(&config).expect("config json");
+        let members = json
+            .get("members")
+            .and_then(|v| v.as_array())
+            .expect("members array");
+
+        assert_eq!(
+            json.get("leadAgentId").and_then(|v| v.as_str()),
+            Some("Olivia@Project X")
+        );
+        assert_eq!(
+            members[0].get("name").and_then(|v| v.as_str()),
+            Some("Olivia")
+        );
+        assert_eq!(
+            members[0].get("prompt").and_then(|v| v.as_str()),
+            Some("existing teamlead prompt")
+        );
+        assert_eq!(
+            members[1].get("name").and_then(|v| v.as_str()),
+            Some("Emma")
+        );
+        assert_eq!(
+            members[1].get("prompt").and_then(|v| v.as_str()),
+            Some("existing pm prompt")
+        );
+    }
+
+    #[test]
+    fn test_install_project_team_runtime_files_writes_plan_dev_team_and_self_check_passes() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace_path = temp_dir.path().to_str().expect("workspace path");
+
+        let manifest = install_project_team_runtime_files(workspace_path, false)
+            .expect("install project team runtime files");
+
+        manifest
+            .ensure_exists()
+            .expect("install self-check should pass");
+
+        assert!(
+            manifest.plan_dev_team_skill_path.exists(),
+            "plan-dev-team skill should be installed"
+        );
+
+        let pm_prompt = std::fs::read_to_string(&manifest.generate_teammate_pm_prompt_path)
+            .expect("read pm prompt");
+        assert!(
+            pm_prompt.contains("/plan-dev-team"),
+            "pm prompt should reference /plan-dev-team after installation"
+        );
     }
 }
